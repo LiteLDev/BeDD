@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The documentation moved to the levimc.org repository ([`docs/BeDD/`](https://github.com/LiteLDev/liteldev.github.io/tree/main/docs/BeDD)); this repository no longer builds a docs site. English stays at <https://levimc.org/BeDD/>, Chinese moves to <https://levimc.org/zh-Hans/BeDD/>.
 
+### Fixed
+
+- Window subclassing now dispatches synthetic messages from the head of the `GWLP_WNDPROC` chain (so mods that subclass the window after Be.D.D., such as ImGui overlays, still observe synthetic input), seeds `gOrigProc` before installing `subclassProc`, and leaves the chain intact in pass-through mode on shutdown when another mod sits ahead of Be.D.D.
+- `Audio.cpp` now hooks `FMOD::System::close` and `FMOD::System::release` to untrack closed or destroyed FMOD systems, preventing stale `master` channel group pointers on later audio toggles.
+- `op: "key"` now validates `vk` (integer `1..255`, non-mouse-button) consistently with manager input forwarding.
+
 ## [0.4.0] - 2026-11-15
 
 A breaking release: Be.D.D. becomes one app, `BeDD.exe`, and the game speaks WebSocket only. The PowerShell client, the named pipes and the setup scripts are gone.

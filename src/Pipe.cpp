@@ -106,8 +106,15 @@ int vkFromName(std::string name) {
     throw OpError("unknown key name '" + name + "'");
 }
 
+bool isButtonVk(int vk);
+
 int vkOf(json const& j) {
-    if (j.contains("vk")) return j["vk"].get<int>();
+    if (j.contains("vk")) {
+        if (!j["vk"].is_number_integer()) throw OpError("key: 'vk' must be an integer");
+        int vk = j["vk"].get<int>();
+        if (vk <= 0 || vk >= 256 || isButtonVk(vk)) throw OpError("key: bad vk " + std::to_string(vk));
+        return vk;
+    }
     if (j.contains("key")) return vkFromName(j["key"].get<std::string>());
     throw OpError("key op needs 'key' or 'vk'");
 }
