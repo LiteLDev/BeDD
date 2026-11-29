@@ -30,11 +30,12 @@ namespace bedd {
 namespace {
 
 // FMOD::System and FMOD::ChannelControl members, called with the object as the first argument.
-using InitFn      = int (*)(void* system, int maxChannels, unsigned flags, void* extra);
-using PlaySoundFn = int (*)(void* system, void* sound, void* group, bool paused, void** channel);
-using MasterFn    = int (*)(void* system, void** group);
-using SetMuteFn   = int (*)(void* control, bool mute);
-using UpdateFn    = int (*)(void* system);
+using InitFn            = int (*)(void* system, int maxChannels, unsigned flags, void* extra);
+using PlaySoundFn       = int (*)(void* system, void* sound, void* group, bool paused, void** channel);
+using MasterFn          = int (*)(void* system, void** group);
+using SetMuteFn         = int (*)(void* control, bool mute);
+using UpdateFn          = int (*)(void* system);
+using SystemLifecycleFn = int (*)(void* system);
 
 constexpr unsigned kInitThreadUnsafe = 0x00100000; // FMOD_INIT_THREAD_UNSAFE
 
@@ -44,12 +45,16 @@ constexpr char kPlaySound[] =
 constexpr char kMaster[]  = "?getMasterChannelGroup@System@FMOD@@QEAA?AW4FMOD_RESULT@@PEAPEAVChannelGroup@2@@Z";
 constexpr char kSetMute[] = "?setMute@ChannelControl@FMOD@@QEAA?AW4FMOD_RESULT@@_N@Z";
 constexpr char kUpdate[]  = "?update@System@FMOD@@QEAA?AW4FMOD_RESULT@@XZ";
+constexpr char kClose[]   = "?close@System@FMOD@@QEAA?AW4FMOD_RESULT@@XZ";
+constexpr char kRelease[] = "?release@System@FMOD@@QEAA?AW4FMOD_RESULT@@XZ";
 
-InitFn      o_init      = nullptr;
-PlaySoundFn o_playSound = nullptr;
-SetMuteFn   o_setMute   = nullptr;
-UpdateFn    o_update    = nullptr;
-MasterFn    gGetMaster  = nullptr;
+InitFn            o_init      = nullptr;
+PlaySoundFn       o_playSound = nullptr;
+SetMuteFn         o_setMute   = nullptr;
+UpdateFn          o_update    = nullptr;
+SystemLifecycleFn o_close     = nullptr;
+SystemLifecycleFn o_release   = nullptr;
+MasterFn          gGetMaster  = nullptr;
 
 bool              gInstalled = false;
 std::atomic<bool> gAudible{false}; // the manager turned the sound on
@@ -146,6 +151,23 @@ int d_playSound(void* system, void* sound, void* group, bool paused, void** chan
     return o_playSound(system, sound, group, paused, channel);
 }
 
+// Drop a closed or released system before FMOD frees its master channel group.
+void untrack(void* system) {
+    std::lock_guard lock(gMutex);
+    std::erase_if(gSystems, [&](System const& s) { return s.system == system; });
+    std::erase_if(gInitFlags, [&](auto const& f) { return f.first == system; });
+}
+
+int d_close(void* system) {
+    untrack(system);
+    return o_close(system);
+}
+
+int d_release(void* system) {
+    untrack(system);
+    return o_release(system);
+}
+
 // While silent, the game unmuting a master group (it does when it regains focus) keeps it muted.
 int d_setMute(void* control, bool mute) {
     bool master = false;
@@ -166,11 +188,13 @@ struct FmodHook {
     void**      original;
     void*       target = nullptr;
 };
-std::array<FmodHook, 4> gHooks{
+std::array<FmodHook, 6> gHooks{
     FmodHook{kSetMute,   reinterpret_cast<void*>(&d_setMute),   reinterpret_cast<void**>(&o_setMute)  },
     FmodHook{kInit,      reinterpret_cast<void*>(&d_init),      reinterpret_cast<void**>(&o_init)     },
     FmodHook{kPlaySound, reinterpret_cast<void*>(&d_playSound), reinterpret_cast<void**>(&o_playSound)},
     FmodHook{kUpdate,    reinterpret_cast<void*>(&d_update),    reinterpret_cast<void**>(&o_update)   },
+    FmodHook{kClose,     reinterpret_cast<void*>(&d_close),     reinterpret_cast<void**>(&o_close)    },
+    FmodHook{kRelease,   reinterpret_cast<void*>(&d_release),   reinterpret_cast<void**>(&o_release)  },
 };
 
 } // namespace

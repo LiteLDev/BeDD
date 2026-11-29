@@ -290,6 +290,22 @@ describe('BeDD WebSocket protocol', { skip }, () => {
     }
   });
 
+  it('key: rejects out-of-range, non-integer, and mouse-button vks', { skip: !isClient }, async () => {
+    const c = await Client.open();
+    try {
+      for (const vk of [0, -1, 256, 1, 2]) {
+        const r = await c.request({ op: 'key', vk });
+        assert.equal(r.ok, false, JSON.stringify(r));
+        assert.match(r.error, /bad vk/);
+      }
+      const nonInt = await c.request({ op: 'key', vk: 'E' });
+      assert.equal(nonInt.ok, false, JSON.stringify(nonInt));
+      assert.match(nonInt.error, /integer/);
+    } finally {
+      await c.close();
+    }
+  });
+
   it('a closed connection releases the keys it held', { skip: !isClient }, async () => {
     const vk = 0x4a; // J: does nothing on the title screen or in a world
     const a = await Client.open();
