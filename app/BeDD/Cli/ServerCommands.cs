@@ -31,6 +31,8 @@ internal static class ServerCommands
             [
                 Flag.Int("port", "", "N", "IPv4 port (IPv6 is N+1); default: the server's own, else the first free pair"),
                 Flag.String("from", "", "DIR", "the BeDD server module to install (bin\\BeDD-server)"),
+                Flag.String("mc-version", "", "<ver>", "Minecraft version line (e.g. 1.26.40 or 26.40; default: " + BuildInfo.GameVersion + ")"),
+                Flag.String("ll-version", "", "<ver>", "override the LeviLamina package version (e.g. 26.60.9)"),
                 Flag.Strings("set", "", "KEY=VALUE", "a server.properties key (repeatable)"),
             ],
             Examples = ["server init s1", "server init s1 --from bin\\BeDD-server --set level-name=test --set gamemode=survival"],
@@ -182,8 +184,9 @@ internal static class ServerCommands
         if (port != 0 && (port < 1 || port > 65534))
             throw CliError.Usage("--port must be between 1 and 65534");
         var sets = ParseSets(ctx.Strings("set"));
+        var target = BuildInfo.ResolveTarget(ctx.String("mc-version"));
         string? from = Servers.FindModSource(ctx.String("from"), Environment.GetEnvironmentVariable("BEDD_SERVER_MOD_DIR"),
-            AppContext.BaseDirectory, Environment.CurrentDirectory);
+            AppContext.BaseDirectory, Environment.CurrentDirectory, gameVersion: target?.GameVersion);
         if (ctx.String("from") is { } given && !Directory.Exists(from))
             throw CliError.NotFound("ERR_MODULE_NOT_FOUND", $"no folder {given}");
         if (from is not null)
@@ -194,6 +197,8 @@ internal static class ServerCommands
             Port = port,
             ModuleDir = from,
             Properties = sets,
+            GameVersion = target?.GameVersion,
+            LeviLaminaVersion = ctx.String("ll-version"),
         }, ctx.Notice, ctx.Warn));
         var pid = Servers.FindProcesses(server.Dir).FirstOrDefault();
         return ctx.Render(ServerJson(server, pid, pid > 0 ? Servers.EndpointOf(pid) : null), [server.Name], w =>

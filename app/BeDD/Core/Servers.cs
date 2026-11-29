@@ -347,23 +347,54 @@ public static partial class Servers
     // Where the BeDD server module comes from when --from is not given: BEDD_SERVER_MOD_DIR, the
     // release layout (<folder of BeDD.exe>\mod\BeDD-server), or the nearest bin\BeDD-server up from
     // the current folder (a build tree). Null when there is none.
-    public static string? FindModSource(string? from, string? envDir, string? exeDir, string? cwd)
+    public static string? FindModSource(string? from, string? envDir, string? exeDir, string? cwd, string? gameVersion = null)
     {
         if (!string.IsNullOrWhiteSpace(from))
             return Path.GetFullPath(from);
+        string? line = BuildInfo.GameLine(gameVersion);
+        bool allowDefaultFallback = line is null || string.Equals(line, BuildInfo.GameVersion, StringComparison.Ordinal);
         if (!string.IsNullOrWhiteSpace(envDir))
-            return Path.GetFullPath(envDir);
+        {
+            string envRoot = Path.GetFullPath(envDir);
+            if (line is not null)
+            {
+                foreach (var dir in new[] { Path.Combine(envRoot, "versions", line, "BeDD-server"), Path.Combine(envRoot, line, "BeDD-server") })
+                {
+                    if (File.Exists(Path.Combine(dir, "manifest.json")))
+                        return dir;
+                }
+            }
+            return envRoot;
+        }
         if (exeDir is not null)
         {
-            var release = Path.Combine(exeDir, "mod", "BeDD-server");
-            if (File.Exists(Path.Combine(release, "manifest.json")))
-                return release;
+            if (line is not null)
+            {
+                var versionedRelease = Path.Combine(exeDir, "mod", "versions", line, "BeDD-server");
+                if (File.Exists(Path.Combine(versionedRelease, "manifest.json")))
+                    return versionedRelease;
+            }
+            if (allowDefaultFallback)
+            {
+                var release = Path.Combine(exeDir, "mod", "BeDD-server");
+                if (File.Exists(Path.Combine(release, "manifest.json")))
+                    return release;
+            }
         }
         for (var d = cwd is null ? null : new DirectoryInfo(cwd); d is not null; d = d.Parent)
         {
-            var built = Path.Combine(d.FullName, "bin", "BeDD-server");
-            if (File.Exists(Path.Combine(built, "manifest.json")))
-                return built;
+            if (line is not null)
+            {
+                var versionedBuilt = Path.Combine(d.FullName, "bin", "versions", line, "BeDD-server");
+                if (File.Exists(Path.Combine(versionedBuilt, "manifest.json")))
+                    return versionedBuilt;
+            }
+            if (allowDefaultFallback)
+            {
+                var built = Path.Combine(d.FullName, "bin", "BeDD-server");
+                if (File.Exists(Path.Combine(built, "manifest.json")))
+                    return built;
+            }
         }
         return null;
     }
@@ -463,6 +494,9 @@ public static partial class Servers
         public int Port { get; init; }
         // The BeDD server module to install (null: keep what the server has).
         public string? ModuleDir { get; init; }
+        // Target Minecraft version line (e.g. "1.26.40" or "26.40") and optional LeviLamina version override.
+        public string? GameVersion { get; init; }
+        public string? LeviLaminaVersion { get; init; }
         // More server.properties keys, applied last.
         public IReadOnlyList<KeyValuePair<string, string>> Properties { get; init; } = [];
         public TimeSpan LockTimeout { get; init; } = TimeSpan.FromMinutes(35);
@@ -497,6 +531,9 @@ public static partial class Servers
 
     private static ServerInfo InitLocked(InitOptions o, string serversDir, Action<string> notice, Action<string> warn)
     {
+        var target = BuildInfo.ResolveTarget(o.GameVersion) ?? BuildInfo.DefaultTarget;
+        string llVersion = !string.IsNullOrWhiteSpace(o.LeviLaminaVersion) ? o.LeviLaminaVersion.Trim() : target.LeviLaminaVersion;
+        string gameVer = target.GameVersion;
         var server = Get(o.Name, serversDir);
         if (!server.Installed)
         {
@@ -506,8 +543,8 @@ public static partial class Servers
             // The server package (no #client): LeviLamina and, as its dependency, the BDS itself.
             string lip = Lip.Find(notice);
             string? dotnetRoot = Lip.EnsureDotnetRuntime(notice);
-            string package = $"github.com/LiteLDev/LeviLamina@{BuildInfo.LeviLaminaVersion}";
-            notice($"installing BDS {BuildInfo.GameVersion} and LeviLamina {BuildInfo.LeviLaminaVersion} into {server.Dir} with lip (about 100 MB the first time)");
+            string package = $"github.com/LiteLDev/LeviLamina@{llVersion}";
+            notice($"installing BDS {gameVer} and LeviLamina {llVersion} into {server.Dir} with lip (about 100 MB the first time)");
             int code = Lip.Run(lip, ["install", package], server.Dir, dotnetRoot, notice);
             if (code != 0)
                 throw new IOException($"lip install {package} failed in {server.Dir} (exit code {code})");
