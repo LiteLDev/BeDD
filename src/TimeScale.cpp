@@ -15,6 +15,7 @@
 // (unless the game already did). From then on a set answers code:"server_led"; on any other remote server it
 // answers code:"remote", since nothing of the server can be changed from the client.
 #include "BeDD.h"
+#include "VersionCompat.h"
 
 #include <algorithm>
 #include <atomic>
@@ -370,11 +371,19 @@ LL_TYPE_INSTANCE_HOOK(
     onServerScale(scale, before);
 }
 
+#if BEDD_MC_AT_LEAST(26, 60)
 LL_TYPE_INSTANCE_HOOK(TimeScaleClientUpdateHook, ll::memory::HookPriority::Normal, ClientInstance, &ClientInstance::$update, bool, bool isInitFinished, bool allowGameUpdate) {
     bool r = origin(isInitFinished, allowGameUpdate);
     if (gClientJobsDue.exchange(false)) runJobs(gClientJobs);
     return r;
 }
+#else
+LL_TYPE_INSTANCE_HOOK(TimeScaleClientUpdateHook, ll::memory::HookPriority::Normal, ClientInstance, &ClientInstance::$update, bool, bool isInitFinished) {
+    bool r = origin(isInitFinished);
+    if (gClientJobsDue.exchange(false)) runJobs(gClientJobs);
+    return r;
+}
+#endif
 
 // Every Minecraft updates on its own thread, paused or not; only the local server's runs its jobs.
 LL_TYPE_INSTANCE_HOOK(TimeScaleServerUpdateHook, ll::memory::HookPriority::Normal, Minecraft, &Minecraft::update, bool) {
