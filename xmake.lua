@@ -53,7 +53,7 @@ end
 -- Stage each build into bin/versions/1.<mc_version>/<target> after modpacker runs, copying the
 -- freshly linked binary directly from target:targetfile() so it can never lag behind bin/<target>.
 rule("bedd_stage")
-    add_deps("@levibuildscript/modpacker")
+    add_deps("@levibuildscript/modpacker", {order = true})
     after_build(function(target)
         local mc = get_config("mc_version") or "26.60"
         local name = target:name()
