@@ -1,10 +1,14 @@
 // Lock and process tests block on purpose: they model one CLI process waiting for another.
 #pragma warning disable xUnit1031, xUnit1051
 
+using System.IO.Pipes;
 using System.Text.Json.Nodes;
 using BeDD.Cli;
 using BeDD.Core;
 using Microsoft.Win32.SafeHandles;
+using Windows.Win32;
+using Windows.Win32.Foundation;
+using Windows.Win32.System.Console;
 
 namespace BeDD.Tests;
 
@@ -254,6 +258,73 @@ public sealed class LauncherTests : IDisposable
                 Launcher.Kill(pid, TimeSpan.FromSeconds(10), runDir: _dir);
             }
         }
+    }
+
+    private static readonly object StdHandleGate = new();
+
+    [Fact]
+    public void StartIsolatesStdioWhileKeepingInheritedLock()
+    {
+        var held = SignalingLock.TryAcquire(false, _dir)!;
+        using var outPipe = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
+        using var errPipe = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
+
+        int pid;
+        SafeProcessHandle process;
+        lock (StdHandleGate)
+        {
+            HANDLE origOut = PInvoke.GetStdHandle(STD_HANDLE.STD_OUTPUT_HANDLE);
+            HANDLE origErr = PInvoke.GetStdHandle(STD_HANDLE.STD_ERROR_HANDLE);
+            Assert.True(PInvoke.SetStdHandle(STD_HANDLE.STD_OUTPUT_HANDLE, new HANDLE(outPipe.ClientSafePipeHandle.DangerousGetHandle())));
+            Assert.True(PInvoke.SetStdHandle(STD_HANDLE.STD_ERROR_HANDLE, new HANDLE(errPipe.ClientSafePipeHandle.DangerousGetHandle())));
+            try
+            {
+                string ping = Path.Combine(Environment.SystemDirectory, "PING.EXE");
+                (pid, process) = Launcher.Start(ping, "-n 10 127.0.0.1", _dir,
+                    new Dictionary<string, string> { ["BEDD_LABEL"] = "test" }, [held.Handle], detached: false);
+            }
+            finally
+            {
+                PInvoke.SetStdHandle(STD_HANDLE.STD_OUTPUT_HANDLE, origOut);
+                PInvoke.SetStdHandle(STD_HANDLE.STD_ERROR_HANDLE, origErr);
+            }
+        }
+
+        using (process)
+        {
+            try
+            {
+                // Close our own write ends; if the child did not inherit stdout/stderr, both pipes
+                // must reach immediate EOF with zero bytes even while PING.EXE is still running.
+                outPipe.DisposeLocalCopyOfClientHandle();
+                errPipe.DisposeLocalCopyOfClientHandle();
+
+                using var outReader = new StreamReader(outPipe);
+                using var errReader = new StreamReader(errPipe);
+                var outRead = outReader.ReadToEndAsync();
+                var errRead = errReader.ReadToEndAsync();
+
+                Assert.True(Task.WhenAll(outRead, errRead).Wait(TimeSpan.FromSeconds(3)),
+                    "child inherited caller's stdout/stderr pipe handle");
+                Assert.Equal("", outRead.Result);
+                Assert.Equal("", errRead.Result);
+                Assert.True(Discovery.IsAlive(pid));
+
+                // The signaling lock handle passed via inherit must still be held by the child.
+                held.Dispose();
+                Assert.Null(SignalingLock.TryAcquire(true, _dir));
+                using (var other = SignalingLock.TryAcquire(false, _dir))
+                    Assert.NotNull(other);
+            }
+            finally
+            {
+                held.Dispose();
+                Assert.True(Launcher.Kill(pid, TimeSpan.FromSeconds(10), runDir: _dir));
+            }
+        }
+
+        Assert.True(SpinWait.SpinUntil(() => { using var l = SignalingLock.TryAcquire(true, _dir); return l is not null; },
+            TimeSpan.FromSeconds(10)));
     }
 }
 
