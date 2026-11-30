@@ -32,12 +32,13 @@ administrator rights, into `%LOCALAPPDATA%\Programs\BeDD`, `BeDD.exe` on `PATH`,
 | | |
 |---|---|
 | `BeDD/BeDD.exe` | the app: manager window and command line |
-| `BeDD/mod/BeDD/` | the client module `BeDD.exe` puts into a game for a run |
-| `BeDD/mod/BeDD-server/` | the module for a Bedrock Dedicated Server (client and server mode) |
+| `BeDD/mod/BeDD/` | the default client module `BeDD.exe` puts into a game for a run |
+| `BeDD/mod/BeDD-server/` | the default module for a Bedrock Dedicated Server (client and server mode) |
+| `BeDD/mod/versions/<game>/` | optional per-version client/server modules (`1.26.10`–`1.26.60`) resolved automatically by game line |
 | `BeDD/spec/` | `bedd.asyncapi.yaml`, the WebSocket protocol |
 
-Needs Minecraft Bedrock **1.26.60** (GDK) with LeviLamina **26.60.x** (client), installed as an instance of
-[LeviLauncher](https://github.com/LiteLDev/LeviLauncher) **1.1 or newer**. Not a lip package, not on LeviMC Mods;
+Supports Minecraft Bedrock **1.26.10** through **1.26.60** (GDK; default **1.26.60** with LeviLamina **26.60.x**), installed as instances of
+[LeviLauncher](https://github.com/LiteLDev/LeviLauncher) **1.1 or newer**. Pass `--mc-version <ver>` (e.g. `1.26.40` or `26.40`) to `launch`, `instance clone`, `instance list --bases`, or `server init` to target a specific version line. Not a lip package, not on LeviMC Mods;
 only the test PC needs it.
 
 `BeDD.exe` only reads your LeviLauncher instance (`LeviLauncher.exe instance list --json`; set `BEDD_LEVILAUNCHER`

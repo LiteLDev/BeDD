@@ -41,6 +41,8 @@
 #include <variant>
 #include <vector>
 
+#include "VersionCompat.h"
+
 #include "ll/api/memory/Hook.h"
 #include "ll/api/mod/NativeMod.h"
 #include "ll/api/service/Bedrock.h"
@@ -75,8 +77,8 @@ std::atomic<uint64_t> gClientbound{}, gEcho{}, gBytes{}, gUnpublished{}, gGuest{
 std::atomic<bool> gJoined{false};
 
 // The client's server link (noteClientLink), to match onConnectionClosed.
-std::mutex                       gLinkMutex;
-std::optional<NetworkIdentifier> gServerId;
+std::mutex                                    gLinkMutex;
+bedd::compat::OptionalNetId<NetworkIdentifier> gServerId;
 
 // Trace mode only.
 std::mutex   gTraceMutex;
@@ -184,8 +186,8 @@ bool localLink() {
 /// link type when that connection is new (NetworkSystem::onNewOutgoingConnection, which did this,
 /// has no symbol since 1.26.60).
 void noteClientLink(NetworkSystem& client) {
-    std::optional<NetworkIdentifier> id;
-    bool                             local = false;
+    bedd::compat::OptionalNetId<NetworkIdentifier> id;
+    bool                                           local = false;
     {
         std::lock_guard lock(client.mConnectionsMutex.get());
         for (auto const& c : client.mConnections.get()) {

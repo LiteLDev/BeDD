@@ -23,6 +23,7 @@ a Bedrock Dedicated Server) and the app `BeDD.exe` (C# in `app/`), which sets up
 | Mod file | Holds |
 |---|---|
 | `src/BeDD.h` | shared state and declarations; a new unit declares its own things in its own header |
+| `src/VersionCompat.h` | compile-time Minecraft version macros (`BEDD_MC_AT_LEAST`, `BEDD_MC_BEFORE`) and cross-version SDK shims |
 | `src/Mod.cpp` | entry point, config, virtual key/cursor state |
 | `src/Window.cpp` | window discovery, subclassing, synthetic event dispatch, focus shield, window kept off screen |
 | `src/ApiHooks.cpp` | user32 hooks (cursor, key state, foreground, activation, raw input) |
@@ -92,7 +93,7 @@ Tools (`winget install -e --id <id>`; LLVM and the Build Tools need admin; reope
 In PowerShell, the full sequences:
 
 ```powershell
-# mod, client (-m debug for a debug build) → bin\BeDD\
+# mod, client (-m debug for a debug build; --mc_version=26.40 for another supported line) → bin\BeDD\ and bin\versions\1.<mc>\BeDD\
 $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
 xmake f -P . -y -m release -p windows --target_type=client
 xmake -P . -y

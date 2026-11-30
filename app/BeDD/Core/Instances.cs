@@ -157,6 +157,8 @@ public sealed class CloneOptions
     public int Slot { get; init; } = 1;
     // The LeviLauncher instance to clone (else BEDD_INSTANCE, the default one, or the first usable).
     public string? Base { get; init; }
+    // Only consider LeviLauncher bases / existing clones matching this Minecraft version (e.g. "1.26.40" or "26.40").
+    public string? GameVersion { get; init; }
     // Rebuild the clone from scratch.
     public bool Force { get; init; }
     public Action<string>? Progress { get; init; }
@@ -194,34 +196,38 @@ public static partial class InstanceStore
 
     // The instance named name (a folder under Paths.Instances), or the clone of the base instance for
     // slot when name is null. Null when it does not exist yet.
-    public static InstanceInfo? Resolve(string? name, int slot = 1) => Resolve(Paths.Instances, name, slot);
+    public static InstanceInfo? Resolve(string? name, int slot = 1, string? gameVersion = null) =>
+        Resolve(Paths.Instances, name, slot, gameVersion: gameVersion);
 
     // baseName: only a clone of that LeviLauncher instance (null = BEDD_INSTANCE, when set).
-    public static InstanceInfo? Resolve(string root, string? name, int slot, string? baseName = null)
+    public static InstanceInfo? Resolve(string root, string? name, int slot, string? baseName = null, string? gameVersion = null)
     {
         if (name is not null)
         {
             CheckName(name);
             return Inspect(Path.Combine(root, name));
         }
+        var target = BuildInfo.ResolveTarget(gameVersion);
         if (!Directory.Exists(root))
             return null;
-        // The clone for the slot: of the base asked for, of the game BeDD is built for, the newest.
+        // The clone for the slot: of the base asked for, of the game BeDD supports (or gameVersion),
+        // preferring DefaultTarget when neither version nor base is asked for, then the newest.
         // Only its clone.json is read until one is picked.
         var wanted = string.IsNullOrWhiteSpace(baseName) ? Environment.GetEnvironmentVariable("BEDD_INSTANCE") : baseName;
         var pick = Directory.EnumerateDirectories(root)
             .Select(d => (Dir: d, Rec: Cloner.ReadRecord(d)))
-            .Where(x => x.Rec is not null && x.Rec.Slot == slot && BaseSelection.MatchesGame(x.Rec.BaseGameVersion))
+            .Where(x => x.Rec is not null && x.Rec.Slot == slot && BaseSelection.MatchesGame(x.Rec.BaseGameVersion, target?.GameVersion))
             .Where(x => string.IsNullOrWhiteSpace(wanted) || string.Equals(x.Rec!.Base, wanted.Trim(), StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(x => x.Rec!.CreatedAt)
+            .OrderByDescending(x => target is null && string.IsNullOrWhiteSpace(wanted) && BuildInfo.DefaultTarget.MatchesGame(x.Rec!.BaseGameVersion))
+            .ThenByDescending(x => x.Rec!.CreatedAt)
             .FirstOrDefault();
         return pick.Dir is null ? null : Inspect(pick.Dir);
     }
 
     // Resolve, or a not-found error with a hint.
-    public static InstanceInfo Require(string? name, int slot = 1)
+    public static InstanceInfo Require(string? name, int slot = 1, string? gameVersion = null)
     {
-        var i = Resolve(name, slot);
+        var i = Resolve(name, slot, gameVersion);
         if (i is not null)
             return i;
         throw name is null
@@ -286,6 +292,7 @@ public static partial class InstanceStore
     {
         if (o.Slot < 1)
             throw CliError.Usage($"slot {o.Slot} is not a slot (1 or more)");
+        var target = BuildInfo.ResolveTarget(o.GameVersion);
         string root = o.Root ?? Paths.Instances;
         using var _ = SetupLock.Acquire(waiting: o.Progress);
         Directory.CreateDirectory(root);
@@ -317,12 +324,14 @@ public static partial class InstanceStore
                     throw CliError.NotFound("ERR_INSTANCE_NOT_FOUND", $"no instance '{name}' (a new one is named <game version>-<slot>)",
                         $"{Dispatcher.ProgramName} instance clone --slot {o.Slot}");
                 slot = int.Parse(m.Groups["slot"].Value, System.Globalization.CultureInfo.InvariantCulture);
+                if (target is null)
+                    target = BuildInfo.FindTarget(m.Groups["version"].Value);
             }
         }
         else if (!o.Force)
         {
             // The clone the slot already has: no need to ask LeviLauncher.
-            var existing = Resolve(root, null, slot, o.Base);
+            var existing = Resolve(root, null, slot, o.Base, o.GameVersion);
             if (existing is not null)
                 return RefreshLocked(existing, cloner, o, throwIfRunning: false);
             name = "";
@@ -334,9 +343,9 @@ public static partial class InstanceStore
 
         var launcher = o.Launcher ?? LeviLauncherCli.Find();
         string command = launcher is LeviLauncherCli cli ? cli.Command : "LeviLauncher.exe";
-        var b = BaseSelection.Select(launcher.ListInstances(), baseName, command);
+        var b = BaseSelection.Select(launcher.ListInstances(), baseName, command, gameVersion: target?.GameVersion);
         if (BaseSelection.LoaderOlder(b))
-            o.Warn?.Invoke($"'{b.Name}' has LeviLamina {b.LoaderVersion}, older than {BuildInfo.LeviLaminaVersion} BeDD is built for " +
+            o.Warn?.Invoke($"'{b.Name}' has LeviLamina {b.LoaderVersion}, older than {BaseSelection.ExpectedLoaderVersion(b)} BeDD is built for " +
                 $"(update it: {command} loader install \"{b.Name}\")");
         string expected = FolderName(b.GameVersion, slot);
         if (name.Length == 0)

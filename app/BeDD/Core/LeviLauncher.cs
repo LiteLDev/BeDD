@@ -278,45 +278,71 @@ public sealed class LeviLauncherCli : ILeviLauncher
 public static class BaseSelection
 {
     // "26.60." for LeviLamina 26.60.x: the loader line made for BuildInfo.GameVersion.
-    public static string LoaderLine
-    {
-        get
-        {
-            var parts = BuildInfo.LeviLaminaVersion.Split('.');
-            return parts.Length >= 2 ? $"{parts[0]}.{parts[1]}." : BuildInfo.LeviLaminaVersion;
-        }
-    }
+    public static string LoaderLine => BuildInfo.DefaultTarget.LoaderLine;
 
     public static bool MatchesGame(string gameVersion) =>
-        gameVersion == BuildInfo.GameVersion || gameVersion.StartsWith(BuildInfo.GameVersion + ".", StringComparison.Ordinal);
+        BuildInfo.FindTarget(gameVersion) is not null;
+
+    public static bool MatchesGame(string gameVersion, string? targetGameVersion)
+    {
+        if (string.IsNullOrWhiteSpace(targetGameVersion))
+            return MatchesGame(gameVersion);
+        var target = BuildInfo.FindTarget(targetGameVersion);
+        if (target is not null)
+            return target.MatchesGame(gameVersion);
+        string line = BuildInfo.GameLine(targetGameVersion) ?? targetGameVersion.Trim();
+        return gameVersion == line || gameVersion.StartsWith(line + ".", StringComparison.Ordinal);
+    }
 
     // Why the instance cannot be a base, or null when it can.
-    public static string? Unusable(LeviLauncherInstance i)
+    public static string? Unusable(LeviLauncherInstance i, string? targetGameVersion = null)
     {
-        if (!MatchesGame(i.GameVersion))
-            return $"game {i.GameVersion}, not {BuildInfo.GameVersion}";
+        var requested = string.IsNullOrWhiteSpace(targetGameVersion) ? null : BuildInfo.FindTarget(targetGameVersion);
+        var target = BuildInfo.FindTarget(i.GameVersion);
+        if (requested is not null)
+        {
+            if (!requested.MatchesGame(i.GameVersion))
+                return $"game {i.GameVersion}, not {requested.GameVersion}";
+            target = requested;
+        }
+        else if (target is null)
+        {
+            return $"game {i.GameVersion}, not supported ({string.Join(", ", BuildInfo.SupportedTargets.Select(t => t.GameVersion))})";
+        }
         if (!string.Equals(i.Type, "gdk", StringComparison.OrdinalIgnoreCase))
             return $"{i.Type} build, not gdk";
         if (!string.Equals(i.Channel, "release", StringComparison.OrdinalIgnoreCase))
             return $"{i.Channel} channel, not release";
         if (string.IsNullOrWhiteSpace(i.LoaderVersion))
             return "no LeviLamina";
-        if (!i.LoaderVersion.StartsWith(LoaderLine, StringComparison.Ordinal))
-            return $"LeviLamina {i.LoaderVersion}, not {LoaderLine}x";
+        if (!target.MatchesLoader(i.LoaderVersion))
+            return $"LeviLamina {i.LoaderVersion}, not {target.LoaderLine}x";
         if (string.IsNullOrWhiteSpace(i.Path) || !Directory.Exists(i.Path))
             return "its folder does not exist";
         return null;
     }
 
-    // True when the instance's LeviLamina is older than the one BeDD is built against.
-    public static bool LoaderOlder(LeviLauncherInstance i) =>
-        System.Version.TryParse(i.LoaderVersion, out var have) && System.Version.TryParse(BuildInfo.LeviLaminaVersion, out var want) && have < want;
+    // True when the instance's LeviLamina is older than the one BeDD is built against for its game line.
+    public static bool LoaderOlder(LeviLauncherInstance i)
+    {
+        var target = BuildInfo.FindTarget(i.GameVersion) ?? BuildInfo.DefaultTarget;
+        return System.Version.TryParse(i.LoaderVersion, out var have) &&
+            System.Version.TryParse(target.LeviLaminaVersion, out var want) &&
+            have < want;
+    }
+
+    // Target LeviLamina version for a LeviLauncher instance's game version line.
+    public static string ExpectedLoaderVersion(LeviLauncherInstance i) =>
+        (BuildInfo.FindTarget(i.GameVersion) ?? BuildInfo.DefaultTarget).LeviLaminaVersion;
 
     // requested (a LeviLauncher instance name, else BEDD_INSTANCE), else the default instance when
-    // usable, else the first usable one. launcherCommand is how hints start LeviLauncher.exe.
+    // usable, else the first usable one (preferring BuildInfo.GameVersion when gameVersion is null).
+    // launcherCommand is how hints start LeviLauncher.exe.
     public static LeviLauncherInstance Select(IReadOnlyList<LeviLauncherInstance> all, string? requested, string launcherCommand = "LeviLauncher.exe",
-        bool useEnvironment = true)
+        bool useEnvironment = true, string? gameVersion = null)
     {
+        var target = BuildInfo.ResolveTarget(gameVersion);
+        string? filter = target?.GameVersion;
         if (string.IsNullOrWhiteSpace(requested) && useEnvironment)
             requested = Environment.GetEnvironmentVariable("BEDD_INSTANCE");
         if (!string.IsNullOrWhiteSpace(requested))
@@ -324,36 +350,46 @@ public static class BaseSelection
             requested = requested.Trim();
             var named = all.FirstOrDefault(i => string.Equals(i.Name, requested, StringComparison.OrdinalIgnoreCase))
                 ?? throw CliError.NotFound("ERR_BASE_NOT_FOUND", $"LeviLauncher has no instance '{requested}'", $"{launcherCommand} instance list");
-            var why = Unusable(named);
+            var why = Unusable(named, filter);
             if (why is not null)
-                throw Rejected(named, why, launcherCommand);
+                throw Rejected(named, why, launcherCommand, filter);
             return named;
         }
         var def = all.FirstOrDefault(i => i.IsDefault);
-        if (def is not null && Unusable(def) is null)
+        if (def is not null && Unusable(def, filter) is null)
             return def;
-        var first = all.FirstOrDefault(i => Unusable(i) is null);
+        if (filter is null)
+        {
+            var preferred = all.FirstOrDefault(i => BuildInfo.DefaultTarget.MatchesGame(i.GameVersion) && Unusable(i) is null);
+            if (preferred is not null)
+                return preferred;
+        }
+        var first = all.FirstOrDefault(i => Unusable(i, filter) is null);
         if (first is not null)
             return first;
 
         // Nothing usable: say what is closest to usable.
-        var sameGame = all.Where(i => MatchesGame(i.GameVersion) && string.Equals(i.Type, "gdk", StringComparison.OrdinalIgnoreCase) &&
+        var sameGame = all.Where(i => MatchesGame(i.GameVersion, filter) && string.Equals(i.Type, "gdk", StringComparison.OrdinalIgnoreCase) &&
             string.Equals(i.Channel, "release", StringComparison.OrdinalIgnoreCase)).ToList();
         if (sameGame.Count > 0)
         {
             var near = sameGame.FirstOrDefault(i => i.IsDefault) ?? sameGame[0];
-            throw Rejected(near, Unusable(near)!, launcherCommand);
+            throw Rejected(near, Unusable(near, filter)!, launcherCommand, filter);
         }
+        string wantGame = filter ?? BuildInfo.GameVersion;
         throw CliError.NotFound("ERR_NO_BASE",
-            $"LeviLauncher has no Minecraft {BuildInfo.GameVersion} (GDK, release) instance with LeviLamina",
-            $"{launcherCommand} account login && {launcherCommand} install {BuildInfo.GameVersion} --loader");
+            filter is not null
+                ? $"LeviLauncher has no Minecraft {wantGame} (GDK, release) instance with LeviLamina"
+                : $"LeviLauncher has no supported Minecraft ({string.Join(", ", BuildInfo.SupportedTargets.Select(t => t.GameVersion))}; GDK, release) instance with LeviLamina",
+            $"{launcherCommand} account login && {launcherCommand} install {wantGame} --loader");
     }
 
-    private static CliError Rejected(LeviLauncherInstance i, string why, string launcherCommand)
+    private static CliError Rejected(LeviLauncherInstance i, string why, string launcherCommand, string? targetGameVersion = null)
     {
+        string wantGame = targetGameVersion ?? BuildInfo.GameVersion;
         string? hint = why.StartsWith("no LeviLamina", StringComparison.Ordinal) || why.StartsWith("LeviLamina ", StringComparison.Ordinal)
             ? $"{launcherCommand} loader install \"{i.Name}\""
-            : $"{launcherCommand} install {BuildInfo.GameVersion} --loader";
+            : $"{launcherCommand} install {wantGame} --loader";
         return CliError.Failure("ERR_BASE_UNUSABLE", $"LeviLauncher instance '{i.Name}' cannot be cloned: {why}", hint);
     }
 }

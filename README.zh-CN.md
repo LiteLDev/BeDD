@@ -29,12 +29,13 @@ Be.D.D.（Bedrock Deep Dive，得名自《绝区零》的 H.D.D.）让 [LeviLami
 | | |
 |---|---|
 | `BeDD/BeDD.exe` | 应用本身：管理窗口和命令行 |
-| `BeDD/mod/BeDD/` | `BeDD.exe` 每次运行时放进游戏的客户端模块 |
-| `BeDD/mod/BeDD-server/` | 基岩版专用服务器用的模块（客户端与服务端模式） |
+| `BeDD/mod/BeDD/` | `BeDD.exe` 每次运行时放进游戏的默认客户端模块 |
+| `BeDD/mod/BeDD-server/` | 基岩版专用服务器用的默认模块（客户端与服务端模式） |
+| `BeDD/mod/versions/<game>/` | 可选的按版本线存放的客户端/服务端模块（`1.26.10`–`1.26.60`），按实例版本自动选择 |
 | `BeDD/spec/` | `bedd.asyncapi.yaml`，WebSocket 协议 |
 
-需要 Minecraft 基岩版 **1.26.60**（GDK）和 LeviLamina **26.60.x**（客户端），装成
-[LeviLauncher](https://github.com/LiteLDev/LeviLauncher) **1.1 或更新版本**的实例。不是 lip 包，不在 LeviMC 模组上架；
+支持 Minecraft 基岩版 **1.26.10** 至 **1.26.60**（GDK；默认 **1.26.60** 与 LeviLamina **26.60.x**），装成
+[LeviLauncher](https://github.com/LiteLDev/LeviLauncher) **1.1 或更新版本**的实例。向 `launch`、`instance clone`、`instance list --bases` 或 `server init` 传入 `--mc-version <ver>`（如 `1.26.40` 或 `26.40`）可指定目标版本线。不是 lip 包，不在 LeviMC 模组上架；
 只有测试机需要它。
 
 `BeDD.exe` 只读取你的 LeviLauncher 实例（`LeviLauncher.exe instance list --json`；LeviLauncher 在别处时设

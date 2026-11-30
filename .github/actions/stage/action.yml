@@ -16,6 +16,10 @@ runs:
           mkdir -p "$stage/mod/$mod"
           cp -r "bin/$mod/." "$stage/mod/$mod/"
         done
+        if [ -d bin/versions ]; then
+          mkdir -p "$stage/mod/versions"
+          cp -r bin/versions/. "$stage/mod/versions/"
+        fi
         cp spec/bedd.asyncapi.yaml "$stage/spec/"
         cp COPYING* README*.md "$stage/"
         find "$stage" -name '*.pdb' -delete

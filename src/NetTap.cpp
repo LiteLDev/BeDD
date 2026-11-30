@@ -31,6 +31,8 @@
 
 #include <magic_enum/magic_enum.hpp>
 
+#include "VersionCompat.h"
+
 #include "ll/api/memory/Hook.h"
 #include "ll/api/service/Bedrock.h"
 
@@ -51,8 +53,8 @@ using json = nlohmann::json;
 std::atomic<NetworkSystem*>      gClientSystem{nullptr}; // the client's NetworkSystem, once it connected
 std::atomic<NetworkConnection*>  gServerConn{nullptr};   // its connection to the server (compared, never read)
 std::atomic<BatchedNetworkPeer*> gServerPeer{nullptr};   // that connection's batched peer (compared, never read)
-std::mutex                       gLinkMutex;
-std::optional<NetworkIdentifier> gServerId; // id of gServerConn
+std::mutex                                    gLinkMutex;
+bedd::compat::OptionalNetId<NetworkIdentifier> gServerId; // id of gServerConn
 std::string                      gAddress;  // "ip:port" of a remote server
 
 std::atomic<uint64_t> gIn{}, gOut{}, gTraced{};
@@ -160,8 +162,8 @@ bool isServerId(NetworkIdentifier const& id) {
 // The client's NetworkSystem has one open connection, to the server: a new one brings the link
 // up, none takes it down.
 void syncLink(NetworkSystem* system) {
-    NetworkConnection*               conn = nullptr;
-    std::optional<NetworkIdentifier> id;
+    NetworkConnection*                             conn = nullptr;
+    bedd::compat::OptionalNetId<NetworkIdentifier> id;
     {
         std::lock_guard lock(system->mConnectionsMutex.get());
         for (auto const& c : system->mConnections.get()) {
