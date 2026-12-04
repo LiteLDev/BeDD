@@ -1,3 +1,4 @@
+using System.Globalization;
 using BeDD.Core;
 using Windows.Win32;
 using Windows.Win32.UI.HiDpi;
@@ -14,7 +15,7 @@ namespace BeDD.Gui;
 // when the manager is killed. Logs to <BeDD home>\logs\manager.log.
 internal static class ManagerApp
 {
-    public static int Run()
+    public static int Run(double? previewFps = null, int? previewWidth = null)
     {
         ManagerLog.Trim();
         using var single = new Mutex(false, ManagerInstance.MutexName);
@@ -65,7 +66,7 @@ internal static class ManagerApp
                 ManagerLog.Write("the manager needs Windows 10 1703 or later");
                 return 1;
             }
-            return RunOwned();
+            return RunOwned(previewFps, previewWidth);
         }
         finally
         {
@@ -74,17 +75,18 @@ internal static class ManagerApp
     }
 
     [System.Runtime.Versioning.SupportedOSPlatform("windows10.0.15063")]
-    private static int RunOwned()
+    private static int RunOwned(double? previewFps, int? previewWidth)
     {
         AppDomain.CurrentDomain.UnhandledException += (_, e) => ManagerLog.Write("fatal: " + e.ExceptionObject);
         PInvoke.SetProcessDpiAwarenessContext(new DPI_AWARENESS_CONTEXT(-4)); // per monitor v2
         PInvoke.SetCurrentProcessExplicitAppUserModelID("LiteLDev.BeDD.Manager");
         using var stop = new EventWaitHandle(false, EventResetMode.AutoReset, ManagerInstance.StopEventName);
-        using var monitor = new GameMonitor();
+        using var monitor = new GameMonitor(previewFps: previewFps, previewWidth: previewWidth);
         var window = new ManagerWindow(monitor);
         if (!window.Create())
             return 1;
-        ManagerLog.Write($"manager started (home {Paths.Root}, watching {Paths.Run})");
+        double resolvedFps = GameMonitor.ResolvePreviewFps(previewFps);
+        ManagerLog.Write($"manager started (home {Paths.Root}, watching {Paths.Run}, preview {resolvedFps.ToString("0.##", CultureInfo.InvariantCulture)} fps / {monitor.PreviewMaxWidth} px)");
         var stopWait = ThreadPool.RegisterWaitForSingleObject(stop, (_, _) =>
         {
             ManagerLog.Write("stop event signalled");

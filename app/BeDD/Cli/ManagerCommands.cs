@@ -3,16 +3,45 @@ using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
 using BeDD.Core;
 using BeDD.Gui;
+using Windows.Win32;
+using Windows.Win32.Foundation;
+using Windows.Win32.UI.WindowsAndMessaging;
 
 namespace BeDD.Cli;
 
-// manager status / manager stop: the manager window seen from the command line. The manager itself
-// starts with `BeDD.exe` and no arguments.
+// manager open / manager status / manager stop: the manager window seen from the command line.
+// The manager itself also starts with `BeDD.exe` and no arguments.
 internal static class ManagerCommands
 {
     [ModuleInitializer]
     internal static void Register()
     {
+        Registry.Register(new Command
+        {
+            Path = "manager open",
+            Summary = "open the manager window (or bring it to the front)",
+            Description = "Starts the BeDD manager window detached if it is not already running, or brings the\n" +
+                          "existing window to the front. Preview settings apply when starting a new manager.",
+            Flags =
+            [
+                Flag.String("preview-fps", "", "<float>",
+                    $"frame-stream preview FPS ({GameMonitor.MinPreviewFps.ToString("0.0", CultureInfo.InvariantCulture)}-" +
+                    $"{GameMonitor.MaxPreviewFps.ToString("0", CultureInfo.InvariantCulture)}; default: {GameMonitor.PreviewFpsEnvVar}, else " +
+                    $"{GameMonitor.DefaultStreamFps.ToString("0", CultureInfo.InvariantCulture)} for binary push stream, " +
+                    $"{GameMonitor.DefaultPreviewFps.ToString("0", CultureInfo.InvariantCulture)} for legacy polling)"),
+                Flag.Int("preview-width", "", "<int>",
+                    $"frame-stream preview max width in pixels ({GameMonitor.MinPreviewWidth}..{GameMonitor.MaxPreviewWidth}; " +
+                    $"default: {GameMonitor.PreviewWidthEnvVar}, else {GameMonitor.DefaultPreviewWidth})"),
+                Flag.Bool("foreground", "", "run the manager window in this process instead of detaching"),
+                Flag.Int("timeout", "", "seconds", "how long to wait for the manager to start", 15),
+            ],
+            Examples =
+            [
+                "manager open",
+                "manager open --preview-fps 8 --preview-width 480",
+            ],
+            Run = Open,
+        });
         Registry.Register(new Command
         {
             Path = "manager status",
@@ -35,6 +64,91 @@ internal static class ManagerCommands
             Examples = ["manager stop --yes"],
             Run = Stop,
         });
+    }
+
+    private static int Open(Ctx ctx)
+    {
+        double? previewFps = null;
+        if (ctx.String("preview-fps") is { } rawFps)
+        {
+            if (!double.TryParse(rawFps.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double parsedFps) ||
+                !double.IsFinite(parsedFps))
+                throw CliError.Usage($"--preview-fps must be a number, not '{rawFps}'");
+            previewFps = parsedFps;
+        }
+        int? previewWidth = ctx.Int("preview-width");
+        int timeout = ctx.Int("timeout") ?? 15;
+        if (timeout <= 0)
+            throw CliError.Usage("--timeout must be at least 1");
+
+        double resolvedFps = GameMonitor.ResolvePreviewFps(previewFps);
+        var (targetPeriodMs, maxPreviewWidth) = GameMonitor.ResolvePreviewSettings(previewFps, previewWidth);
+
+        if (ctx.Bool("foreground"))
+            return ManagerApp.Run(previewFps, previewWidth);
+
+        if (ManagerInstance.IsRunning())
+        {
+            var (hwnd, _, _) = ManagerInstance.FindWindow();
+            if (hwnd != 0)
+            {
+                var h = (HWND)hwnd;
+                PInvoke.ShowWindow(h, SHOW_WINDOW_CMD.SW_RESTORE);
+                PInvoke.SetForegroundWindow(h);
+            }
+            if (previewFps.HasValue || previewWidth.HasValue)
+                ctx.Warn("the manager is already running; preview settings apply when starting a new manager");
+            var existing = Describe();
+            existing["started"] = false;
+            existing["previewFps"] = resolvedFps;
+            existing["previewPeriodMs"] = targetPeriodMs;
+            existing["previewMaxWidth"] = maxPreviewWidth;
+            string existingPid = existing["pid"] is JsonValue ep ? ep.ToString() : "";
+            return ctx.Render(existing, existingPid.Length > 0 ? [existingPid] : [], w =>
+            {
+                w.WriteLine(existingPid.Length > 0
+                    ? $"the manager is already running (pid {existingPid})"
+                    : "the manager is already running");
+            });
+        }
+
+        string self = Environment.ProcessPath ?? throw CliError.Failure("ERR_MANAGER", "cannot tell where BeDD.exe is");
+        Dictionary<string, string>? env = null;
+        if (previewFps.HasValue || previewWidth.HasValue)
+        {
+            env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (previewFps.HasValue)
+                env[GameMonitor.PreviewFpsEnvVar] = resolvedFps.ToString(CultureInfo.InvariantCulture);
+            if (previewWidth.HasValue)
+                env[GameMonitor.PreviewWidthEnvVar] = maxPreviewWidth.ToString(CultureInfo.InvariantCulture);
+        }
+
+        ctx.Notice("starting the manager window");
+        var (pid, process) = Launcher.Start(self, null, Path.GetDirectoryName(self)!, env, [], detached: true);
+        using (process)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(timeout);
+            while (!ManagerInstance.IsRunning())
+            {
+                if (PInvoke.WaitForSingleObject(process, 100) == WAIT_EVENT.WAIT_OBJECT_0 && !ManagerInstance.IsRunning())
+                    throw CliError.Failure("ERR_MANAGER",
+                        $"the manager window (pid {pid}) exited at once (see {ManagerLog.File})",
+                        $"{Dispatcher.ProgramName} manager status");
+                if (DateTime.UtcNow >= deadline)
+                    throw CliError.Failure("ERR_MANAGER",
+                        $"the manager window (pid {pid}) did not start within {timeout} s (see {ManagerLog.File})");
+            }
+        }
+
+        var o = Describe();
+        o["pid"] ??= pid;
+        o["started"] = true;
+        o["previewFps"] = resolvedFps;
+        o["previewPeriodMs"] = targetPeriodMs;
+        o["previewMaxWidth"] = maxPreviewWidth;
+        string pidText = o["pid"] is JsonValue p ? p.ToString() : pid.ToString(CultureInfo.InvariantCulture);
+        return ctx.Render(o, [pidText], w =>
+            w.WriteLine($"the manager started (pid {pidText}, preview {resolvedFps.ToString("0.##", CultureInfo.InvariantCulture)} fps / {maxPreviewWidth} px)"));
     }
 
     private static JsonObject Describe()

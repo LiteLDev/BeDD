@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json.Nodes;
 using BeDD.Core;
 
@@ -12,12 +14,26 @@ namespace BeDD.Gui;
 // a game's state changes.
 internal sealed class GameMonitor : IDisposable
 {
+    public const double DefaultPreviewFps = 4.0;
+    public const double DefaultStreamFps = 30.0;
+    public const double MinPreviewFps = 0.5;
+    public const double MaxPreviewFps = 60.0;
+    public const int DefaultPreviewWidth = 640;
+    public const int MinPreviewWidth = 160;
+    public const int MaxPreviewWidth = 1920;
+    public const string PreviewFpsEnvVar = "BEDD_PREVIEW_FPS";
+    public const string PreviewWidthEnvVar = "BEDD_PREVIEW_WIDTH";
+
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan CallTimeout = TimeSpan.FromSeconds(3);
     private const int MaxConnectAttempts = 5;
 
     private readonly string _runDir;
     private readonly bool _useJobs;
+    private readonly bool _explicitPreviewFps;
+    private readonly double _streamFps;
+    private readonly int _previewPeriodMs;
+    private readonly int _previewMaxWidth;
     private readonly List<Game> _games = [];
     private readonly Dictionary<string, (int Attempts, DateTime Next)> _failed = new(StringComparer.Ordinal);
     private readonly HashSet<string> _dropped = new(StringComparer.Ordinal);
@@ -28,10 +44,66 @@ internal sealed class GameMonitor : IDisposable
     private int _scanning;
     private volatile bool _stopped;
 
-    public GameMonitor(string? runDir = null, bool useJobs = true)
+    public GameMonitor(string? runDir = null, bool useJobs = true, double? previewFps = null, int? previewWidth = null)
     {
         _runDir = runDir ?? Paths.Run;
         _useJobs = useJobs;
+        _explicitPreviewFps = HasExplicitPreviewFps(previewFps);
+        _streamFps = _explicitPreviewFps ? ResolvePreviewFps(previewFps) : DefaultStreamFps;
+        (_previewPeriodMs, _previewMaxWidth) = ResolvePreviewSettings(previewFps, previewWidth);
+    }
+
+    public int PreviewPeriodMs => _previewPeriodMs;
+    public int PreviewMaxWidth => _previewMaxWidth;
+    public double StreamFps => _streamFps;
+
+    private static bool HasExplicitPreviewFps(double? fpsOverride)
+    {
+        if (fpsOverride.HasValue && double.IsFinite(fpsOverride.Value))
+            return true;
+
+        return Environment.GetEnvironmentVariable(PreviewFpsEnvVar) is { Length: > 0 } rawFps &&
+               double.TryParse(rawFps.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double envFps) &&
+               double.IsFinite(envFps);
+    }
+
+    public static double ResolvePreviewFps(double? fpsOverride = null)
+    {
+        if (fpsOverride.HasValue)
+            return double.IsFinite(fpsOverride.Value) ? Math.Clamp(fpsOverride.Value, MinPreviewFps, MaxPreviewFps) : DefaultPreviewFps;
+
+        if (Environment.GetEnvironmentVariable(PreviewFpsEnvVar) is { Length: > 0 } rawFps &&
+            double.TryParse(rawFps.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double envFps) &&
+            double.IsFinite(envFps))
+        {
+            return Math.Clamp(envFps, MinPreviewFps, MaxPreviewFps);
+        }
+
+        return DefaultPreviewFps;
+    }
+
+    public static int ResolvePreviewWidth(int? widthOverride = null)
+    {
+        if (widthOverride.HasValue)
+            return Math.Clamp(widthOverride.Value, MinPreviewWidth, MaxPreviewWidth);
+
+        if (Environment.GetEnvironmentVariable(PreviewWidthEnvVar) is { Length: > 0 } rawWidth &&
+            int.TryParse(rawWidth.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int envWidth))
+        {
+            return Math.Clamp(envWidth, MinPreviewWidth, MaxPreviewWidth);
+        }
+
+        return DefaultPreviewWidth;
+    }
+
+    public static (int TargetPeriodMs, int MaxPreviewWidth) ResolvePreviewSettings(
+        double? fpsOverride = null,
+        int? widthOverride = null)
+    {
+        double fps = ResolvePreviewFps(fpsOverride);
+        int width = ResolvePreviewWidth(widthOverride);
+        int targetPeriodMs = Math.Max(1, (int)Math.Round(1000.0 / fps));
+        return (targetPeriodMs, width);
     }
 
     // Guards the games and their fields.
@@ -219,69 +291,470 @@ internal sealed class GameMonitor : IDisposable
         }
         Changed?.Invoke();
 
-        while (!_stop.IsCancellationRequested && client.IsOpen)
+        using var gameCts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+        _ = Task.Run(() => PollFramesAsync(g, client, gameCts.Token));
+
+        try
         {
-            (nint, System.Drawing.Size, bool, long, bool, bool, bool) before = default, after = default;
-            try
+            while (!_stop.IsCancellationRequested && client.IsOpen)
             {
-                await Task.Delay(1000, _stop.Token).ConfigureAwait(false);
-                bool attached;
-                lock (Sync)
-                    attached = g.Attached;
-                // A game busy loading may miss the first attach; it closes if none arrives in 30 s.
-                if (!attached)
-                    await TryAttach(g, client).ConfigureAwait(false);
-                var state = await client.CallAsync("state", CallTimeout, _stop.Token).ConfigureAwait(false);
-                JsonObject? ping = null;
-                if (GameClient.IsOk(state) && state["hwnd"] is null)
-                    ping = await client.CallAsync("ping", CallTimeout, _stop.Token).ConfigureAwait(false);
+                (nint, System.Drawing.Size, bool, long, bool, bool, bool, bool) before = default, after = default;
+                try
+                {
+                    await Task.Delay(1000, _stop.Token).ConfigureAwait(false);
+                    bool attached;
+                    lock (Sync)
+                        attached = g.Attached;
+                    // A game busy loading may miss the first attach; it closes if none arrives in 30 s.
+                    if (!attached)
+                        await TryAttach(g, client).ConfigureAwait(false);
+                    var state = await client.CallAsync("state", CallTimeout, _stop.Token).ConfigureAwait(false);
+                    JsonObject? ping = null;
+                    if (GameClient.IsOk(state) && state["hwnd"] is null)
+                        ping = await client.CallAsync("ping", CallTimeout, _stop.Token).ConfigureAwait(false);
+                    lock (Sync)
+                    {
+                        before = Look(g);
+                        if (GameClient.IsOk(state))
+                        {
+                            g.Failures = 0;
+                            g.Apply(state, DateTime.Now);
+                            if (ping is not null && GameClient.IsOk(ping))
+                                g.Apply(ping, DateTime.Now);
+                        }
+                        else
+                        {
+                            g.Failures++;
+                        }
+                        after = Look(g);
+                    }
+                }
+                catch (GameClientException e) when (e.Code == "timeout")
+                {
+                    bool first;
+                    lock (Sync)
+                    {
+                        before = Look(g);
+                        first = ++g.Failures == 3;
+                        after = Look(g);
+                    }
+                    if (first)
+                        ManagerLog.Write($"game {g.Pid} is not answering");
+                }
+                catch (GameClientException)
+                {
+                    break; // closed: OnClosed removes it
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                // The window repaints every second anyway (the status line); a layout is needed only
+                // when something it depends on changed.
+                if (before != after)
+                    Changed?.Invoke();
+            }
+        }
+        finally
+        {
+            gameCts.Cancel();
+        }
+    }
+
+    // Preview frame loop for Android / frame-stream tiles with Hwnd == 0.
+    // Prefers 30-60 FPS WebSocket binary push streaming (`op:"stream"` + `BDFR` JPEG/PNG frames)
+    // and automatically falls back to compact `screenshot` polling for older mods or ADB-only bridges.
+    // Automatically stops/pauses when the tile is hidden, the manager window is minimized, or an emulator HWND appears.
+    private async Task PollFramesAsync(Game g, GameClient client, CancellationToken ct)
+    {
+        int targetPeriodMs = _previewPeriodMs;
+        int maxPreviewWidth = _previewMaxWidth;
+        int minDelayMs = Math.Min(10, targetPeriodMs);
+        int streamFps = Math.Clamp((int)Math.Round(_streamFps), 1, 60);
+        byte[]? spareBgra = null;
+        byte[]? spareEncoded = null;
+
+        bool streamSupported = true;
+        bool streamActive = false;
+        bool streamRestartedAfterStall = false;
+        long lastStreamFrameAt = 0;
+        long nextStreamAttemptAt = 0;
+
+        var frameSignal = new SemaphoreSlim(0, 1);
+        object frameGate = new();
+        BdfrFrameHeader pendingHeader = default;
+        byte[]? pendingPayload = null;
+        int pendingPayloadLen = 0;
+        bool hasPendingFrame = false;
+        bool signalDisposed = false;
+
+        void OnBinary(GameClient _, ReadOnlyMemory<byte> data)
+        {
+            if (!WicImageDecoder.TryParseBdfrFrame(data.Span, out var header, out var payload))
+                return;
+
+            lock (frameGate)
+            {
+                if (signalDisposed)
+                    return;
+                byte[] buf = pendingPayload is not null && pendingPayload.Length >= payload.Length
+                    ? pendingPayload
+                    : new byte[payload.Length];
+                payload.CopyTo(buf);
+                pendingHeader = header;
+                pendingPayload = buf;
+                pendingPayloadLen = payload.Length;
+                hasPendingFrame = true;
+                if (frameSignal.CurrentCount == 0)
+                    frameSignal.Release();
+            }
+        }
+
+        client.Binary += OnBinary;
+        try
+        {
+            while (!ct.IsCancellationRequested && client.IsOpen)
+            {
+                bool shouldPoll;
+                bool clearSpare = false;
                 lock (Sync)
                 {
-                    before = Look(g);
-                    if (GameClient.IsOk(state))
+                    if (_stopped || !_games.Contains(g) || g.Closing)
+                        return;
+                    if (g.Hwnd != 0)
                     {
-                        g.Failures = 0;
-                        g.Apply(state, DateTime.Now);
-                        if (ping is not null && GameClient.IsOk(ping))
-                            g.Apply(ping, DateTime.Now);
+                        clearSpare = true;
+                        if (g.FrameBgra is not null)
+                        {
+                            g.FrameBgra = null;
+                            g.FrameW = 0;
+                            g.FrameH = 0;
+                        }
                     }
-                    else
-                    {
-                        g.Failures++;
-                    }
-                    after = Look(g);
+                    shouldPoll = g.Connected && g.UsesFrameStream && g.TileVisible;
                 }
-            }
-            catch (GameClientException e) when (e.Code == "timeout")
-            {
-                bool first;
-                lock (Sync)
+                if (clearSpare)
+                    spareBgra = null;
+
+                if (!shouldPoll)
                 {
-                    before = Look(g);
-                    first = ++g.Failures == 3;
-                    after = Look(g);
+                    if (streamActive)
+                    {
+                        streamActive = false;
+                        streamRestartedAfterStall = false;
+                        lock (frameGate)
+                        {
+                            hasPendingFrame = false;
+                            pendingPayloadLen = 0;
+                        }
+                        await StopStreamBestEffortAsync(client, TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                    }
+                    try
+                    {
+                        await Task.Delay(400, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+                    continue;
                 }
-                if (first)
-                    ManagerLog.Write($"game {g.Pid} is not answering");
+
+                if (streamSupported && !streamActive && Environment.TickCount64 >= nextStreamAttemptAt)
+                {
+                    try
+                    {
+                        var startReply = await client.CallAsync(
+                            new JsonObject
+                            {
+                                ["op"] = "stream",
+                                ["action"] = "start",
+                                ["fps"] = streamFps,
+                                ["maxWidth"] = maxPreviewWidth,
+                                ["quality"] = 75,
+                            },
+                            TimeSpan.FromSeconds(3),
+                            ct).ConfigureAwait(false);
+
+                        if (GameClient.IsOk(startReply) &&
+                            startReply["streaming"] is JsonValue sv &&
+                            sv.TryGetValue(out bool streaming) &&
+                            streaming)
+                        {
+                            streamActive = true;
+                            lastStreamFrameAt = Environment.TickCount64;
+                            continue;
+                        }
+
+                        if (IsStreamPermanentlyUnsupported(startReply))
+                            streamSupported = false;
+                        else
+                            nextStreamAttemptAt = Environment.TickCount64 + 500;
+                    }
+                    catch (GameClientException e) when (e.Code == "timeout")
+                    {
+                        nextStreamAttemptAt = Environment.TickCount64 + 500;
+                    }
+                    catch (GameClientException)
+                    {
+                        return;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+                }
+
+                if (streamActive)
+                {
+                    try
+                    {
+                        await frameSignal.WaitAsync(400, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
+
+                    BdfrFrameHeader header = default;
+                    byte[]? encodedBuf = null;
+                    int encodedLen = 0;
+                    lock (frameGate)
+                    {
+                        if (hasPendingFrame && pendingPayload is not null && pendingPayloadLen > 0)
+                        {
+                            header = pendingHeader;
+                            encodedBuf = pendingPayload;
+                            encodedLen = pendingPayloadLen;
+                            pendingPayload = spareEncoded;
+                            pendingPayloadLen = 0;
+                            hasPendingFrame = false;
+                        }
+                    }
+
+                    if (encodedBuf is not null)
+                    {
+                        bool decodedOk = false;
+                        byte[] bgra = [];
+                        int fw = 0, fh = 0;
+                        int origW = header.OrigWidth;
+                        int origH = header.OrigHeight;
+                        try
+                        {
+                            ReadOnlySpan<byte> payloadSpan = encodedBuf.AsSpan(0, encodedLen);
+                            if (header.Format == WicImageDecoder.BdfrFormatJpeg)
+                            {
+                                decodedOk = WicImageDecoder.TryDecodeBgra(
+                                    payloadSpan,
+                                    spareBgra,
+                                    out bgra,
+                                    out fw,
+                                    out fh);
+                            }
+                            else if (header.Format == WicImageDecoder.BdfrFormatPng)
+                            {
+                                decodedOk = PngDecoder.TryDecodeBgra(
+                                    payloadSpan,
+                                    maxPreviewWidth,
+                                    spareBgra,
+                                    out bgra,
+                                    out fw,
+                                    out fh,
+                                    out int pngOrigW,
+                                    out int pngOrigH);
+                                if (origW <= 0)
+                                    origW = pngOrigW;
+                                if (origH <= 0)
+                                    origH = pngOrigH;
+                            }
+                        }
+                        finally
+                        {
+                            spareEncoded = encodedBuf;
+                        }
+
+                        lastStreamFrameAt = Environment.TickCount64;
+                        streamRestartedAfterStall = false;
+                        if (decodedOk)
+                            CommitFrame(g, bgra, fw, fh, origW, origH, ref spareBgra);
+                    }
+                    else if (!streamRestartedAfterStall && Environment.TickCount64 - lastStreamFrameAt > 4000)
+                    {
+                        // Stream went quiet (e.g. game restarted/reconnected); try re-issuing stream start once.
+                        streamRestartedAfterStall = true;
+                        streamActive = false;
+                        nextStreamAttemptAt = 0;
+                    }
+
+                    continue;
+                }
+
+                // Fallback compact screenshot polling (older mods, ADB-only bridges, or while retrying stream start).
+                long started = Environment.TickCount64;
+                bool ok = false;
+                try
+                {
+                    var reply = await client.CallAsync(
+                        new JsonObject
+                        {
+                            ["op"] = "screenshot",
+                            ["preferNative"] = true,
+                            ["maxWidth"] = maxPreviewWidth,
+                            ["compact"] = true,
+                        },
+                        TimeSpan.FromSeconds(5),
+                        ct).ConfigureAwait(false);
+
+                    if (GameClient.IsOk(reply))
+                    {
+                        string? b64 = (string?)reply["data"] ?? (string?)reply["base64"];
+                        if (!string.IsNullOrWhiteSpace(b64))
+                        {
+                            int maxBytes = ((b64.Length + 3) / 4) * 3;
+                            byte[] imgBuf = ArrayPool<byte>.Shared.Rent(maxBytes);
+                            bool decodedOk = false;
+                            byte[] bgra = [];
+                            int fw = 0, fh = 0, origW = 0, origH = 0;
+                            try
+                            {
+                                if (Convert.TryFromBase64String(b64, imgBuf, out int imgLen))
+                                {
+                                    decodedOk = PngDecoder.TryDecodeBgra(
+                                        imgBuf.AsSpan(0, imgLen),
+                                        maxPreviewWidth,
+                                        spareBgra,
+                                        out bgra,
+                                        out fw,
+                                        out fh,
+                                        out origW,
+                                        out origH);
+                                }
+                            }
+                            finally
+                            {
+                                ArrayPool<byte>.Shared.Return(imgBuf);
+                            }
+
+                            if (decodedOk)
+                            {
+                                CommitFrame(g, bgra, fw, fh, origW, origH, ref spareBgra);
+                                ok = true;
+                            }
+                        }
+                    }
+                }
+                catch (FormatException)
+                {
+                }
+                catch (GameClientException e) when (e.Code == "timeout")
+                {
+                }
+                catch (GameClientException)
+                {
+                    return;
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                int delayMs = ok
+                    ? Math.Max(minDelayMs, targetPeriodMs - (int)(Environment.TickCount64 - started))
+                    : 1000;
+                if (streamSupported)
+                {
+                    long untilRetry = Math.Max(minDelayMs, nextStreamAttemptAt - Environment.TickCount64);
+                    delayMs = (int)Math.Min(delayMs, untilRetry);
+                }
+                try
+                {
+                    await Task.Delay(delayMs, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
             }
-            catch (GameClientException)
+        }
+        finally
+        {
+            client.Binary -= OnBinary;
+            if (streamActive && client.IsOpen)
+                await StopStreamBestEffortAsync(client, TimeSpan.FromMilliseconds(500)).ConfigureAwait(false);
+            lock (frameGate)
             {
-                break; // closed: OnClosed removes it
+                signalDisposed = true;
+                hasPendingFrame = false;
+                pendingPayload = null;
+                pendingPayloadLen = 0;
             }
-            catch (OperationCanceledException)
+            frameSignal.Dispose();
+        }
+    }
+
+    private void CommitFrame(Game g, byte[] bgra, int fw, int fh, int origW, int origH, ref byte[]? spareBgra)
+    {
+        bool updated = false;
+        lock (Sync)
+        {
+            if (_games.Contains(g) && !g.Closing && g.Hwnd == 0)
             {
-                break;
+                byte[]? previous = g.FrameBgra;
+                g.FrameBgra = bgra;
+                g.FrameW = fw;
+                g.FrameH = fh;
+                g.FrameSeq++;
+                if (g.ClientSize.Width <= 0 || g.ClientSize.Height <= 0)
+                {
+                    int cw = origW > 0 ? origW : fw;
+                    int ch = origH > 0 ? origH : fh;
+                    g.ClientSize = new System.Drawing.Size(cw, ch);
+                }
+                updated = true;
+                if (!ReferenceEquals(previous, bgra))
+                    spareBgra = previous;
             }
-            // The window repaints every second anyway (the status line); a layout is needed only
-            // when something it depends on changed.
-            if (before != after)
-                Changed?.Invoke();
+        }
+        if (updated)
+            Changed?.Invoke();
+    }
+
+    private static bool IsStreamPermanentlyUnsupported(JsonObject reply)
+    {
+        string code = ((string?)reply["code"] ?? "").Trim();
+        string error = ((string?)reply["error"] ?? "").Trim();
+        return IsPermanentStreamErrorToken(code) || IsPermanentStreamErrorToken(error);
+    }
+
+    private static bool IsPermanentStreamErrorToken(string token) =>
+        token.Equals("unsupported", StringComparison.OrdinalIgnoreCase) ||
+        token.Equals("unavailable", StringComparison.OrdinalIgnoreCase) ||
+        token.Equals("unknown_op", StringComparison.OrdinalIgnoreCase) ||
+        token.Equals("unknown op", StringComparison.OrdinalIgnoreCase) ||
+        token.Equals("ERR_HYBRID_REQUIRED", StringComparison.OrdinalIgnoreCase);
+
+    private static async Task StopStreamBestEffortAsync(GameClient client, TimeSpan timeout)
+    {
+        if (!client.IsOpen)
+            return;
+        try
+        {
+            await client.CallAsync(
+                new JsonObject
+                {
+                    ["op"] = "stream",
+                    ["action"] = "stop",
+                },
+                timeout).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is GameClientException or OperationCanceledException)
+        {
         }
     }
 
     // What the window's layout, thumbnail and pointer depend on.
-    private static (nint, System.Drawing.Size, bool, long, bool, bool, bool) Look(Game g) =>
-        (g.Hwnd, g.ClientSize, g.Failures >= 3, g.Synthetic, g.Attached, g.Grabbed, g.Audio);
+    private static (nint, System.Drawing.Size, bool, long, bool, bool, bool, bool) Look(Game g) =>
+        (g.Hwnd, g.ClientSize, g.Failures >= 3, g.Synthetic, g.Attached, g.Grabbed, g.Audio, g.UsesFrameStream);
 
     private async Task TryAttach(Game g, GameClient client)
     {

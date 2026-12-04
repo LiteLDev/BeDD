@@ -37,8 +37,20 @@ internal sealed class Game(GameEndpoint endpoint)
     public bool Grabbed;
     // The user controls this game (the window's keyboard and mouse go to it).
     public bool Controlled;
+    // Android / frame-stream preview state (Track B fallback when Hwnd == 0).
+    public bool IsAndroid;
+    public string AndroidMode = "";
+    public string PreviewMode = "";
+    public bool TileVisible = true;
+    public byte[]? FrameBgra;
+    public int FrameW;
+    public int FrameH;
+    public long FrameSeq;
     public KillJob? Job;
     public string JobNote = "";
+
+    public bool HasFrame => FrameBgra is { Length: > 0 } && FrameW > 0 && FrameH > 0;
+    public bool UsesFrameStream => Hwnd == 0 && (IsAndroid || string.Equals(PreviewMode, "frame", StringComparison.OrdinalIgnoreCase));
 
     // UI thread only
     public nint Thumb;
@@ -65,9 +77,23 @@ internal sealed class Game(GameEndpoint endpoint)
     {
         if (reply["hwnd"] is JsonValue h && h.TryGetValue(out long hwnd))
             Hwnd = (nint)hwnd;
-        if (reply["client"] is JsonObject c && c["w"] is JsonValue w && c["h"] is JsonValue hh &&
-            w.TryGetValue(out int cw) && hh.TryGetValue(out int ch))
-            ClientSize = new Size(cw, ch);
+        if (reply["platform"] is JsonValue plat && plat.TryGetValue(out string? p) &&
+            string.Equals(p, "android", StringComparison.OrdinalIgnoreCase))
+            IsAndroid = true;
+        if (reply["androidMode"] is JsonValue am && am.TryGetValue(out string? mode) && !string.IsNullOrWhiteSpace(mode))
+            AndroidMode = mode.Trim();
+        if (reply["previewMode"] is JsonValue pm && pm.TryGetValue(out string? pmode) && !string.IsNullOrWhiteSpace(pmode))
+            PreviewMode = pmode.Trim();
+        if (reply["client"] is JsonObject c)
+        {
+            int cw = 0, ch = 0;
+            bool hasW = (c["w"] is JsonValue w && w.TryGetValue(out cw)) ||
+                        (c["width"] is JsonValue w2 && w2.TryGetValue(out cw));
+            bool hasH = (c["h"] is JsonValue hh && hh.TryGetValue(out ch)) ||
+                        (c["height"] is JsonValue h2 && h2.TryGetValue(out ch));
+            if (hasW && hasH && cw > 0 && ch > 0)
+                ClientSize = new Size(cw, ch);
+        }
         if (reply["audio"] is JsonValue a && a.TryGetValue(out bool audio))
             Audio = audio;
         if (reply["grabbed"] is JsonValue gr && gr.TryGetValue(out bool grabbed))
@@ -93,7 +119,8 @@ internal sealed class Game(GameEndpoint endpoint)
             return ("not attached", GameStatusKind.Bad);
         if (Failures >= 3)
             return ("not answering", GameStatusKind.Bad);
-        if (Hwnd == 0)
+        bool ready = Hwnd != 0 || (UsesFrameStream && ((ClientSize.Width > 0 && ClientSize.Height > 0) || HasFrame));
+        if (!ready)
             return ("starting", GameStatusKind.Idle);
         if (Controlled)
             return (Extras("controlled"), GameStatusKind.Active);
