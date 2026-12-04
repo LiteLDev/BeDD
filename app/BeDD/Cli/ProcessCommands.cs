@@ -104,7 +104,7 @@ internal static class ProcessCommands
         });
     }
 
-    private sealed record Target(int Pid, string Instance);
+    private sealed record Target(int Pid, string Instance, GameEndpoint? Endpoint = null);
 
     private static int Stop(Ctx ctx)
     {
@@ -134,7 +134,7 @@ internal static class ProcessCommands
         var failed = new List<string>();
         foreach (var t in targets)
         {
-            bool ok = Launcher.Kill(t.Pid, TimeSpan.FromSeconds(10));
+            bool ok = TryGracefulAndroidClose(t) || Launcher.Kill(t.Pid, TimeSpan.FromSeconds(10));
             json.Add((JsonNode)new JsonObject { ["pid"] = t.Pid, ["instance"] = t.Instance, ["stopped"] = ok });
             (ok ? stopped : failed).Add(t.Pid.ToString(CultureInfo.InvariantCulture));
             if (ok)
@@ -173,8 +173,43 @@ internal static class ProcessCommands
             return new Target(pid, Launcher.InstanceOf(exe));
         var file = Path.Combine(Paths.Run, pid.ToString(CultureInfo.InvariantCulture) + ".json");
         if (Discovery.Read(file) is { } ep && ep.Pid == pid && Launcher.IsBeDDProcess(ep))
-            return new Target(pid, ep.Instance);
+            return new Target(pid, ep.Instance, ep);
         throw CliError.Conflict("ERR_NOT_BEDD", $"pid {pid} ({exe}) is not a BeDD game", $"{Dispatcher.ProgramName} ps --all");
+    }
+
+    private static bool TryGracefulAndroidClose(Target target)
+    {
+        var ep = target.Endpoint;
+        if (ep is null || ep.InstanceDir.Length > 0)
+            return false;
+        if (!ep.Instance.StartsWith("android-vm:", StringComparison.OrdinalIgnoreCase) &&
+            !ep.Instance.StartsWith("android-device:", StringComparison.OrdinalIgnoreCase) &&
+            !ep.Instance.StartsWith("android:", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        try
+        {
+            SendCloseAsync(ep).GetAwaiter().GetResult();
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(8);
+            while (DateTime.UtcNow < deadline)
+            {
+                if (!Discovery.IsAlive(ep.Pid))
+                    return true;
+                Thread.Sleep(50);
+            }
+        }
+        catch (Exception)
+        {
+        }
+        return !Discovery.IsAlive(ep.Pid);
+    }
+
+    private static async Task SendCloseAsync(GameEndpoint ep)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await using var client = await GameClient.ConnectAsync(ep, TimeSpan.FromSeconds(2), cts.Token).ConfigureAwait(false);
+        await client.CallAsync("close", TimeSpan.FromSeconds(4), cts.Token).ConfigureAwait(false);
     }
 
     // Asks on the console; false without one (input redirected to nothing, or no console at all).

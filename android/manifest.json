@@ -1,0 +1,7 @@
+{
+  "name": "BeDD Android",
+  "entry": "libbedd_android.so",
+  "version": "0.1.0",
+  "type": "preload-native",
+  "author": "BeDD"
+}

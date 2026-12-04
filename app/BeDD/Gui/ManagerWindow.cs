@@ -631,9 +631,11 @@ internal sealed unsafe class ManagerWindow
                 shown[i].Caption = tiles[i].Caption;
                 shown[i].Body = tiles[i].Body;
             }
+            bool minimized = PInvoke.IsIconic(_hwnd);
             foreach (var g in _monitor.Games)
             {
-                bool visible = shown.Contains(g);
+                bool visible = !minimized && shown.Contains(g);
+                g.TileVisible = visible;
                 if (!visible)
                     g.Tile = g.Caption = g.Body = Rectangle.Empty;
                 UpdateThumb(g, visible);
@@ -663,6 +665,15 @@ internal sealed unsafe class ManagerWindow
         if (g.Hwnd == 0 || !PInvoke.IsWindow(source))
         {
             DropThumb(g);
+            if (visible && g.UsesFrameStream)
+            {
+                var src = g.HasFrame ? new Size(g.FrameW, g.FrameH) : g.ClientSize;
+                if (src.Width > 0 && src.Height > 0)
+                {
+                    g.Source = src;
+                    g.Dest = TileLayout.Fit(g.Body, src);
+                }
+            }
             return;
         }
         if (g.Thumb == 0 || g.ThumbSource != g.Hwnd)
@@ -799,11 +810,57 @@ internal sealed unsafe class ManagerWindow
                     Text(dc, g.Subtitle, _small, Text2, subBox, DRAW_TEXT_FORMAT.DT_LEFT);
                 if (g.Thumb == 0)
                 {
-                    string what = g.Closing ? "closing…" : !g.Connected ? "connecting…" : g.Hwnd == 0 ? "starting…" : "";
-                    Text(dc, what, _font, Text2, g.Body, DRAW_TEXT_FORMAT.DT_CENTER);
+                    if (g.HasFrame && g.FrameBgra is { } bgra)
+                    {
+                        var dest = TileLayout.Fit(g.Body, new Size(g.FrameW, g.FrameH));
+                        g.Dest = dest;
+                        if (dest.Width > 0 && dest.Height > 0)
+                            DrawFrame(dc, bgra, g.FrameW, g.FrameH, dest);
+                    }
+                    else
+                    {
+                        string what = g.Closing ? "closing…"
+                            : !g.Connected ? "connecting…"
+                            : g.UsesFrameStream ? "loading frame…"
+                            : g.Hwnd == 0 ? "starting…" : "";
+                        Text(dc, what, _font, Text2, g.Body, DRAW_TEXT_FORMAT.DT_CENTER);
+                    }
                 }
             }
         }
+    }
+
+    private static void DrawFrame(HDC dc, byte[] bgra, int srcW, int srcH, Rectangle dest)
+    {
+        if (srcW <= 0 || srcH <= 0 || dest.Width <= 0 || dest.Height <= 0 || bgra.Length < srcW * srcH * 4)
+            return;
+        var bmi = new BITMAPINFO
+        {
+            bmiHeader = new BITMAPINFOHEADER
+            {
+                biSize = (uint)sizeof(BITMAPINFOHEADER),
+                biWidth = srcW,
+                biHeight = -srcH, // top-down BGRA32 DIB
+                biPlanes = 1,
+                biBitCount = 32,
+                biCompression = 0, // BI_RGB
+            },
+        };
+        int oldMode = PInvoke.SetStretchBltMode(dc, STRETCH_BLT_MODE.HALFTONE);
+        PInvoke.SetBrushOrgEx(dc, 0, 0, null);
+        fixed (byte* pixels = bgra)
+        {
+            PInvoke.StretchDIBits(
+                dc,
+                dest.Left, dest.Top, dest.Width, dest.Height,
+                0, 0, srcW, srcH,
+                pixels,
+                &bmi,
+                DIB_USAGE.DIB_RGB_COLORS,
+                ROP_CODE.SRCCOPY);
+        }
+        if (oldMode != 0)
+            PInvoke.SetStretchBltMode(dc, (STRETCH_BLT_MODE)oldMode);
     }
 
     private static void Fill(HDC dc, Rectangle r, COLORREF color)

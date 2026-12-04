@@ -127,3 +127,13 @@ GetKeyState
 MapVirtualKey
 ImmAssociateContextEx
 GetAsyncKeyState
+EnumWindows
+GetWindow
+GetWindowLong
+SetWindowLong
+GetWindowPlacement
+SetWindowPlacement
+WINDOWPLACEMENT
+StretchDIBits
+SetStretchBltMode
+SetBrushOrgEx

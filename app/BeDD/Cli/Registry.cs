@@ -15,6 +15,7 @@ public static class Registry
         ["server"] = "Bedrock Dedicated Servers for the client+server mode",
         ["manager"] = "the manager window that shows every BeDD game",
         ["process"] = "running BeDD games (alias: ps)",
+        ["android"] = "Android VM (emulator) and physical device targets over ADB",
     };
     private static readonly Dictionary<string, string> TopAliases = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -39,7 +40,7 @@ public static class Registry
 
     public static IReadOnlyDictionary<string, string> Nouns => NounSummaries;
 
-    // The command named by the first one or two words of args, and how many words it took.
+    // The command named by the first one, two, or three words of args, and how many words it took.
     public static (Command? Command, int Words) Find(IReadOnlyList<string> words)
     {
         var commands = Commands;
@@ -52,6 +53,20 @@ public static class Registry
             if (aliased is not null)
                 return (aliased, 1);
         }
+        if (words.Count >= 3)
+        {
+            string prefix = first + " " + words[1];
+            string three = prefix + " " + words[2];
+            foreach (var c in commands)
+            {
+                if (string.Equals(c.Path, three, StringComparison.OrdinalIgnoreCase))
+                    return (c, 3);
+                if (c.Path.StartsWith(prefix + " ", StringComparison.OrdinalIgnoreCase) &&
+                    c.Path.IndexOf(' ', prefix.Length + 1) < 0 &&
+                    c.Aliases.Any(a => string.Equals(prefix + " " + a, three, StringComparison.OrdinalIgnoreCase)))
+                    return (c, 3);
+            }
+        }
         if (words.Count >= 2)
         {
             string two = first + " " + words[1];
@@ -60,6 +75,7 @@ public static class Registry
                 if (string.Equals(c.Path, two, StringComparison.OrdinalIgnoreCase))
                     return (c, 2);
                 if (c.Path.StartsWith(first + " ", StringComparison.OrdinalIgnoreCase) &&
+                    c.Path.IndexOf(' ', first.Length + 1) < 0 &&
                     c.Aliases.Any(a => string.Equals(first + " " + a, two, StringComparison.OrdinalIgnoreCase)))
                     return (c, 2);
             }

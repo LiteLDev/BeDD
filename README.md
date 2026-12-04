@@ -114,7 +114,15 @@ non-zero with a hint on failure. `BeDD.exe ps` lists running games (`--json`: wi
   module next to the game, whose speed it leads ([modes](https://levimc.org/BeDD/guide/modes)).
 - **Manager window**: `BeDD.exe` without arguments (the first `launch` starts it) is the only place games show up;
   it never takes the focus. Closing it closes every game in it (it asks first); a game it does not attach within
-  30 s, or loses, closes itself. `BeDD.exe manager status|stop`.
+  30 s, or loses, closes itself. `BeDD.exe manager open|status|stop`.
+- **Android (VM and physical devices)**: `BeDD.exe android` drives Minecraft Bedrock on Android emulators and
+  physical devices over ADB and a local WebSocket proxy with the same protocol. `android vm setup` downloads
+  `platform-tools`, the emulator, and a Google Play system image in pure C# (no Android Studio or Java needed);
+  `android vm create|config|auth|start|stop|remove` manages AVDs and Google Play sign-in; `android mod install`
+  deploys or updates the native ARM64 PreLoader mod (`android/`); and
+  `android launch --avd <name> --version <ver> --json` checks Google sign-in, syncs the mod, launches the
+  LeviLauncher instance directly, and opens it in the manager window (zero-copy DWM thumbnail by default for VMs,
+  or GLES 3.0 PBO `BDFR` JPEG stream for `--headless` VMs and physical devices).
 - **Harness**:
 
   ```
