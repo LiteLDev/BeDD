@@ -28,6 +28,12 @@ public:
     [[nodiscard]] uint64_t id() const noexcept { return mId; }
     bool                   send(uint8_t opcode, std::initializer_list<std::string_view> parts);
     bool                   sendText(std::string_view text) { return send(kText, {text}); }
+    bool                   sendBinary(std::string_view data) { return send(kBinary, {data}); }
+    /// Non-stalling binary frame send for high-rate video streams.
+    /// Drops cleanly (returns true, *droppedOut = true) when mSendMutex is busy or socket
+    /// is backpressured before any byte of the frame is written. Closes the connection and
+    /// returns false if a partial frame stalls past maxStallMs or the socket errors.
+    bool                   sendBinaryStream(std::string_view data, int maxStallMs = 300, bool* droppedOut = nullptr);
     void                   close(uint16_t code, std::string_view reason);
     [[nodiscard]] bool     closed() const noexcept { return mClosed.load(std::memory_order_acquire); }
 

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text;
@@ -24,6 +25,13 @@ public sealed record AdbDevice(string Serial, string State, string Model, string
     public string TargetMode => IsEmulator ? "vm" : "device";
 }
 
+public interface IAndroidInputSession : IDisposable
+{
+    bool SupportsMotionEvent { get; }
+    bool SupportsMouseScroll { get; }
+    bool TryExecute(string command, int timeoutMs = 2500);
+}
+
 public interface IAdbClient
 {
     List<AdbDevice> ListDevices();
@@ -32,6 +40,7 @@ public interface IAdbClient
     (int ExitCode, string Stdout, string Stderr) Shell(string serial, string args, int timeoutMs = 15000);
     byte[] ExecOutBytes(string serial, string args, int timeoutMs = 30000);
     (int Width, int Height) GetScreenSize(string serial);
+    (int Width, int Height) TryGetDisplaySize(string serial) => GetScreenSize(serial);
 
     string Connect(string hostPort) => throw new NotSupportedException("Connect is not implemented");
     string Pair(string hostPort, string code) => throw new NotSupportedException("Pair is not implemented");
@@ -67,6 +76,7 @@ public interface IAdbClient
 
     string DumpLogcat(string serial, string tag, int maxLines = 200) => "";
     NativeModEndpoint? DiscoverNativeEndpoint(string serial) => null;
+    IAndroidInputSession? OpenInputSession(string serial) => null;
 }
 
 // Thin wrapper around adb.exe for listing devices, port forwarding, shell commands and screencap.
@@ -254,6 +264,26 @@ public sealed class AdbClient : IAdbClient
         return ParseScreenSize(stdout);
     }
 
+    public (int Width, int Height) TryGetDisplaySize(string serial)
+    {
+        if (string.IsNullOrWhiteSpace(serial))
+            throw new ArgumentException("serial is required", nameof(serial));
+        try
+        {
+            var (exit, stdout, _) = Shell(serial, "dumpsys window displays", 10000);
+            if (exit == 0)
+            {
+                var (w, h) = ParseDisplaySizeFromDumpsys(stdout);
+                if (w > 0 && h > 0)
+                    return (w, h);
+            }
+        }
+        catch (Exception)
+        {
+        }
+        return GetScreenSize(serial);
+    }
+
     public string Connect(string hostPort)
     {
         if (string.IsNullOrWhiteSpace(hostPort))
@@ -399,11 +429,20 @@ public sealed class AdbClient : IAdbClient
             throw new ArgumentException("serial is required", nameof(serial));
         if (string.IsNullOrWhiteSpace(tag))
             throw new ArgumentException("tag is required", nameof(tag));
+        return DumpLogcatTags(serial, maxLines, tag.Trim());
+    }
+
+    private string DumpLogcatTags(string serial, int maxLines, params string[] tags)
+    {
         // Do NOT pass `-t <n>` before `-s <tag>:I`: Android logcat applies `-t` to the unfiltered
         // global buffer, which drops older low-volume tag lines when system logs are noisy.
-        var (exit, stdout, _) = RunText(
-            ["-s", serial, "logcat", "-d", "-s", $"{tag.Trim()}:I"],
-            15000);
+        var args = new List<string>(5 + tags.Length) { "-s", serial, "logcat", "-d", "-s" };
+        foreach (string t in tags)
+        {
+            if (!string.IsNullOrWhiteSpace(t))
+                args.Add($"{t.Trim()}:I");
+        }
+        var (exit, stdout, _) = RunText(args, 15000);
         if (exit != 0)
             return "";
         int limit = Math.Max(1, maxLines);
@@ -418,7 +457,7 @@ public sealed class AdbClient : IAdbClient
 
         try
         {
-            string logcat = DumpLogcat(serial, "BeDD", 200);
+            string logcat = DumpLogcatTags(serial, 200, "BeDD", "BeDDAndroid");
             var fromLogcat = ParseLogcatEndpoint(logcat, pid => IsRemotePidAlive(serial, pid));
             if (fromLogcat is not null)
                 return fromLogcat;
@@ -428,25 +467,77 @@ public sealed class AdbClient : IAdbClient
             // Fall through to run-file discovery.
         }
 
-        string[] runFiles =
-        [
-            "/sdcard/Android/media/org.levimc.launcher/bedd_run.json",
-            "/data/local/tmp/bedd_run.json",
-        ];
-        foreach (string path in runFiles)
+        const string runFileScanCmd =
+            "for p in /sdcard/Android/media/org.levimc.launcher/bedd_run.json " +
+            "/data/local/tmp/bedd_run.json " +
+            "/sdcard/Android/media/org.levimc.launcher/minecraft/*/mods/*/data/bedd_run.json; " +
+            "do [ -f \"$p\" ] && printf '===BEDD_RUN:%s===\\n' \"$p\" && cat \"$p\" 2>/dev/null && printf '\\n'; done";
+
+        try
         {
-            try
+            var (exit, stdout, _) = Shell(serial, runFileScanCmd, 10000);
+            if (exit != 0 || string.IsNullOrWhiteSpace(stdout))
+                return null;
+
+            var candidates = new List<(NativeModEndpoint Endpoint, DateTimeOffset StartedAt, int Order)>();
+            string? currentPath = null;
+            var jsonBuf = new StringBuilder();
+
+            void FlushCandidate()
             {
-                var (exit, stdout, _) = Shell(serial, $"cat {path} 2>/dev/null", 10000);
-                if (exit != 0 || string.IsNullOrWhiteSpace(stdout))
-                    continue;
-                var ep = ParseRunFileEndpoint(stdout, path);
-                if (ep is not null && (ep.Pid <= 0 || IsRemotePidAlive(serial, ep.Pid)))
+                if (currentPath is null || jsonBuf.Length == 0)
+                    return;
+                var (ep, startedAt) = ParseRunFileEndpointWithTimestamp(jsonBuf.ToString(), currentPath);
+                if (ep is not null)
+                    candidates.Add((ep, startedAt, candidates.Count));
+            }
+
+            foreach (string rawLine in stdout.Split('\n'))
+            {
+                string trimmed = rawLine.TrimEnd('\r');
+                if (trimmed.StartsWith("===BEDD_RUN:", StringComparison.Ordinal) &&
+                    trimmed.EndsWith("===", StringComparison.Ordinal) &&
+                    trimmed.Length > "===BEDD_RUN:===".Length)
+                {
+                    FlushCandidate();
+                    currentPath = trimmed["===BEDD_RUN:".Length..^3];
+                    jsonBuf.Clear();
+                }
+                else if (currentPath is not null)
+                {
+                    jsonBuf.AppendLine(trimmed);
+                }
+            }
+            FlushCandidate();
+
+            if (candidates.Count == 0)
+                return null;
+
+            candidates.Sort(static (a, b) =>
+            {
+                int cmp = b.StartedAt.CompareTo(a.StartedAt);
+                if (cmp != 0)
+                    return cmp;
+                cmp = (b.Endpoint.Pid > 0).CompareTo(a.Endpoint.Pid > 0);
+                return cmp != 0 ? cmp : a.Order.CompareTo(b.Order);
+            });
+
+            var pidAliveCache = new Dictionary<int, bool>();
+            foreach (var (ep, _, _) in candidates)
+            {
+                if (ep.Pid <= 0)
+                    return ep;
+                if (!pidAliveCache.TryGetValue(ep.Pid, out bool alive))
+                {
+                    alive = IsRemotePidAlive(serial, ep.Pid);
+                    pidAliveCache[ep.Pid] = alive;
+                }
+                if (alive)
                     return ep;
             }
-            catch (Exception)
-            {
-            }
+        }
+        catch (Exception)
+        {
         }
 
         return null;
@@ -516,10 +607,13 @@ public sealed class AdbClient : IAdbClient
         return null;
     }
 
-    internal static NativeModEndpoint? ParseRunFileEndpoint(string json, string source)
+    internal static NativeModEndpoint? ParseRunFileEndpoint(string json, string source) =>
+        ParseRunFileEndpointWithTimestamp(json, source).Endpoint;
+
+    private static (NativeModEndpoint? Endpoint, DateTimeOffset StartedAt) ParseRunFileEndpointWithTimestamp(string json, string source)
     {
         if (string.IsNullOrWhiteSpace(json))
-            return null;
+            return (null, DateTimeOffset.MinValue);
 
         JsonObject? obj;
         try
@@ -528,10 +622,10 @@ public sealed class AdbClient : IAdbClient
         }
         catch (JsonException)
         {
-            return null;
+            return (null, DateTimeOffset.MinValue);
         }
         if (obj is null)
-            return null;
+            return (null, DateTimeOffset.MinValue);
 
         int port = TryGetInt(obj, "port");
         if (port <= 0)
@@ -545,12 +639,19 @@ public sealed class AdbClient : IAdbClient
             }
         }
         if (port is <= 0 or > 65535)
-            return null;
+            return (null, DateTimeOffset.MinValue);
 
         string token = ((string?)obj["token"] ?? "").Trim();
         int pid = Math.Max(0, TryGetInt(obj, "pid"));
         string runtime = ((string?)obj["runtime"] ?? "").Trim();
-        return new NativeModEndpoint(port, token, pid, source, runtime);
+        DateTimeOffset startedAt = DateTimeOffset.MinValue;
+        string? startedAtRaw = (string?)obj["startedAt"];
+        if (!string.IsNullOrWhiteSpace(startedAtRaw) &&
+            DateTimeOffset.TryParse(startedAtRaw.Trim(), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var parsedTs))
+        {
+            startedAt = parsedTs;
+        }
+        return (new NativeModEndpoint(port, token, pid, source, runtime), startedAt);
     }
 
     private bool IsRemotePidAlive(string serial, int pid)
@@ -712,6 +813,80 @@ public sealed class AdbClient : IAdbClient
         return overrideSize ?? physicalSize ?? (0, 0);
     }
 
+    private static readonly Regex DisplayBlockHeaderRegex =
+        new(@"(?m)^[ \t]*Display(?::\s*mDisplayId=|\s+#)(\d+)\b", RegexOptions.CultureInvariant);
+    private static readonly Regex DumpsysCurSizeRegex =
+        new(@"\bcur=(\d+)x(\d+)\b", RegexOptions.CultureInvariant);
+    private static readonly Regex DumpsysDisplayFramesRegex =
+        new(@"\bDisplayFrames\s+w=(\d+)\s+h=(\d+)\b", RegexOptions.CultureInvariant);
+
+    public static (int Width, int Height) ParseDisplaySizeFromDumpsys(string output)
+    {
+        if (string.IsNullOrWhiteSpace(output))
+            return (0, 0);
+
+        var headers = DisplayBlockHeaderRegex.Matches(output);
+        if (headers.Count > 0)
+        {
+            bool hasPrimaryBlock = false;
+            for (int i = 0; i < headers.Count; i++)
+            {
+                if (!int.TryParse(headers[i].Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int displayId) ||
+                    displayId != 0)
+                {
+                    continue;
+                }
+                hasPrimaryBlock = true;
+                int start = headers[i].Index;
+                int end = i + 1 < headers.Count ? headers[i + 1].Index : output.Length;
+                var size = ParseDisplaySizeFromDumpsysBlock(output[start..end]);
+                if (size.Width > 0 && size.Height > 0)
+                    return size;
+            }
+
+            if (hasPrimaryBlock)
+                return (0, 0);
+
+            for (int i = 0; i < headers.Count; i++)
+            {
+                int start = headers[i].Index;
+                int end = i + 1 < headers.Count ? headers[i + 1].Index : output.Length;
+                var size = ParseDisplaySizeFromDumpsysBlock(output[start..end]);
+                if (size.Width > 0 && size.Height > 0)
+                    return size;
+            }
+
+            return (0, 0);
+        }
+
+        return ParseDisplaySizeFromDumpsysBlock(output);
+    }
+
+    private static (int Width, int Height) ParseDisplaySizeFromDumpsysBlock(string block)
+    {
+        foreach (Match m in DumpsysCurSizeRegex.Matches(block))
+        {
+            if (int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int w) &&
+                int.TryParse(m.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int h) &&
+                w > 0 && h > 0)
+            {
+                return (w, h);
+            }
+        }
+
+        foreach (Match m in DumpsysDisplayFramesRegex.Matches(block))
+        {
+            if (int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int w) &&
+                int.TryParse(m.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int h) &&
+                w > 0 && h > 0)
+            {
+                return (w, h);
+            }
+        }
+
+        return (0, 0);
+    }
+
     // Escapes text for `adb shell input text <arg>`: spaces become %s and POSIX sh metacharacters are backslash-escaped.
     public static string EscapeInputText(string text)
     {
@@ -736,6 +911,13 @@ public sealed class AdbClient : IAdbClient
             }
         }
         return sb.ToString();
+    }
+
+    public IAndroidInputSession? OpenInputSession(string serial)
+    {
+        if (string.IsNullOrWhiteSpace(serial))
+            throw new ArgumentException("serial is required", nameof(serial));
+        return new AdbInputSession(ResolveAdbPath(), serial);
     }
 
     private (int ExitCode, string Stdout, string Stderr) RunText(IReadOnlyList<string> args, int timeoutMs)
@@ -813,6 +995,327 @@ public sealed class AdbClient : IAdbClient
         foreach (var t in tasks)
         {
             _ = t.ContinueWith(static x => _ = x.Exception, TaskContinuationOptions.OnlyOnFaulted);
+        }
+    }
+}
+
+// Persistent `adb -s <serial> shell` session for low-latency, synchronized Android input injection.
+public sealed class AdbInputSession : IAndroidInputSession
+{
+    private const string ProbePrefix = "__BEDD_PROBE__:";
+    private readonly string _adbPath;
+    private readonly string _serial;
+    private readonly object _ioLock = new();
+    private readonly CancellationTokenSource _disposeCts = new();
+    private Process? _proc;
+    private Process? _activeProc;
+    private StreamWriter? _stdin;
+    private BlockingCollection<string?>? _stdoutLines;
+    private long _seq;
+    private int _disposed;
+    private bool _supportsMotionEvent;
+    private bool _supportsMouseScroll;
+
+    public AdbInputSession(string adbPath, string serial)
+    {
+        if (string.IsNullOrWhiteSpace(adbPath))
+            throw new ArgumentException("adbPath is required", nameof(adbPath));
+        if (string.IsNullOrWhiteSpace(serial))
+            throw new ArgumentException("serial is required", nameof(serial));
+
+        _adbPath = adbPath;
+        _serial = serial;
+
+        lock (_ioLock)
+        {
+            if (Volatile.Read(ref _disposed) == 0)
+                EnsureStartedLocked(5000);
+        }
+    }
+
+    public bool SupportsMotionEvent => Volatile.Read(ref _supportsMotionEvent);
+
+    public bool SupportsMouseScroll => Volatile.Read(ref _supportsMouseScroll);
+
+    public bool TryExecute(string command, int timeoutMs = 2500)
+    {
+        if (string.IsNullOrWhiteSpace(command))
+            return false;
+
+        string sanitized = command
+            .Replace("\r", "", StringComparison.Ordinal)
+            .Replace("\n", " ", StringComparison.Ordinal)
+            .Trim();
+        if (sanitized.Length == 0)
+            return false;
+
+        int effectiveTimeout = Math.Max(100, timeoutMs);
+
+        lock (_ioLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return false;
+
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                bool hadExisting = _proc is not null && !IsProcessExited(_proc);
+                if (!EnsureStartedLocked(Math.Max(effectiveTimeout, 3000)))
+                    return false;
+
+                long seq = ++_seq;
+                string markerPrefix = $"__BEDD_INP_{seq}__:";
+                try
+                {
+                    _stdin!.Write($"{sanitized}\nprintf '__BEDD_INP_%d__:%d\\n' {seq} $?\n");
+                    if (TryReadMarkerLocked(markerPrefix, effectiveTimeout, out string payload))
+                    {
+                        return int.TryParse(payload.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int exitCode)
+                            && exitCode == 0;
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    return false;
+                }
+                catch (Exception)
+                {
+                }
+
+                TearDownLocked();
+                if (!hadExisting || Volatile.Read(ref _disposed) != 0)
+                    return false;
+            }
+
+            return false;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        try
+        {
+            _disposeCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        Process? active = Volatile.Read(ref _activeProc);
+        if (active is not null)
+            TryKill(active);
+
+        lock (_ioLock)
+        {
+            TearDownLocked();
+            _disposeCts.Dispose();
+        }
+    }
+
+    private bool EnsureStartedLocked(int probeTimeoutMs)
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            return false;
+
+        if (_proc is not null && _stdin is not null && _stdoutLines is not null && !IsProcessExited(_proc))
+            return true;
+
+        TearDownLocked();
+
+        var psi = new ProcessStartInfo(_adbPath)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8,
+            StandardErrorEncoding = Encoding.UTF8,
+        };
+        psi.ArgumentList.Add("-s");
+        psi.ArgumentList.Add(_serial);
+        psi.ArgumentList.Add("shell");
+
+        Process? proc = null;
+        StreamWriter? stdin = null;
+        BlockingCollection<string?>? lines = null;
+        try
+        {
+            proc = Process.Start(psi);
+            if (proc is null)
+                return false;
+
+            lines = new BlockingCollection<string?>();
+            var capturedLines = lines;
+            proc.OutputDataReceived += (_, e) =>
+            {
+                try
+                {
+                    if (e.Data is null)
+                        capturedLines.CompleteAdding();
+                    else
+                        capturedLines.Add(e.Data);
+                }
+                catch (Exception)
+                {
+                }
+            };
+            proc.ErrorDataReceived += static (_, _) => { };
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+
+            stdin = new StreamWriter(proc.StandardInput.BaseStream, new UTF8Encoding(false))
+            {
+                NewLine = "\n",
+                AutoFlush = true,
+            };
+
+            _proc = proc;
+            Volatile.Write(ref _activeProc, proc);
+            _stdin = stdin;
+            _stdoutLines = lines;
+
+            stdin.Write(
+                "h=$(cmd input help 2>&1)\n" +
+                "case \"$h\" in *motionevent*) me=1;; *) me=0;; esac\n" +
+                "case \"$h\" in *--axis*) sc=1;; *) sc=0;; esac\n" +
+                "printf '__BEDD_PROBE__:%s:%s\\n' \"$me\" \"$sc\"\n");
+
+            if (!TryReadMarkerLocked(ProbePrefix, probeTimeoutMs, out string probePayload))
+            {
+                TearDownLocked();
+                return false;
+            }
+
+            string[] parts = probePayload.Trim().Split(':');
+            if (parts.Length >= 2)
+            {
+                Volatile.Write(ref _supportsMotionEvent, parts[0] == "1");
+                Volatile.Write(ref _supportsMouseScroll, parts[1] == "1");
+            }
+            return true;
+        }
+        catch (Exception)
+        {
+            if (_proc is null)
+            {
+                if (proc is not null)
+                    TryKill(proc);
+                try { stdin?.Dispose(); } catch (Exception) { }
+                try { proc?.Dispose(); } catch (Exception) { }
+                try { lines?.Dispose(); } catch (Exception) { }
+            }
+            else
+            {
+                TearDownLocked();
+            }
+            return false;
+        }
+    }
+
+    private bool TryReadMarkerLocked(string prefix, int timeoutMs, out string payload)
+    {
+        payload = "";
+        var lines = _stdoutLines;
+        if (lines is null)
+            return false;
+
+        long deadline = Environment.TickCount64 + Math.Max(1, timeoutMs);
+        var ct = _disposeCts.Token;
+
+        while (true)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return false;
+
+            long remainingLong = deadline - Environment.TickCount64;
+            if (remainingLong <= 0)
+                return false;
+
+            int remaining = (int)Math.Min(remainingLong, int.MaxValue);
+            string? line;
+            try
+            {
+                if (!lines.TryTake(out line, remaining, ct))
+                    return false;
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+            catch (InvalidOperationException)
+            {
+                return false;
+            }
+
+            if (line is null)
+                return false;
+
+            string trimmed = line.TrimEnd('\r');
+            if (trimmed.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                payload = trimmed[prefix.Length..];
+                return true;
+            }
+        }
+    }
+
+    private void TearDownLocked()
+    {
+        var stdin = _stdin;
+        _stdin = null;
+
+        var proc = _proc;
+        _proc = null;
+        Volatile.Write(ref _activeProc, null);
+
+        var lines = _stdoutLines;
+        _stdoutLines = null;
+
+        if (proc is not null)
+            TryKill(proc);
+
+        try { stdin?.Dispose(); } catch (Exception) { }
+
+        if (proc is not null)
+        {
+            try { proc.WaitForExit(200); } catch (Exception) { }
+            try { proc.Dispose(); } catch (Exception) { }
+        }
+
+        if (lines is not null)
+        {
+            try { lines.CompleteAdding(); } catch (Exception) { }
+            try { lines.Dispose(); } catch (Exception) { }
+        }
+    }
+
+    private static bool IsProcessExited(Process p)
+    {
+        try
+        {
+            return p.HasExited;
+        }
+        catch (Exception)
+        {
+            return true;
+        }
+    }
+
+    private static void TryKill(Process p)
+    {
+        try
+        {
+            p.Kill(entireProcessTree: true);
+        }
+        catch (Exception)
+        {
         }
     }
 }

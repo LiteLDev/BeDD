@@ -17,7 +17,13 @@ internal sealed class InputForwarder(GameClient client, Action<JsonObject>? repl
 
     public GameClient Client { get; } = client;
 
-    public void Key(int vk, bool down) => Add(new JsonObject { ["t"] = "key", ["vk"] = vk, ["down"] = down });
+    public void Key(int vk, bool down, bool repeat = false)
+    {
+        var ev = new JsonObject { ["t"] = "key", ["vk"] = vk, ["down"] = down };
+        if (repeat)
+            ev["repeat"] = true;
+        Add(ev);
+    }
 
     public void Char(int c) => Add(new JsonObject { ["t"] = "char", ["c"] = c });
 
@@ -29,12 +35,28 @@ internal sealed class InputForwarder(GameClient client, Action<JsonObject>? repl
             Add(new JsonObject { ["t"] = "raw", ["dx"] = dx, ["dy"] = dy });
     }
 
-    public void Button(string button, bool down) => Add(new JsonObject { ["t"] = "button", ["button"] = button, ["down"] = down });
-
-    public void Wheel(int notches)
+    public void Button(string button, bool down, int? x = null, int? y = null)
     {
-        if (notches != 0)
-            Add(new JsonObject { ["t"] = "wheel", ["notches"] = notches });
+        var ev = new JsonObject { ["t"] = "button", ["button"] = button, ["down"] = down };
+        if (x.HasValue && y.HasValue)
+        {
+            ev["x"] = x.Value;
+            ev["y"] = y.Value;
+        }
+        Add(ev);
+    }
+
+    public void Wheel(int notches, int? x = null, int? y = null)
+    {
+        if (notches == 0)
+            return;
+        var ev = new JsonObject { ["t"] = "wheel", ["notches"] = notches };
+        if (x.HasValue && y.HasValue)
+        {
+            ev["x"] = x.Value;
+            ev["y"] = y.Value;
+        }
+        Add(ev);
     }
 
     // Lets go of every key and button this connection holds in the game.

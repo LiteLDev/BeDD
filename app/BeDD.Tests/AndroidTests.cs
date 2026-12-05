@@ -66,8 +66,10 @@ public sealed class AndroidTests : IDisposable
         public byte[] ScreenshotBytes { get; set; } = FakePngBytes(1080, 2400);
         public string UiDumpXml { get; set; } = "";
         public NativeModEndpoint? DiscoveredEndpoint { get; set; }
+        public Func<string, IAndroidInputSession?>? InputSessionFactory { get; set; }
         public (int Width, int Height) PhysicalScreenSize { get; set; } = (1080, 2400);
         public (int Width, int Height)? OverrideScreenSize { get; set; }
+        public Func<string, (int Width, int Height)>? CustomDisplaySize { get; set; }
 
         public List<AdbDevice> ListDevices() => [.. Devices];
 
@@ -270,6 +272,9 @@ public sealed class AndroidTests : IDisposable
 
         public (int Width, int Height) GetScreenSize(string serial) => OverrideScreenSize ?? PhysicalScreenSize;
 
+        public (int Width, int Height) TryGetDisplaySize(string serial) =>
+            CustomDisplaySize?.Invoke(serial) ?? GetScreenSize(serial);
+
         public void EmuKill(string serial) => KilledEmulators.Add(serial);
 
         public void StartApp(string serial, string packageName)
@@ -282,6 +287,59 @@ public sealed class AndroidTests : IDisposable
             ForceStoppedApps.Add((serial, packageName));
 
         public NativeModEndpoint? DiscoverNativeEndpoint(string serial) => DiscoveredEndpoint;
+
+        public IAndroidInputSession? OpenInputSession(string serial) => InputSessionFactory?.Invoke(serial);
+    }
+
+    private sealed class FakeAndroidInputSession : IAndroidInputSession
+    {
+        private readonly object _lock = new();
+        private readonly List<string> _commands = [];
+        private readonly SemaphoreSlim _signal = new(0);
+
+        public bool SupportsMotionEvent { get; set; } = true;
+        public bool SupportsMouseScroll { get; set; } = true;
+        public bool Disposed { get; private set; }
+
+        public bool TryExecute(string command, int timeoutMs = 2500)
+        {
+            lock (_lock)
+                _commands.Add(command);
+            _signal.Release();
+            return true;
+        }
+
+        public string[] SnapshotCommands()
+        {
+            lock (_lock)
+                return [.. _commands];
+        }
+
+        public async Task<string[]> WaitForCommandsAsync(int expectedCount, TimeSpan timeout, CancellationToken ct)
+        {
+            var deadline = DateTime.UtcNow + timeout;
+            while (true)
+            {
+                lock (_lock)
+                {
+                    if (_commands.Count >= expectedCount)
+                        return [.. _commands];
+                }
+                TimeSpan remaining = deadline - DateTime.UtcNow;
+                if (remaining <= TimeSpan.Zero)
+                {
+                    lock (_lock)
+                        Assert.Fail($"Timed out waiting for {expectedCount} input commands; got {_commands.Count}: [{string.Join(", ", _commands)}]");
+                }
+                await _signal.WaitAsync(remaining, ct);
+            }
+        }
+
+        public void Dispose()
+        {
+            Disposed = true;
+            _signal.Dispose();
+        }
     }
 
     [Fact]
@@ -4473,5 +4531,833 @@ public sealed class AndroidTests : IDisposable
         var notFound = Assert.Throws<CliError>(() => AndroidGoogleAuth.LaunchLeviInstance(adbExplicit, "emulator-5554", "1.99.0.0"));
         Assert.Equal(ExitCode.NotFound, notFound.Exit);
         Assert.Equal("ERR_MC_VERSION_NOT_FOUND", notFound.Code);
+    }
+
+    [Fact]
+    public void AdbClientParseDisplaySizeFromDumpsysParsesCurAndDisplayFramesAndRejectsInvalid()
+    {
+        const string curDumpsys = """
+            DISPLAY MANAGER (dumpsys window displays)
+              Display: mDisplayId=0 stacks=1
+                init=1264x2780 480dpi base=1264x2780 480dpi cur=2780x1264 app=2780x1264 rng=1264x1264-2780x2780
+            """;
+        Assert.Equal((2780, 1264), AdbClient.ParseDisplaySizeFromDumpsys(curDumpsys));
+
+        const string displayFramesDumpsys = """
+            Display: mDisplayId=0
+              DisplayFrames w=2780 h=1264 r=1
+            """;
+        Assert.Equal((2780, 1264), AdbClient.ParseDisplaySizeFromDumpsys(displayFramesDumpsys));
+
+        Assert.Equal((0, 0), AdbClient.ParseDisplaySizeFromDumpsys(""));
+        Assert.Equal((0, 0), AdbClient.ParseDisplaySizeFromDumpsys("   \n\t  "));
+        Assert.Equal((0, 0), AdbClient.ParseDisplaySizeFromDumpsys("garbage without display size"));
+        Assert.Equal((0, 0), AdbClient.ParseDisplaySizeFromDumpsys("cur=0x1264"));
+        Assert.Equal((0, 0), AdbClient.ParseDisplaySizeFromDumpsys("DisplayFrames w=0 h=0 r=1"));
+    }
+
+    [Fact]
+    public void AdbClientDiscoverNativeEndpointPrefersNewestAlivePidAcrossRunFilesWithSpaces()
+    {
+        const string spacedRunPath =
+            "/sdcard/Android/media/org.levimc.launcher/minecraft/1.26.60/mods/BeDD Android/data/bedd_run.json";
+        var parsed = AdbClient.ParseRunFileEndpoint(
+            """{"port":19142,"token":"alive-newest","pid":2222,"runtime":"android-levi"}""",
+            spacedRunPath);
+        Assert.NotNull(parsed);
+        Assert.Equal(19142, parsed.Port);
+        Assert.Equal("alive-newest", parsed.Token);
+        Assert.Equal(2222, parsed.Pid);
+        Assert.Equal(spacedRunPath, parsed.Source);
+        Assert.Equal("android-levi", parsed.Runtime);
+
+        string fakeAdb = Path.Combine(_dir, "fake_adb_discover.cmd");
+        File.WriteAllText(fakeAdb, """
+            @echo off
+            setlocal EnableDelayedExpansion
+            if "%~3"=="logcat" exit /b 0
+            set "cntFile=%~dp0discover_calls.txt"
+            set /a n=0
+            if exist "%cntFile%" set /p n=<"%cntFile%"
+            set /a n+=1
+            >"%cntFile%" echo !n!
+            if !n!==1 (
+              echo ===BEDD_RUN:/data/local/tmp/bedd_run.json===
+              echo {"port":19141,"token":"dead-newest","pid":4444,"runtime":"android-levi","startedAt":"2026-12-05T10:05:00Z"}
+              echo ===BEDD_RUN:/sdcard/Android/media/org.levimc.launcher/minecraft/1.26.60/mods/BeDD Android/data/bedd_run.json===
+              echo {"port":19142,"token":"alive-newest","pid":2222,"runtime":"android-levi","startedAt":"2026-12-05T10:03:00Z"}
+              echo ===BEDD_RUN:/sdcard/Android/media/org.levimc.launcher/bedd_run.json===
+              echo {"port":19140,"token":"alive-older","pid":1111,"runtime":"android","startedAt":"2026-12-05T10:00:00Z"}
+              exit /b 0
+            )
+            if !n!==2 (
+              echo DEAD
+              exit /b 0
+            )
+            if !n!==3 (
+              echo ALIVE
+              exit /b 0
+            )
+            exit /b 0
+            """);
+
+        var adb = new AdbClient(fakeAdb);
+        var discovered = adb.DiscoverNativeEndpoint("emulator-5554");
+        Assert.NotNull(discovered);
+        Assert.Equal(19142, discovered.Port);
+        Assert.Equal("alive-newest", discovered.Token);
+        Assert.Equal(2222, discovered.Pid);
+        Assert.Equal(spacedRunPath, discovered.Source);
+        Assert.Equal("android-levi", discovered.Runtime);
+    }
+
+    [Fact]
+    public async Task AndroidProxyServerAutoDiscoverAdbModeStreamReturnsUpstreamUnavailableAndStateCachesPropsAndUsesRotatedDisplaySize()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var adb = new MockAdbClient
+        {
+            DiscoveredEndpoint = null,
+            PhysicalScreenSize = (1080, 2400),
+            CustomShell = args => args == "dumpsys window displays"
+                ? (0, "  mCurrentFocus=Window{a1b2c3 u0 com.mojang.minecraftpe/com.mojang.minecraftpe.MainActivity}\n  DisplayFrames w=2780 h=1264 r=1\n", "")
+                : null,
+        };
+        adb.Props["ro.build.version.release"] = "15";
+        adb.Props["ro.product.cpu.abi"] = "arm64-v8a";
+
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554",
+            AutoDiscover = true,
+            RunDir = _dir,
+            Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+
+        var streamStart = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "stream",
+            ["action"] = "start",
+        }, Wait, ct);
+        Assert.False(GameClient.IsOk(streamStart));
+        Assert.Equal("upstream_unavailable", (string?)streamStart["code"]);
+        Assert.False(string.IsNullOrWhiteSpace((string?)streamStart["error"]));
+
+        var state1 = await client.CallAsync("state", Wait, ct);
+        Assert.True(GameClient.IsOk(state1));
+        Assert.Equal(2780, (int?)state1["width"]);
+        Assert.Equal(1264, (int?)state1["height"]);
+        Assert.Equal(2780, (int?)state1["client"]?["width"]);
+        Assert.Equal(1264, (int?)state1["client"]?["height"]);
+        Assert.Equal("15", (string?)state1["androidVersion"]);
+        Assert.Equal("arm64-v8a", (string?)state1["abi"]);
+        Assert.Equal("adb", (string?)state1["bridgeMode"]);
+        Assert.False((bool?)state1["upstreamConnected"]);
+
+        adb.ShellCommands.Clear();
+        var state2 = await client.CallAsync("state", Wait, ct);
+        Assert.True(GameClient.IsOk(state2));
+        Assert.Equal("15", (string?)state2["androidVersion"]);
+        Assert.Equal("arm64-v8a", (string?)state2["abi"]);
+        Assert.DoesNotContain("getprop ro.build.version.release", adb.ShellCommands);
+        Assert.DoesNotContain("getprop ro.product.cpu.abi", adb.ShellCommands);
+    }
+
+    [Fact]
+    public async Task AndroidProxyServerEnsureClientSizePreservesUpstreamTopLevelDimensionsOverPortraitWmSize()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var upstream = new FakeGameServer(req => (string?)req["op"] switch
+        {
+            "ping" => new JsonObject
+            {
+                ["ok"] = true,
+                ["protocol"] = 2,
+                ["kind"] = "client",
+                ["clientWidth"] = 2780,
+                ["clientHeight"] = 1264,
+            },
+            "state" => new JsonObject
+            {
+                ["ok"] = true,
+                ["clientWidth"] = 2780,
+                ["clientHeight"] = 1264,
+            },
+            "close" => new JsonObject { ["ok"] = true },
+            _ => new JsonObject { ["ok"] = false, ["code"] = "unknown_op", ["error"] = "unknown" },
+        });
+
+        var adb = new MockAdbClient
+        {
+            ForwardReturnPort = upstream.Port,
+            PhysicalScreenSize = (1264, 2780),
+        };
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554",
+            RemotePort = 19135,
+            RemoteToken = upstream.Token,
+            RunDir = _dir,
+            Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+
+        var state = await client.CallAsync("state", Wait, ct);
+        Assert.True(GameClient.IsOk(state));
+        Assert.Equal(2780, (int?)state["client"]?["width"]);
+        Assert.Equal(1264, (int?)state["client"]?["height"]);
+        Assert.Equal(2780, (int?)state["client"]?["w"]);
+        Assert.Equal(1264, (int?)state["client"]?["h"]);
+        Assert.Equal("hybrid", (string?)state["bridgeMode"]);
+        Assert.True((bool?)state["upstreamConnected"]);
+    }
+
+    [Fact]
+    public void GameApplyParsesBridgeModeAndUpstreamConnected()
+    {
+        var game = new Game(new GameEndpoint
+        {
+            Pid = 20,
+            Url = "ws://127.0.0.1:5001/v1",
+            Token = "tok",
+            Instance = "android-vm:mc",
+        });
+
+        Assert.Equal("", game.BridgeMode);
+        Assert.False(game.UpstreamConnected);
+
+        game.Apply(new JsonObject
+        {
+            ["platform"] = "android",
+            ["bridgeMode"] = "adb",
+            ["upstreamConnected"] = false,
+        }, DateTime.UtcNow);
+        Assert.Equal("adb", game.BridgeMode);
+        Assert.False(game.UpstreamConnected);
+
+        game.Apply(new JsonObject
+        {
+            ["bridgeMode"] = "hybrid",
+            ["upstreamConnected"] = true,
+        }, DateTime.UtcNow);
+        Assert.Equal("hybrid", game.BridgeMode);
+        Assert.True(game.UpstreamConnected);
+
+        game.Apply(new JsonObject
+        {
+            ["bridgeMode"] = "   ",
+            ["upstreamConnected"] = false,
+        }, DateTime.UtcNow);
+        Assert.Equal("hybrid", game.BridgeMode);
+        Assert.False(game.UpstreamConnected);
+    }
+
+    [Fact]
+    public void GameToGameOrientationGuardAndClampedEdgeMapping()
+    {
+        var game = new Game(new GameEndpoint
+        {
+            Pid = 21,
+            Url = "ws://127.0.0.1:5002/v1",
+            Token = "tok",
+            Instance = "android-device:test",
+        })
+        {
+            IsAndroid = true,
+            PreviewMode = "frame",
+            FrameW = 960,
+            FrameH = 436,
+            FrameBgra = new byte[960 * 436 * 4],
+            ClientSize = new Size(1264, 2780),
+            Dest = new Rectangle(0, 0, 960, 436),
+        };
+
+        Assert.Equal(new Point(1390, 632), game.ToGame(new Point(480, 218)));
+        Assert.Null(game.ToGame(new Point(960, 500)));
+        Assert.Equal(game.ToGame(new Point(959, 435)), game.ToGameClamped(new Point(960, 500)));
+        Assert.Equal(new Point(2777, 1261), game.ToGameClamped(new Point(960, 500)));
+    }
+
+    [Fact]
+    public async Task InputForwarderOptionalCoordsAndKeyRepeat()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var batches = new List<JsonArray>();
+        using var first = new ManualResetEventSlim();
+        using var gate = new ManualResetEventSlim();
+        await using var server = new FakeGameServer(req =>
+        {
+            if ((string?)req["op"] != "manager" || (string?)req["action"] != "input")
+                return new JsonObject { ["ok"] = false };
+            lock (batches)
+                batches.Add((JsonArray)req["events"]!.DeepClone());
+            first.Set();
+            gate.Wait(TimeSpan.FromSeconds(10));
+            return new JsonObject { ["ok"] = true };
+        });
+
+        await using var client = await GameClient.ConnectAsync(server.Endpoint(), Wait, ct);
+        int replies = 0;
+        var fwd = new InputForwarder(client, r =>
+        {
+            if (GameClient.IsOk(r))
+                Interlocked.Increment(ref replies);
+        });
+
+        fwd.Button("left", true);
+        Assert.True(first.Wait(Wait, ct));
+
+        fwd.Button("left", true, 120, 340);
+        fwd.Wheel(-2);
+        fwd.Wheel(-2, 400, 200);
+        fwd.Key(0x57, true);
+        fwd.Key(0x57, true, repeat: true);
+        gate.Set();
+
+        var deadline = DateTime.UtcNow + Wait;
+        while (Volatile.Read(ref replies) < 2 && DateTime.UtcNow < deadline)
+            await Task.Delay(20, ct);
+        Assert.Equal(2, replies);
+
+        lock (batches)
+        {
+            Assert.Equal(2, batches.Count);
+
+            var btnNoCoords = Assert.IsType<JsonObject>(batches[0][0]);
+            Assert.Equal("button", (string?)btnNoCoords["t"]);
+            Assert.Equal("left", (string?)btnNoCoords["button"]);
+            Assert.True((bool?)btnNoCoords["down"]);
+            Assert.False(btnNoCoords.ContainsKey("x"));
+            Assert.False(btnNoCoords.ContainsKey("y"));
+
+            Assert.Equal(5, batches[1].Count);
+
+            var btnCoords = Assert.IsType<JsonObject>(batches[1][0]);
+            Assert.Equal(120, (int?)btnCoords["x"]);
+            Assert.Equal(340, (int?)btnCoords["y"]);
+
+            var wheelNoCoords = Assert.IsType<JsonObject>(batches[1][1]);
+            Assert.Equal("wheel", (string?)wheelNoCoords["t"]);
+            Assert.Equal(-2, (int?)wheelNoCoords["notches"]);
+            Assert.False(wheelNoCoords.ContainsKey("x"));
+            Assert.False(wheelNoCoords.ContainsKey("y"));
+
+            var wheelCoords = Assert.IsType<JsonObject>(batches[1][2]);
+            Assert.Equal(-2, (int?)wheelCoords["notches"]);
+            Assert.Equal(400, (int?)wheelCoords["x"]);
+            Assert.Equal(200, (int?)wheelCoords["y"]);
+
+            var keyNoRepeat = Assert.IsType<JsonObject>(batches[1][3]);
+            Assert.Equal("key", (string?)keyNoRepeat["t"]);
+            Assert.Equal(0x57, (int?)keyNoRepeat["vk"]);
+            Assert.True((bool?)keyNoRepeat["down"]);
+            Assert.False(keyNoRepeat.ContainsKey("repeat"));
+
+            var keyRepeat = Assert.IsType<JsonObject>(batches[1][4]);
+            Assert.Equal(0x57, (int?)keyRepeat["vk"]);
+            Assert.True((bool?)keyRepeat["down"]);
+            Assert.True((bool?)keyRepeat["repeat"]);
+        }
+    }
+
+    [Fact]
+    public async Task ProxyServerRealTimeInputSessionStreamsMotionEventsScrollBackAndCancel()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var session = new FakeAndroidInputSession
+        {
+            SupportsMotionEvent = true,
+            SupportsMouseScroll = true,
+        };
+        var adb = new MockAdbClient
+        {
+            DiscoveredEndpoint = null,
+            PhysicalScreenSize = (2780, 1264),
+            InputSessionFactory = _ => session,
+        };
+
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554",
+            AutoDiscover = true,
+            RunDir = _dir,
+            Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+
+        async Task<JsonObject> SendEventsAsync(params JsonObject[] events)
+        {
+            var reply = await client.CallAsync(new JsonObject
+            {
+                ["op"] = "manager",
+                ["action"] = "input",
+                ["events"] = new JsonArray([.. events]),
+            }, Wait, ct);
+            Assert.True(GameClient.IsOk(reply));
+            return reply;
+        }
+
+        await SendEventsAsync(new JsonObject { ["t"] = "button", ["button"] = "left", ["down"] = true, ["x"] = 200, ["y"] = 300 });
+        string[] cmds = await session.WaitForCommandsAsync(1, Wait, ct);
+        Assert.Equal("cmd input touchscreen motionevent DOWN 200 300", cmds[0]);
+
+        await SendEventsAsync(new JsonObject { ["t"] = "move", ["x"] = 400, ["y"] = 500 });
+        cmds = await session.WaitForCommandsAsync(2, Wait, ct);
+        Assert.Equal("cmd input touchscreen motionevent MOVE 400 500", cmds[1]);
+
+        await SendEventsAsync(new JsonObject { ["t"] = "button", ["button"] = "left", ["down"] = false, ["x"] = 410, ["y"] = 510 });
+        cmds = await session.WaitForCommandsAsync(3, Wait, ct);
+        Assert.Equal("cmd input touchscreen motionevent UP 410 510", cmds[2]);
+
+        await SendEventsAsync(new JsonObject { ["t"] = "button", ["button"] = "right", ["down"] = true });
+        cmds = await session.WaitForCommandsAsync(4, Wait, ct);
+        Assert.Equal("cmd input keyevent --async 4", cmds[3]);
+
+        await SendEventsAsync(new JsonObject { ["t"] = "button", ["button"] = "x1", ["down"] = true });
+        cmds = await session.WaitForCommandsAsync(5, Wait, ct);
+        Assert.Equal("cmd input keyevent --async 4", cmds[4]);
+
+        await SendEventsAsync(new JsonObject { ["t"] = "wheel", ["notches"] = -2, ["x"] = 500, ["y"] = 250 });
+        cmds = await session.WaitForCommandsAsync(6, Wait, ct);
+        Assert.Equal("cmd input mouse scroll 500 250 --axis VSCROLL,-2", cmds[5]);
+
+        await SendEventsAsync(new JsonObject { ["t"] = "button", ["button"] = "left", ["down"] = true, ["x"] = 250, ["y"] = 350 });
+        cmds = await session.WaitForCommandsAsync(7, Wait, ct);
+        Assert.Equal("cmd input touchscreen motionevent DOWN 250 350", cmds[6]);
+
+        await SendEventsAsync(new JsonObject { ["t"] = "release" });
+        cmds = await session.WaitForCommandsAsync(8, Wait, ct);
+        Assert.Equal("cmd input touchscreen motionevent CANCEL 250 350", cmds[7]);
+    }
+
+    [Fact]
+    public async Task ProxyServerManagerInputCrossBatchCharDedupAndRepeatThrottle()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var session = new FakeAndroidInputSession();
+        var adb = new MockAdbClient
+        {
+            DiscoveredEndpoint = null,
+            PhysicalScreenSize = (1080, 2400),
+            InputSessionFactory = _ => session,
+        };
+
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554",
+            AutoDiscover = true,
+            RunDir = _dir,
+            Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+
+        async Task<JsonObject> SendEventsAsync(params JsonObject[] events)
+        {
+            var reply = await client.CallAsync(new JsonObject
+            {
+                ["op"] = "manager",
+                ["action"] = "input",
+                ["events"] = new JsonArray([.. events]),
+            }, Wait, ct);
+            Assert.True(GameClient.IsOk(reply));
+            return reply;
+        }
+
+        var keyWReply = await SendEventsAsync(new JsonObject { ["t"] = "key", ["vk"] = 0x57, ["down"] = true });
+        Assert.Equal(1, (int?)keyWReply["dispatched"]);
+        string[] cmds = await session.WaitForCommandsAsync(1, Wait, ct);
+        Assert.Equal("cmd input keyevent --async 51", cmds[0]);
+
+        var charWReply = await SendEventsAsync(new JsonObject { ["t"] = "char", ["c"] = (int)'w' });
+        Assert.Equal(0, (int?)charWReply["dispatched"]);
+
+        var repeatWReply = await SendEventsAsync(new JsonObject { ["t"] = "key", ["vk"] = 0x57, ["down"] = true, ["repeat"] = true });
+        Assert.Equal(0, (int?)repeatWReply["dispatched"]);
+
+        var repeatBackspaceReply = await SendEventsAsync(new JsonObject { ["t"] = "key", ["vk"] = 0x08, ["down"] = true, ["repeat"] = true });
+        Assert.Equal(1, (int?)repeatBackspaceReply["dispatched"]);
+        cmds = await session.WaitForCommandsAsync(2, Wait, ct);
+        Assert.Equal(new[]
+        {
+            "cmd input keyevent --async 51",
+            "cmd input keyevent --async 67",
+        }, cmds);
+        Assert.DoesNotContain(cmds, c => c.Contains("input text", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AndroidCommandsIsAndroidProxyForSerialMatchesDeviceAndVmOnly()
+    {
+        Assert.True(AndroidCommands.IsAndroidProxyForSerial("android-device:3B6F4DE910B8JMPA", "3B6F4DE910B8JMPA"));
+        Assert.True(AndroidCommands.IsAndroidProxyForSerial("android-vm:emulator-5554", "emulator-5554"));
+        Assert.True(AndroidCommands.IsAndroidProxyForSerial("ANDROID-DEVICE:3B6F4DE910B8JMPA", "3b6f4de910b8jmpa"));
+
+        Assert.False(AndroidCommands.IsAndroidProxyForSerial("android-device:OTHER", "3B6F4DE910B8JMPA"));
+        Assert.False(AndroidCommands.IsAndroidProxyForSerial("android-vm:emulator-5556", "emulator-5554"));
+        Assert.False(AndroidCommands.IsAndroidProxyForSerial("base-1", "emulator-5554"));
+        Assert.False(AndroidCommands.IsAndroidProxyForSerial("1.26.20", "3B6F4DE910B8JMPA"));
+        Assert.False(AndroidCommands.IsAndroidProxyForSerial(null, "emulator-5554"));
+        Assert.False(AndroidCommands.IsAndroidProxyForSerial("", "emulator-5554"));
+        Assert.False(AndroidCommands.IsAndroidProxyForSerial("   ", "emulator-5554"));
+        Assert.False(AndroidCommands.IsAndroidProxyForSerial("android-vm:emulator-5554", ""));
+        Assert.False(AndroidCommands.IsAndroidProxyForSerial("android-vm:emulator-5554", "   "));
+    }
+
+    [Fact]
+    public void AdbClientParseDisplaySizeFromDumpsysPrefersPrimaryDisplayAndIgnoresInitAndSecondaryDisplays()
+    {
+        const string android16Landscape = """
+            WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)
+              Display: mDisplayId=0 (organized)
+                init=1264x2780 450dpi cur=2780x1264 app=2780x1264 rng=1264x1180-2780x2696
+                DisplayFrames w=2780 h=1264 r=1
+            """;
+        Assert.Equal((2780, 1264), AdbClient.ParseDisplaySizeFromDumpsys(android16Landscape));
+
+        // Secondary virtual display listed BEFORE display 0 must not win over mDisplayId=0.
+        const string multiDisplaySecondaryFirst = """
+            WINDOW MANAGER DISPLAY CONTENTS (dumpsys window displays)
+              Display: mDisplayId=2 (organized)
+                init=800x600 160dpi cur=800x600 app=800x600
+              Display: mDisplayId=0 (organized)
+                init=1264x2780 450dpi cur=2780x1264 app=2780x1264 rng=1264x1180-2780x2696
+            """;
+        Assert.Equal((2780, 1264), AdbClient.ParseDisplaySizeFromDumpsys(multiDisplaySecondaryFirst));
+
+        // Primary display #0 having only DisplayFrames must beat secondary display's cur=.
+        const string primaryDisplayFramesBeatsSecondaryCur = """
+              Display #0 (state=ON):
+                init=1264x2780 450dpi
+                DisplayFrames w=2780 h=1264 r=1
+              Display #1 (state=ON):
+                init=1080x1920 320dpi cur=1080x1920 app=1080x1920
+            """;
+        Assert.Equal((2780, 1264), AdbClient.ParseDisplaySizeFromDumpsys(primaryDisplayFramesBeatsSecondaryCur));
+
+        // Must NEVER fall back to physical portrait init= dimensions.
+        const string initOnlyDumpsys = """
+              Display: mDisplayId=0 (organized)
+                init=1264x2780 450dpi base=1264x2780 450dpi
+            """;
+        Assert.Equal((0, 0), AdbClient.ParseDisplaySizeFromDumpsys(initOnlyDumpsys));
+    }
+
+    [Fact]
+    public async Task ProxyServerPortraitWmSizeDoesNotDistortLandscapeJsonUiOrOreUiOrRelativeMouse()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        bool useOreUi = false;
+
+        await using var upstream = new FakeGameServer(req => (string?)req["op"] switch
+        {
+            "ping" => new JsonObject
+            {
+                ["ok"] = true,
+                ["protocol"] = 2,
+                ["kind"] = "client",
+                // Simulate early startup before EGL reported non-zero dimensions so ADB portrait wm size gets cached.
+                ["client"] = new JsonObject { ["width"] = 0, ["height"] = 0 },
+            },
+            "ui" => useOreUi
+                ? new JsonObject
+                {
+                    ["ok"] = true,
+                    ["sceneType"] = "oreui",
+                    ["nodes"] = new JsonArray(),
+                }
+                : new JsonObject
+                {
+                    ["ok"] = true,
+                    ["sceneType"] = "json_ui",
+                    ["scene"] = "start_screen",
+                    ["viewport"] = new JsonObject { ["width"] = 2780, ["height"] = 1264 },
+                    ["nodes"] = new JsonArray
+                    {
+                        new JsonObject
+                        {
+                            ["name"] = "play_button",
+                            ["text"] = "Play",
+                            ["interactive"] = true,
+                            ["bounds"] = new JsonObject { ["x"] = 1800, ["y"] = 600, ["width"] = 200, ["height"] = 100 },
+                        },
+                    },
+                },
+            "oreui" => new JsonObject
+            {
+                ["ok"] = true,
+                ["url"] = "ui://./hbui/index.html#/play",
+                ["title"] = "Play",
+                ["width"] = 2780,
+                ["height"] = 1264,
+                ["viewport"] = new JsonObject { ["width"] = 2780, ["height"] = 1264 },
+                ["nodes"] = new JsonArray
+                {
+                    new JsonObject
+                    {
+                        ["tag"] = "button",
+                        ["testId"] = "play-world-btn",
+                        ["text"] = "Play World",
+                        ["act"] = 1,
+                        ["bounds"] = new JsonObject { ["x"] = 2000, ["y"] = 500, ["w"] = 200, ["h"] = 100 },
+                    },
+                },
+            },
+            "close" => new JsonObject { ["ok"] = true },
+            _ => new JsonObject { ["ok"] = false, ["code"] = "unknown_op", ["error"] = "unknown" },
+        });
+
+        var adb = new MockAdbClient
+        {
+            ForwardReturnPort = upstream.Port,
+            PhysicalScreenSize = (1264, 2780), // Portrait physical wm size fallback
+        };
+
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554",
+            RemotePort = 19135,
+            RemoteToken = upstream.Token,
+            RunDir = _dir,
+            Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+
+        // 1. Seed stale portrait cache (1264x2780) before UI arrives.
+        var ping = await client.CallAsync("ping", Wait, ct);
+        Assert.True(GameClient.IsOk(ping));
+        Assert.Equal(1264, (int?)ping["client"]?["width"]);
+        Assert.Equal(2780, (int?)ping["client"]?["height"]);
+
+        // 2. JSON UI landscape viewport 2780x1264 must stay 1:1 (NOT stretched by 0.455x / 2.20x).
+        var jsonView = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "ui",
+            ["action"] = "view",
+            ["source"] = "jsonui",
+        }, Wait, ct);
+        Assert.True(GameClient.IsOk(jsonView));
+        var jsonNode = (JsonObject)jsonView["nodes"]![0]!;
+        Assert.Equal(1800, (int?)jsonNode["bounds"]![0]);
+        Assert.Equal(600, (int?)jsonNode["bounds"]![1]);
+        Assert.Equal(2000, (int?)jsonNode["bounds"]![2]);
+        Assert.Equal(700, (int?)jsonNode["bounds"]![3]);
+        Assert.Equal(1900, (int?)jsonNode["center"]![0]);
+        Assert.Equal(650, (int?)jsonNode["center"]![1]);
+
+        // 3. ui click must dispatch exact landscape x=1900 (> 1264), NOT clamped to 1263.
+        adb.ShellCommands.Clear();
+        var jsonClick = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "ui",
+            ["action"] = "click",
+            ["ref"] = (string?)jsonNode["ref"],
+        }, Wait, ct);
+        Assert.True(GameClient.IsOk(jsonClick));
+        Assert.Equal(1900, (int?)jsonClick["x"]);
+        Assert.Equal(650, (int?)jsonClick["y"]);
+        Assert.Contains("input swipe 1900 650 1900 650 120", adb.ShellCommands);
+
+        // 4. Relative mouse rx/ry must now map against landscape 2780x1264 (center 1390x632).
+        adb.ShellCommands.Clear();
+        var relClick = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "mouse",
+            ["action"] = "click",
+            ["rx"] = 0.5,
+            ["ry"] = 0.5,
+        }, Wait, ct);
+        Assert.True(GameClient.IsOk(relClick));
+        Assert.Equal(1390, (int?)relClick["x"]);
+        Assert.Equal(632, (int?)relClick["y"]);
+        Assert.Contains("input swipe 1390 632 1390 632 120", adb.ShellCommands);
+
+        // 5. Re-poison via a fresh server instance to verify OreUI landscape viewport 2780x1264 too.
+        useOreUi = true;
+        await using var server2 = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554",
+            RemotePort = 19135,
+            RemoteToken = upstream.Token,
+            RunDir = _dir,
+            Adb = adb,
+        });
+        await server2.StartAsync(ct);
+        await using var client2 = await GameClient.ConnectAsync(server2.Endpoint!, Wait, ct);
+
+        await client2.CallAsync("ping", Wait, ct); // caches portrait 1264x2780
+        var oreView = await client2.CallAsync(new JsonObject
+        {
+            ["op"] = "ui",
+            ["action"] = "view",
+            ["source"] = "oreui",
+        }, Wait, ct);
+        Assert.True(GameClient.IsOk(oreView));
+        var oreNode = (JsonObject)oreView["nodes"]![0]!;
+        Assert.Equal(2000, (int?)oreNode["bounds"]![0]);
+        Assert.Equal(500, (int?)oreNode["bounds"]![1]);
+        Assert.Equal(2200, (int?)oreNode["bounds"]![2]);
+        Assert.Equal(600, (int?)oreNode["bounds"]![3]);
+        Assert.Equal(2100, (int?)oreNode["center"]![0]);
+        Assert.Equal(550, (int?)oreNode["center"]![1]);
+
+        adb.ShellCommands.Clear();
+        var oreClick = await client2.CallAsync(new JsonObject
+        {
+            ["op"] = "ui",
+            ["action"] = "click",
+            ["ref"] = (string?)oreNode["ref"],
+        }, Wait, ct);
+        Assert.True(GameClient.IsOk(oreClick));
+        Assert.Equal(2100, (int?)oreClick["x"]);
+        Assert.Equal(550, (int?)oreClick["y"]);
+        Assert.Contains("input swipe 2100 550 2100 550 120", adb.ShellCommands);
+    }
+
+    [Fact]
+    public async Task ProxyServerHalfResLandscapeViewportAgainstPortraitWmSizeUsesUniformRotatedScale()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var upstream = new FakeGameServer(req => (string?)req["op"] switch
+        {
+            "oreui" => new JsonObject
+            {
+                ["ok"] = true,
+                ["url"] = "ui://./hbui/index.html#/play",
+                ["title"] = "Play",
+                ["width"] = 1390,
+                ["height"] = 632,
+                ["viewport"] = new JsonObject { ["width"] = 1390, ["height"] = 632 },
+                ["nodes"] = new JsonArray
+                {
+                    new JsonObject
+                    {
+                        ["tag"] = "button",
+                        ["testId"] = "half-res-btn",
+                        ["text"] = "Half Res",
+                        ["act"] = 1,
+                        ["bounds"] = new JsonObject { ["x"] = 900, ["y"] = 300, ["w"] = 100, ["h"] = 50 },
+                    },
+                },
+            },
+            "close" => new JsonObject { ["ok"] = true },
+            _ => new JsonObject { ["ok"] = false, ["code"] = "unknown_op", ["error"] = "unknown" },
+        });
+
+        var adb = new MockAdbClient
+        {
+            ForwardReturnPort = upstream.Port,
+            PhysicalScreenSize = (1264, 2780), // Portrait wm size fallback
+        };
+
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554",
+            RemotePort = 19135,
+            RemoteToken = upstream.Token,
+            RunDir = _dir,
+            Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+
+        // 1390x632 against portrait wm size 1264x2780 must rotate screen to 2780x1264 and scale uniformly by 2x.
+        var scale = server.ComputeUiScale(new JsonObject
+        {
+            ["viewport"] = new JsonObject { ["width"] = 1390, ["height"] = 632 },
+        });
+        Assert.Equal(2.0, scale.ScaleX, precision: 6);
+        Assert.Equal(2.0, scale.ScaleY, precision: 6);
+        Assert.Equal(2780, scale.ScreenW);
+        Assert.Equal(1264, scale.ScreenH);
+
+        var oreView = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "ui",
+            ["action"] = "view",
+            ["source"] = "oreui",
+        }, Wait, ct);
+        Assert.True(GameClient.IsOk(oreView));
+        var node = (JsonObject)oreView["nodes"]![0]!;
+        Assert.Equal(1800, (int?)node["bounds"]![0]);
+        Assert.Equal(600, (int?)node["bounds"]![1]);
+        Assert.Equal(2000, (int?)node["bounds"]![2]);
+        Assert.Equal(700, (int?)node["bounds"]![3]);
+        Assert.Equal(1900, (int?)node["center"]![0]);
+        Assert.Equal(650, (int?)node["center"]![1]);
+
+        adb.ShellCommands.Clear();
+        var click = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "ui",
+            ["action"] = "click",
+            ["ref"] = (string?)node["ref"],
+        }, Wait, ct);
+        Assert.True(GameClient.IsOk(click));
+        Assert.Contains("input swipe 1900 650 1900 650 120", adb.ShellCommands);
+
+        // Subsequent relative mouse maps against the rotated 2780x1264 landscape display.
+        adb.ShellCommands.Clear();
+        var relClick = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "mouse",
+            ["action"] = "click",
+            ["rx"] = 0.5,
+            ["ry"] = 0.5,
+        }, Wait, ct);
+        Assert.True(GameClient.IsOk(relClick));
+        Assert.Equal(1390, (int?)relClick["x"]);
+        Assert.Equal(632, (int?)relClick["y"]);
+    }
+
+    [Fact]
+    public async Task ProxyServerStalePortraitNonNativeCacheRefreshesToLandscapeAfterTtl()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        (int Width, int Height) currentDisplay = (1264, 2780);
+        var adb = new MockAdbClient
+        {
+            DiscoveredEndpoint = null,
+            PhysicalScreenSize = (1264, 2780),
+            CustomDisplaySize = _ => currentDisplay,
+        };
+
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554",
+            AutoDiscover = true,
+            RunDir = _dir,
+            Adb = adb,
+        });
+        server.NonNativeScreenCacheTtlMs = 20;
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+
+        // Early startup caches portrait 1264x2780.
+        var earlyPing = await client.CallAsync("ping", Wait, ct);
+        Assert.True(GameClient.IsOk(earlyPing));
+        Assert.Equal(1264, (int?)earlyPing["client"]?["width"]);
+        Assert.Equal(2780, (int?)earlyPing["client"]?["height"]);
+
+        // Activity rotates to landscape 2780x1264; after TTL expires, relative mouse refreshes automatically.
+        currentDisplay = (2780, 1264);
+        await Task.Delay(40, ct);
+
+        var relClick = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "mouse",
+            ["action"] = "click",
+            ["rx"] = 0.5,
+            ["ry"] = 0.5,
+        }, Wait, ct);
+        Assert.True(GameClient.IsOk(relClick));
+        Assert.Equal(1390, (int?)relClick["x"]);
+        Assert.Equal(632, (int?)relClick["y"]);
+        Assert.Contains("input swipe 1390 632 1390 632 120", adb.ShellCommands);
     }
 }

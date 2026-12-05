@@ -573,6 +573,8 @@ bool tryInitLocked() {
         if (okCall && gBackend.remove) {
             gBackend.remove(gApi.callTarget, reinterpret_cast<void*>(&detourFunctionCall));
         }
+        __atomic_store_n(&gOrigCallAsFunctionSlot, nullptr, __ATOMIC_RELEASE);
+        __atomic_store_n(&gOrigCallSlot, nullptr, __ATOMIC_RELEASE);
         gHookedFunctionCall = false;
         gHookedObjectCall   = false;
         gAvailable.store(false, std::memory_order_release);
@@ -627,6 +629,8 @@ void OreUiManager::shutdown() {
     if (gHookedFunctionCall && gBackend.remove && gApi.callTarget) {
         gBackend.remove(gApi.callTarget, reinterpret_cast<void*>(&detourFunctionCall));
     }
+    __atomic_store_n(&gOrigCallAsFunctionSlot, nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&gOrigCallSlot, nullptr, __ATOMIC_RELEASE);
     gHookedFunctionCall = false;
     gHookedObjectCall   = false;
     gReason             = "oreui shut down";

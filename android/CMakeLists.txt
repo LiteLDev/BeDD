@@ -67,6 +67,7 @@ target_compile_options(bedd_android_core PRIVATE
     -Wextra
     -fvisibility=hidden
     -fvisibility-inlines-hidden
+    $<$<CONFIG:Release>:-O3>
 )
 
 # Android Native Mod: libbedd_android.so
@@ -85,6 +86,7 @@ target_compile_options(bedd_android PRIVATE
     -Wextra
     -fvisibility=hidden
     -fvisibility-inlines-hidden
+    $<$<CONFIG:Release>:-O3>
 )
 target_link_options(bedd_android PRIVATE
     -Wl,-z,max-page-size=16384

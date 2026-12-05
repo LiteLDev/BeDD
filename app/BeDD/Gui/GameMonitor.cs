@@ -110,6 +110,7 @@ internal sealed class GameMonitor : IDisposable
     public object Sync { get; } = new();
 
     public event Action? Changed;
+    public event Action<Game>? FrameUpdated;
 
     // The games, oldest first. Read under Sync.
     public IReadOnlyList<Game> Games => _games;
@@ -310,7 +311,7 @@ internal sealed class GameMonitor : IDisposable
                         await TryAttach(g, client).ConfigureAwait(false);
                     var state = await client.CallAsync("state", CallTimeout, _stop.Token).ConfigureAwait(false);
                     JsonObject? ping = null;
-                    if (GameClient.IsOk(state) && state["hwnd"] is null)
+                    if (GameClient.IsOk(state) && state["hwnd"] is null && state["previewMode"] is null)
                         ping = await client.CallAsync("ping", CallTimeout, _stop.Token).ConfigureAwait(false);
                     lock (Sync)
                     {
@@ -368,17 +369,65 @@ internal sealed class GameMonitor : IDisposable
     private async Task PollFramesAsync(Game g, GameClient client, CancellationToken ct)
     {
         int targetPeriodMs = _previewPeriodMs;
+        int fallbackPeriodMs = Math.Max(250, targetPeriodMs);
         int maxPreviewWidth = _previewMaxWidth;
         int minDelayMs = Math.Min(10, targetPeriodMs);
         int streamFps = Math.Clamp((int)Math.Round(_streamFps), 1, 60);
-        byte[]? spareBgra = null;
+        byte[]?[] bgraPool = new byte[]?[3];
         byte[]? spareEncoded = null;
 
         bool streamSupported = true;
         bool streamActive = false;
-        bool streamRestartedAfterStall = false;
+        bool sawUpstreamConnected = false;
         long lastStreamFrameAt = 0;
         long nextStreamAttemptAt = 0;
+
+        byte[]? PickDecodeBuffer()
+        {
+            lock (Sync)
+            {
+                for (int i = 0; i < bgraPool.Length; i++)
+                {
+                    var candidate = bgraPool[i];
+                    if (candidate is not null &&
+                        !ReferenceEquals(candidate, g.FrameBgra) &&
+                        !ReferenceEquals(candidate, g.PaintedFrameBgra))
+                    {
+                        return candidate;
+                    }
+                }
+            }
+            return null;
+        }
+
+        void RetainBuffer(byte[]? previousCandidate, byte[] committed)
+        {
+            for (int i = 0; i < bgraPool.Length; i++)
+            {
+                if (ReferenceEquals(bgraPool[i], committed))
+                    return;
+            }
+            for (int i = 0; i < bgraPool.Length; i++)
+            {
+                if (bgraPool[i] is null || ReferenceEquals(bgraPool[i], previousCandidate))
+                {
+                    bgraPool[i] = committed;
+                    return;
+                }
+            }
+            lock (Sync)
+            {
+                for (int i = 0; i < bgraPool.Length; i++)
+                {
+                    var candidate = bgraPool[i];
+                    if (!ReferenceEquals(candidate, g.FrameBgra) && !ReferenceEquals(candidate, g.PaintedFrameBgra))
+                    {
+                        bgraPool[i] = committed;
+                        return;
+                    }
+                }
+            }
+        }
 
         var frameSignal = new SemaphoreSlim(0, 1);
         object frameGate = new();
@@ -417,6 +466,7 @@ internal sealed class GameMonitor : IDisposable
             {
                 bool shouldPoll;
                 bool clearSpare = false;
+                bool isAndroid;
                 lock (Sync)
                 {
                     if (_stopped || !_games.Contains(g) || g.Closing)
@@ -431,17 +481,24 @@ internal sealed class GameMonitor : IDisposable
                             g.FrameH = 0;
                         }
                     }
+                    isAndroid = g.IsAndroid;
+                    bool upstreamNow = g.UpstreamConnected;
+                    if (upstreamNow && !sawUpstreamConnected)
+                    {
+                        streamSupported = true;
+                        nextStreamAttemptAt = 0;
+                    }
+                    sawUpstreamConnected = upstreamNow;
                     shouldPoll = g.Connected && g.UsesFrameStream && g.TileVisible;
                 }
                 if (clearSpare)
-                    spareBgra = null;
+                    Array.Clear(bgraPool);
 
                 if (!shouldPoll)
                 {
                     if (streamActive)
                     {
                         streamActive = false;
-                        streamRestartedAfterStall = false;
                         lock (frameGate)
                         {
                             hasPendingFrame = false;
@@ -486,10 +543,21 @@ internal sealed class GameMonitor : IDisposable
                             continue;
                         }
 
-                        if (IsStreamPermanentlyUnsupported(startReply))
-                            streamSupported = false;
+                        if (IsUpstreamUnavailable(startReply))
+                        {
+                            nextStreamAttemptAt = Environment.TickCount64 + 1500;
+                        }
+                        else if (IsStreamPermanentlyUnsupported(startReply))
+                        {
+                            if (!isAndroid)
+                                streamSupported = false;
+                            else
+                                nextStreamAttemptAt = Environment.TickCount64 + 4000;
+                        }
                         else
+                        {
                             nextStreamAttemptAt = Environment.TickCount64 + 500;
+                        }
                     }
                     catch (GameClientException e) when (e.Code == "timeout")
                     {
@@ -535,6 +603,7 @@ internal sealed class GameMonitor : IDisposable
                     if (encodedBuf is not null)
                     {
                         bool decodedOk = false;
+                        byte[]? destBuf = PickDecodeBuffer();
                         byte[] bgra = [];
                         int fw = 0, fh = 0;
                         int origW = header.OrigWidth;
@@ -546,26 +615,42 @@ internal sealed class GameMonitor : IDisposable
                             {
                                 decodedOk = WicImageDecoder.TryDecodeBgra(
                                     payloadSpan,
-                                    spareBgra,
+                                    destBuf,
                                     out bgra,
                                     out fw,
                                     out fh);
                             }
                             else if (header.Format == WicImageDecoder.BdfrFormatPng)
                             {
-                                decodedOk = PngDecoder.TryDecodeBgra(
+                                if (WicImageDecoder.TryDecodeBgra(
                                     payloadSpan,
-                                    maxPreviewWidth,
-                                    spareBgra,
+                                    destBuf,
                                     out bgra,
                                     out fw,
-                                    out fh,
-                                    out int pngOrigW,
-                                    out int pngOrigH);
-                                if (origW <= 0)
-                                    origW = pngOrigW;
-                                if (origH <= 0)
-                                    origH = pngOrigH;
+                                    out fh))
+                                {
+                                    decodedOk = true;
+                                    if (origW <= 0)
+                                        origW = fw;
+                                    if (origH <= 0)
+                                        origH = fh;
+                                }
+                                else
+                                {
+                                    decodedOk = PngDecoder.TryDecodeBgra(
+                                        payloadSpan,
+                                        maxPreviewWidth,
+                                        destBuf,
+                                        out bgra,
+                                        out fw,
+                                        out fh,
+                                        out int pngOrigW,
+                                        out int pngOrigH);
+                                    if (origW <= 0)
+                                        origW = pngOrigW;
+                                    if (origH <= 0)
+                                        origH = pngOrigH;
+                                }
                             }
                         }
                         finally
@@ -574,16 +659,17 @@ internal sealed class GameMonitor : IDisposable
                         }
 
                         lastStreamFrameAt = Environment.TickCount64;
-                        streamRestartedAfterStall = false;
                         if (decodedOk)
-                            CommitFrame(g, bgra, fw, fh, origW, origH, ref spareBgra);
+                        {
+                            CommitFrame(g, bgra, fw, fh, origW, origH);
+                            RetainBuffer(destBuf, bgra);
+                        }
                     }
-                    else if (!streamRestartedAfterStall && Environment.TickCount64 - lastStreamFrameAt > 4000)
+                    else if (Environment.TickCount64 - lastStreamFrameAt > 3000)
                     {
-                        // Stream went quiet (e.g. game restarted/reconnected); try re-issuing stream start once.
-                        streamRestartedAfterStall = true;
+                        // Stream went quiet (e.g. game restarted/reconnected); fall back and retry stream start.
                         streamActive = false;
-                        nextStreamAttemptAt = 0;
+                        nextStreamAttemptAt = Environment.TickCount64 + 1500;
                     }
 
                     continue;
@@ -613,21 +699,37 @@ internal sealed class GameMonitor : IDisposable
                             int maxBytes = ((b64.Length + 3) / 4) * 3;
                             byte[] imgBuf = ArrayPool<byte>.Shared.Rent(maxBytes);
                             bool decodedOk = false;
+                            byte[]? destBuf = PickDecodeBuffer();
                             byte[] bgra = [];
                             int fw = 0, fh = 0, origW = 0, origH = 0;
                             try
                             {
                                 if (Convert.TryFromBase64String(b64, imgBuf, out int imgLen))
                                 {
-                                    decodedOk = PngDecoder.TryDecodeBgra(
-                                        imgBuf.AsSpan(0, imgLen),
-                                        maxPreviewWidth,
-                                        spareBgra,
+                                    ReadOnlySpan<byte> imgSpan = imgBuf.AsSpan(0, imgLen);
+                                    if (WicImageDecoder.TryDecodeBgra(
+                                        imgSpan,
+                                        destBuf,
                                         out bgra,
                                         out fw,
-                                        out fh,
-                                        out origW,
-                                        out origH);
+                                        out fh))
+                                    {
+                                        decodedOk = true;
+                                        origW = fw;
+                                        origH = fh;
+                                    }
+                                    else
+                                    {
+                                        decodedOk = PngDecoder.TryDecodeBgra(
+                                            imgSpan,
+                                            maxPreviewWidth,
+                                            destBuf,
+                                            out bgra,
+                                            out fw,
+                                            out fh,
+                                            out origW,
+                                            out origH);
+                                    }
                                 }
                             }
                             finally
@@ -637,7 +739,8 @@ internal sealed class GameMonitor : IDisposable
 
                             if (decodedOk)
                             {
-                                CommitFrame(g, bgra, fw, fh, origW, origH, ref spareBgra);
+                                CommitFrame(g, bgra, fw, fh, origW, origH);
+                                RetainBuffer(destBuf, bgra);
                                 ok = true;
                             }
                         }
@@ -659,7 +762,7 @@ internal sealed class GameMonitor : IDisposable
                 }
 
                 int delayMs = ok
-                    ? Math.Max(minDelayMs, targetPeriodMs - (int)(Environment.TickCount64 - started))
+                    ? Math.Max(minDelayMs, fallbackPeriodMs - (int)(Environment.TickCount64 - started))
                     : 1000;
                 if (streamSupported)
                 {
@@ -692,31 +795,44 @@ internal sealed class GameMonitor : IDisposable
         }
     }
 
-    private void CommitFrame(Game g, byte[] bgra, int fw, int fh, int origW, int origH, ref byte[]? spareBgra)
+    private void CommitFrame(Game g, byte[] bgra, int fw, int fh, int origW, int origH)
     {
-        bool updated = false;
+        bool layoutChanged = false;
+        bool frameUpdated = false;
         lock (Sync)
         {
             if (_games.Contains(g) && !g.Closing && g.Hwnd == 0)
             {
-                byte[]? previous = g.FrameBgra;
+                byte[]? prevBgra = g.FrameBgra;
+                int prevW = g.FrameW;
+                int prevH = g.FrameH;
+                var prevClient = g.ClientSize;
+
                 g.FrameBgra = bgra;
                 g.FrameW = fw;
                 g.FrameH = fh;
                 g.FrameSeq++;
-                if (g.ClientSize.Width <= 0 || g.ClientSize.Height <= 0)
-                {
-                    int cw = origW > 0 ? origW : fw;
-                    int ch = origH > 0 ? origH : fh;
-                    g.ClientSize = new System.Drawing.Size(cw, ch);
-                }
-                updated = true;
-                if (!ReferenceEquals(previous, bgra))
-                    spareBgra = previous;
+                if (origW > 0 && origH > 0 && (g.ClientSize.Width != origW || g.ClientSize.Height != origH))
+                    g.ClientSize = new System.Drawing.Size(origW, origH);
+                else if (g.ClientSize.Width <= 0 || g.ClientSize.Height <= 0)
+                    g.ClientSize = new System.Drawing.Size(fw, fh);
+
+                layoutChanged = prevBgra is null || prevW != fw || prevH != fh || prevClient != g.ClientSize;
+                frameUpdated = !layoutChanged;
             }
         }
-        if (updated)
+        if (layoutChanged)
             Changed?.Invoke();
+        else if (frameUpdated)
+            FrameUpdated?.Invoke(g);
+    }
+
+    private static bool IsUpstreamUnavailable(JsonObject reply)
+    {
+        string code = ((string?)reply["code"] ?? "").Trim();
+        string error = ((string?)reply["error"] ?? "").Trim();
+        return code.Equals("upstream_unavailable", StringComparison.OrdinalIgnoreCase) ||
+               error.Equals("upstream_unavailable", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsStreamPermanentlyUnsupported(JsonObject reply)

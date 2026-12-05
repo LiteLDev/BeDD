@@ -41,8 +41,11 @@ internal sealed class Game(GameEndpoint endpoint)
     public bool IsAndroid;
     public string AndroidMode = "";
     public string PreviewMode = "";
+    public string BridgeMode = "";
+    public bool UpstreamConnected;
     public bool TileVisible = true;
     public byte[]? FrameBgra;
+    public byte[]? PaintedFrameBgra;
     public int FrameW;
     public int FrameH;
     public long FrameSeq;
@@ -84,6 +87,10 @@ internal sealed class Game(GameEndpoint endpoint)
             AndroidMode = mode.Trim();
         if (reply["previewMode"] is JsonValue pm && pm.TryGetValue(out string? pmode) && !string.IsNullOrWhiteSpace(pmode))
             PreviewMode = pmode.Trim();
+        if (reply["bridgeMode"] is JsonValue bm && bm.TryGetValue(out string? bmode) && !string.IsNullOrWhiteSpace(bmode))
+            BridgeMode = bmode.Trim();
+        if (reply["upstreamConnected"] is JsonValue uc && uc.TryGetValue(out bool upstreamConnected))
+            UpstreamConnected = upstreamConnected;
         if (reply["client"] is JsonObject c)
         {
             int cw = 0, ch = 0;
@@ -134,15 +141,48 @@ internal sealed class Game(GameEndpoint endpoint)
 
     private string Extras(string status) => Audio ? status + "  ·  sound on" : status;
 
+    // Effective logical game dimensions, swapping width/height if a frame stream rotated relative to ClientSize/Source.
+    private Size EffectiveGameSize()
+    {
+        var size = ClientSize.Width > 0 && ClientSize.Height > 0 ? ClientSize : Source;
+        if (size.Width <= 0 || size.Height <= 0)
+            return Size.Empty;
+        if (UsesFrameStream && HasFrame && FrameW != FrameH && size.Width != size.Height &&
+            (FrameW > FrameH) != (size.Width > size.Height))
+        {
+            return new Size(size.Height, size.Width);
+        }
+        return size;
+    }
+
+    private Point MapToGamePixels(Point p, Size size)
+    {
+        int gx = Math.Clamp((int)((long)(p.X - Dest.Left) * size.Width / Dest.Width), 0, size.Width - 1);
+        int gy = Math.Clamp((int)((long)(p.Y - Dest.Top) * size.Height / Dest.Height), 0, size.Height - 1);
+        return new Point(gx, gy);
+    }
+
     // A point of the picture (window client coordinates) in game client pixels; null outside it.
     public Point? ToGame(Point p)
     {
         if (Dest.Width <= 0 || Dest.Height <= 0 || !Dest.Contains(p))
             return null;
-        var size = ClientSize.Width > 0 && ClientSize.Height > 0 ? ClientSize : Source;
-        if (size.Width <= 0 || size.Height <= 0)
+        var size = EffectiveGameSize();
+        return size.IsEmpty ? null : MapToGamePixels(p, size);
+    }
+
+    // Maps a window client coordinate to game client pixels, clamping to Dest edges (e.g. drags released at the edge).
+    public Point? ToGameClamped(Point p)
+    {
+        if (Dest.Width <= 0 || Dest.Height <= 0)
             return null;
-        return new Point((int)((long)(p.X - Dest.Left) * size.Width / Dest.Width), (int)((long)(p.Y - Dest.Top) * size.Height / Dest.Height));
+        var size = EffectiveGameSize();
+        if (size.IsEmpty)
+            return null;
+        var clamped = new Point(
+            Math.Clamp(p.X, Dest.Left, Dest.Right - 1),
+            Math.Clamp(p.Y, Dest.Top, Dest.Bottom - 1));
+        return MapToGamePixels(clamped, size);
     }
 
     public static string Ago(TimeSpan d)

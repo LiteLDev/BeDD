@@ -1904,20 +1904,20 @@ using LpsSendBroadcastFn     = void (*)(void*, void const*);
 using LpsSendBroadcastExFn   = void (*)(void*, void const*, uint8_t, void const*);
 using CnhHandleIsrFn         = void (*)(void*, void const*, void const*);
 
-std::atomic<void*> gOrigNsSend{nullptr};
-std::atomic<void*> gOrigNsSendInternal{nullptr};
-std::atomic<void*> gOrigNsRunEvents{nullptr};
-std::atomic<void*> gOrigNsOnConnectionClosed{nullptr};
-std::atomic<void*> gOrigBnpReceivePacket{nullptr};
-std::atomic<void*> gOrigLpsSend{nullptr};
-std::atomic<void*> gOrigLpsSendTo{nullptr};
-std::atomic<void*> gOrigLpsSendToServer{nullptr};
-std::atomic<void*> gOrigLpsSendToClientUser{nullptr};
-std::atomic<void*> gOrigLpsSendToClientId{nullptr};
-std::atomic<void*> gOrigLpsSendToClients{nullptr};
-std::atomic<void*> gOrigLpsSendBroadcast{nullptr};
-std::atomic<void*> gOrigLpsSendBroadcastExcept{nullptr};
-std::atomic<void*> gOrigCnhHandleIsr{nullptr};
+void* gOrigNsSend                = nullptr;
+void* gOrigNsSendInternal        = nullptr;
+void* gOrigNsRunEvents           = nullptr;
+void* gOrigNsOnConnectionClosed  = nullptr;
+void* gOrigBnpReceivePacket      = nullptr;
+void* gOrigLpsSend               = nullptr;
+void* gOrigLpsSendTo             = nullptr;
+void* gOrigLpsSendToServer       = nullptr;
+void* gOrigLpsSendToClientUser   = nullptr;
+void* gOrigLpsSendToClientId     = nullptr;
+void* gOrigLpsSendToClients      = nullptr;
+void* gOrigLpsSendBroadcast      = nullptr;
+void* gOrigLpsSendBroadcastExcept = nullptr;
+void* gOrigCnhHandleIsr          = nullptr;
 
 void hookNsSend(void* self, void const* id, void const* pkt, uint8_t recipientSubId) {
     if (isSanePtr(self) && self == gClientNs.load(std::memory_order_acquire)) {
@@ -1930,7 +1930,7 @@ void hookNsSend(void* self, void const* id, void const* pkt, uint8_t recipientSu
             }
         }
     }
-    auto orig = reinterpret_cast<NsSendFn>(gOrigNsSend.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<NsSendFn>(__atomic_load_n(&gOrigNsSend, __ATOMIC_ACQUIRE));
     if (orig) orig(self, id, pkt, recipientSubId);
 }
 
@@ -1945,12 +1945,12 @@ void hookNsSendInternal(void* self, void const* id, void const* pkt, void const*
             }
         }
     }
-    auto orig = reinterpret_cast<NsSendInternalFn>(gOrigNsSendInternal.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<NsSendInternalFn>(__atomic_load_n(&gOrigNsSendInternal, __ATOMIC_ACQUIRE));
     if (orig) orig(self, id, pkt, dataStr);
 }
 
 void hookNsRunEvents(void* self, bool networkIsCritical) {
-    auto orig = reinterpret_cast<NsRunEventsFn>(gOrigNsRunEvents.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<NsRunEventsFn>(__atomic_load_n(&gOrigNsRunEvents, __ATOMIC_ACQUIRE));
     if (orig) orig(self, networkIsCritical);
     if (isSanePtr(self) && self == gClientNs.load(std::memory_order_acquire)) {
         syncClientLink(self);
@@ -1975,12 +1975,12 @@ void hookNsOnConnectionClosed(
         }
         tapLinkDown(std::move(reason));
     }
-    auto orig = reinterpret_cast<NsOnConnectionClosedFn>(gOrigNsOnConnectionClosed.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<NsOnConnectionClosedFn>(__atomic_load_n(&gOrigNsOnConnectionClosed, __ATOMIC_ACQUIRE));
     if (orig) orig(self, id, discoReason, msgFromServer, msgBodyOverride, skipDisconnectMessage, sessionSummary);
 }
 
 int32_t hookBnpReceivePacket(void* self, void* outDataStr, void const* outTimePoint) {
-    auto orig = reinterpret_cast<BnpReceivePacketFn>(gOrigBnpReceivePacket.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<BnpReceivePacketFn>(__atomic_load_n(&gOrigBnpReceivePacket, __ATOMIC_ACQUIRE));
     if (!orig) return 1; // BUSY
     int32_t const status = orig(self, outDataStr, outTimePoint);
     if (status == 0 // NetworkPeer::DataStatus::OK (HasData)
@@ -2001,7 +2001,7 @@ void hookLpsSend(void* self, void* pkt) {
     void*      cns       = nullptr;
     bool const published = loopbackShouldEcho(self, pkt, cns);
     if (published) loopbackPublish(TapKind::ServerboundEcho, cns, pkt, 0);
-    auto orig = reinterpret_cast<LpsSendFn>(gOrigLpsSend.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<LpsSendFn>(__atomic_load_n(&gOrigLpsSend, __ATOMIC_ACQUIRE));
     loopbackGuarded(pkt, published, [&] {
         if (orig) orig(self, pkt);
     });
@@ -2017,7 +2017,7 @@ void hookLpsSendTo(void* self, void const* id, uint8_t subId, void* pkt) {
         loopbackPublish(TapKind::ServerboundEcho, ns, pkt, 0);
         published = true;
     }
-    auto orig = reinterpret_cast<LpsSendToFn>(gOrigLpsSendTo.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<LpsSendToFn>(__atomic_load_n(&gOrigLpsSendTo, __ATOMIC_ACQUIRE));
     loopbackGuarded(pkt, published, [&] {
         if (orig) orig(self, id, subId, pkt);
     });
@@ -2027,7 +2027,7 @@ void hookLpsSendToServer(void* self, void* pkt) {
     void*      cns       = nullptr;
     bool const published = loopbackShouldEcho(self, pkt, cns);
     if (published) loopbackPublish(TapKind::ServerboundEcho, cns, pkt, 0);
-    auto orig = reinterpret_cast<LpsSendToServerFn>(gOrigLpsSendToServer.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<LpsSendToServerFn>(__atomic_load_n(&gOrigLpsSendToServer, __ATOMIC_ACQUIRE));
     loopbackGuarded(pkt, published, [&] {
         if (orig) orig(self, pkt);
     });
@@ -2040,7 +2040,7 @@ void hookLpsSendToClientUser(void* self, void const* userIdComp, void const* pkt
         uint8_t const subId = (gUserSubIdOff >= 0) ? readField<uint8_t>(userIdComp, gUserSubIdOff) : 0u;
         loopbackPublish(TapKind::Clientbound, sns, pkt, subId);
     }
-    auto orig = reinterpret_cast<LpsSendToClientUserFn>(gOrigLpsSendToClientUser.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<LpsSendToClientUserFn>(__atomic_load_n(&gOrigLpsSendToClientUser, __ATOMIC_ACQUIRE));
     loopbackGuarded(pkt, local, [&] {
         if (orig) orig(self, userIdComp, pkt);
     });
@@ -2050,7 +2050,7 @@ void hookLpsSendToClientId(void* self, void const* id, void const* pkt, uint8_t 
     void*      sns   = nullptr;
     bool const local = loopbackToLocalPlayer(self, id, pkt, sns);
     if (local) loopbackPublish(TapKind::Clientbound, sns, pkt, subId);
-    auto orig = reinterpret_cast<LpsSendToClientIdFn>(gOrigLpsSendToClientId.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<LpsSendToClientIdFn>(__atomic_load_n(&gOrigLpsSendToClientId, __ATOMIC_ACQUIRE));
     loopbackGuarded(pkt, local, [&] {
         if (orig) orig(self, id, pkt, subId);
     });
@@ -2075,7 +2075,7 @@ void hookLpsSendToClients(void* self, void const* idsVec, void const* pkt) {
         }
     }
     if (local) loopbackPublish(TapKind::Clientbound, sns, pkt, 0);
-    auto orig = reinterpret_cast<LpsSendToClientsFn>(gOrigLpsSendToClients.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<LpsSendToClientsFn>(__atomic_load_n(&gOrigLpsSendToClients, __ATOMIC_ACQUIRE));
     loopbackGuarded(pkt, local, [&] {
         if (orig) orig(self, idsVec, pkt);
     });
@@ -2086,7 +2086,7 @@ void hookLpsSendBroadcast(void* self, void const* pkt) {
     bool const local = isSanePtr(pkt) && tLoopbackPublished != pkt && isSanePtr(sns)
                     && gLoopbackJoined.load(std::memory_order_acquire) && loopbackIsLocalLink();
     if (local) loopbackPublish(TapKind::Clientbound, sns, pkt, 0);
-    auto orig = reinterpret_cast<LpsSendBroadcastFn>(gOrigLpsSendBroadcast.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<LpsSendBroadcastFn>(__atomic_load_n(&gOrigLpsSendBroadcast, __ATOMIC_ACQUIRE));
     loopbackGuarded(pkt, local, [&] {
         if (orig) orig(self, pkt);
     });
@@ -2098,7 +2098,7 @@ void hookLpsSendBroadcastExcept(void* self, void const* exceptId, uint8_t except
                     && gLoopbackJoined.load(std::memory_order_acquire) && loopbackIsLocalLink()
                     && !(exceptSubId == 0u && serverIsLocalPeer(sns, exceptId));
     if (local) loopbackPublish(TapKind::Clientbound, sns, pkt, 0);
-    auto orig = reinterpret_cast<LpsSendBroadcastExFn>(gOrigLpsSendBroadcastExcept.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<LpsSendBroadcastExFn>(__atomic_load_n(&gOrigLpsSendBroadcastExcept, __ATOMIC_ACQUIRE));
     loopbackGuarded(pkt, local, [&] {
         if (orig) orig(self, exceptId, exceptSubId, pkt);
     });
@@ -2147,7 +2147,7 @@ json stackFail(char const* code, std::string const& error) {
 
 // Response hook: ClientNetworkHandler::handle(NetworkIdentifier const&, ItemStackResponsePacket const&)
 void hookHandleItemStackResponse(void* self, void const* sourceNetId, void const* pkt) {
-    auto orig = reinterpret_cast<CnhHandleIsrFn>(gOrigCnhHandleIsr.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<CnhHandleIsrFn>(__atomic_load_n(&gOrigCnhHandleIsr, __ATOMIC_ACQUIRE));
     if (orig) orig(self, sourceNetId, pkt);
 
     if (!isSanePtr(pkt) || gAnchors.isrResponsesOff < 0) return;
@@ -2695,11 +2695,11 @@ json buildOpenContainerJson(void* cmm) {
 // ============================================================================
 
 struct HookEntry {
-    char const*         name      = nullptr;
-    uintptr_t           targetVa  = 0;
-    void*               detour    = nullptr;
-    std::atomic<void*>* origSlot  = nullptr;
-    bool                installed = false;
+    char const* name      = nullptr;
+    uintptr_t   targetVa  = 0;
+    void*       detour    = nullptr;
+    void**      origSlot  = nullptr;
+    bool        installed = false;
 };
 
 std::vector<HookEntry> gTapHooks;
@@ -2796,12 +2796,16 @@ bool BeddNetOps::init(GameOpsHookBackend backend) {
         int installedCount = 0;
         for (auto& h : gTapHooks) {
             if (!gAnchors.isValidCodePtr(h.targetVa)) continue;
-            void* orig = nullptr;
-            if (gBackend.hook(reinterpret_cast<void*>(h.targetVa), h.detour, &orig) && orig != nullptr) {
-                h.origSlot->store(orig, std::memory_order_release);
+            if (h.origSlot) __atomic_store_n(h.origSlot, nullptr, __ATOMIC_RELEASE);
+            bool const hooked = gBackend.hook(reinterpret_cast<void*>(h.targetVa), h.detour, h.origSlot);
+            if (hooked && h.origSlot && __atomic_load_n(h.origSlot, __ATOMIC_ACQUIRE) != nullptr) {
                 h.installed = true;
                 ++installedCount;
             } else {
+                if (hooked && gBackend.unhook) {
+                    gBackend.unhook(reinterpret_cast<void*>(h.targetVa), h.detour);
+                }
+                if (h.origSlot) __atomic_store_n(h.origSlot, nullptr, __ATOMIC_RELEASE);
                 BEDD_NET_LOGW("tap: failed to hook %s at 0x%llx", h.name, static_cast<unsigned long long>(h.targetVa));
             }
         }
@@ -2822,13 +2826,17 @@ bool BeddNetOps::init(GameOpsHookBackend backend) {
         false,
     };
     if (gAnchors.canStack && gBackend.hook != nullptr && gAnchors.isValidCodePtr(gStackHook.targetVa)) {
-        void* orig = nullptr;
-        if (gBackend.hook(reinterpret_cast<void*>(gStackHook.targetVa), gStackHook.detour, &orig) && orig != nullptr) {
-            gStackHook.origSlot->store(orig, std::memory_order_release);
+        if (gStackHook.origSlot) __atomic_store_n(gStackHook.origSlot, nullptr, __ATOMIC_RELEASE);
+        bool const hooked = gBackend.hook(reinterpret_cast<void*>(gStackHook.targetVa), gStackHook.detour, gStackHook.origSlot);
+        if (hooked && gStackHook.origSlot && __atomic_load_n(gStackHook.origSlot, __ATOMIC_ACQUIRE) != nullptr) {
             gStackHook.installed = true;
             gStackResponseHooked.store(true, std::memory_order_release);
             BEDD_NET_LOGI("stack: hooked ClientNetworkHandler::handle(ItemStackResponsePacket)");
         } else {
+            if (hooked && gBackend.unhook) {
+                gBackend.unhook(reinterpret_cast<void*>(gStackHook.targetVa), gStackHook.detour);
+            }
+            if (gStackHook.origSlot) __atomic_store_n(gStackHook.origSlot, nullptr, __ATOMIC_RELEASE);
             BEDD_NET_LOGW("stack: failed to hook ClientNetworkHandler::handle(ItemStackResponsePacket)");
         }
     }
@@ -2850,13 +2858,13 @@ void BeddNetOps::shutdown() {
                     gBackend.unhook(reinterpret_cast<void*>(h.targetVa), h.detour);
                     h.installed = false;
                 }
-                if (h.origSlot) h.origSlot->store(nullptr, std::memory_order_release);
+                if (h.origSlot) __atomic_store_n(h.origSlot, nullptr, __ATOMIC_RELEASE);
             }
             if (gStackHook.installed && gStackHook.targetVa != 0) {
                 gBackend.unhook(reinterpret_cast<void*>(gStackHook.targetVa), gStackHook.detour);
                 gStackHook.installed = false;
             }
-            gOrigCnhHandleIsr.store(nullptr, std::memory_order_release);
+            __atomic_store_n(&gOrigCnhHandleIsr, nullptr, __ATOMIC_RELEASE);
         }
         gTapHooks.clear();
         gStackResponseHooked.store(false, std::memory_order_release);

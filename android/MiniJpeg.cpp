@@ -171,13 +171,18 @@ public:
         uint32_t const mask = (1u << nbits) - 1u;
         mBitBuf             = (mBitBuf << nbits) | static_cast<uint64_t>(value & mask);
         mBitCount += nbits;
-        while (mBitCount >= 8) {
-            mBitCount -= 8;
-            uint8_t const byte = static_cast<uint8_t>((mBitBuf >> mBitCount) & 0xFFu);
-            mOut.push_back(byte);
-            if (byte == 0xFFu) {
-                mOut.push_back(0x00u);
+        if (mBitCount >= 8) {
+            if (mBufPos > sizeof(mBuf) - 16u) {
+                flushBuf();
             }
+            do {
+                mBitCount -= 8;
+                uint8_t const byte = static_cast<uint8_t>((mBitBuf >> mBitCount) & 0xFFu);
+                mBuf[mBufPos++]    = byte;
+                if (byte == 0xFFu) {
+                    mBuf[mBufPos++] = 0x00u;
+                }
+            } while (mBitCount >= 8);
         }
     }
 
@@ -188,21 +193,98 @@ public:
             int const padBits = 8 - mBitCount;
             writeBits((1u << padBits) - 1u, padBits);
         }
+        flushBuf();
     }
 
 private:
+    void flushBuf() {
+        if (mBufPos > 0u) {
+            mOut.insert(mOut.end(), mBuf, mBuf + mBufPos);
+            mBufPos = 0u;
+        }
+    }
+
     std::vector<uint8_t>& mOut;
     uint64_t              mBitBuf   = 0;
     int                   mBitCount = 0;
+    uint8_t               mBuf[512]{};
+    size_t                mBufPos = 0u;
 };
 
 inline int bitCategory(int absVal) {
+#if defined(__GNUC__) || defined(__clang__)
+    return absVal > 0 ? (32 - __builtin_clz(static_cast<unsigned int>(absVal))) : 0;
+#else
     int bits = 0;
     while (absVal > 0) {
         ++bits;
         absVal >>= 1;
     }
     return bits;
+#endif
+}
+
+struct QuantTables {
+    int                     quality = -1;
+    std::array<uint8_t, 64> lumaQuant{};
+    std::array<uint8_t, 64> chromaQuant{};
+    std::array<float, 64>   lumaFdctQuant{};
+    std::array<float, 64>   chromaFdctQuant{};
+};
+
+QuantTables const& getQuantTables(int q) {
+    thread_local QuantTables cache;
+    if (cache.quality == q) {
+        return cache;
+    }
+
+    int const scale = (q < 50) ? (5000 / q) : (200 - q * 2);
+    for (int r = 0; r < 8; ++r) {
+        for (int c = 0; c < 8; ++c) {
+            size_t const idx = static_cast<size_t>(r * 8 + c);
+            int const    ql  = std::clamp((static_cast<int>(kStdLumaQuant[idx]) * scale + 50) / 100, 1, 255);
+            int const    qc  = std::clamp((static_cast<int>(kStdChromaQuant[idx]) * scale + 50) / 100, 1, 255);
+            cache.lumaQuant[idx]   = static_cast<uint8_t>(ql);
+            cache.chromaQuant[idx] = static_cast<uint8_t>(qc);
+
+            float const aanFactor      = 8.0f * kAanScale[static_cast<size_t>(r)] * kAanScale[static_cast<size_t>(c)];
+            cache.lumaFdctQuant[idx]   = 1.0f / (aanFactor * static_cast<float>(ql));
+            cache.chromaFdctQuant[idx] = 1.0f / (aanFactor * static_cast<float>(qc));
+        }
+    }
+    cache.quality = q;
+    return cache;
+}
+
+inline void convertQuad(
+    uint8_t const* p00,
+    uint8_t const* p01,
+    uint8_t const* p10,
+    uint8_t const* p11,
+    float&         y00,
+    float&         y01,
+    float&         y10,
+    float&         y11,
+    float&         cb,
+    float&         cr
+) {
+    int const r00 = p00[0], g00 = p00[1], b00 = p00[2];
+    int const r01 = p01[0], g01 = p01[1], b01 = p01[2];
+    int const r10 = p10[0], g10 = p10[1], b10 = p10[2];
+    int const r11 = p11[0], g11 = p11[1], b11 = p11[2];
+
+    // Full-range BT.601 centered in [-128, 127] with exact fixed-point bounds (no clamp needed)
+    y00 = static_cast<float>(((19595 * r00 + 38470 * g00 + 7471 * b00 + 32768) >> 16) - 128);
+    y01 = static_cast<float>(((19595 * r01 + 38470 * g01 + 7471 * b01 + 32768) >> 16) - 128);
+    y10 = static_cast<float>(((19595 * r10 + 38470 * g10 + 7471 * b10 + 32768) >> 16) - 128);
+    y11 = static_cast<float>(((19595 * r11 + 38470 * g11 + 7471 * b11 + 32768) >> 16) - 128);
+
+    int const rSum = r00 + r01 + r10 + r11;
+    int const gSum = g00 + g01 + g10 + g11;
+    int const bSum = b00 + b01 + b10 + b11;
+
+    cb = static_cast<float>((-11058 * rSum - 21710 * gSum + 32768 * bSum + 131071) >> 18);
+    cr = static_cast<float>((32768 * rSum - 27439 * gSum - 5329 * bSum + 131071) >> 18);
 }
 
 inline uint32_t amplitudeBits(int val, int nbits) {
@@ -399,41 +481,22 @@ void writeDht(
 
 } // namespace
 
-std::vector<uint8_t> encodeJpegRgba(
-    uint8_t const* rgba,
-    int            width,
-    int            height,
-    int            quality,
-    bool           flipVertical
+bool encodeJpegRgbaInto(
+    uint8_t const*        rgba,
+    int                   width,
+    int                   height,
+    int                   quality,
+    bool                  flipVertical,
+    std::vector<uint8_t>& out
 ) {
     if (!rgba || width <= 0 || height <= 0 || width > 65535 || height > 65535) {
-        return {};
+        return false;
     }
 
-    int const q     = std::clamp(quality, 1, 100);
-    int const scale = (q < 50) ? (5000 / q) : (200 - q * 2);
+    int const          q  = std::clamp(quality, 1, 100);
+    QuantTables const& qt = getQuantTables(q);
 
-    std::array<uint8_t, 64> lumaQuant{};
-    std::array<uint8_t, 64> chromaQuant{};
-    std::array<float, 64>   lumaFdctQuant{};
-    std::array<float, 64>   chromaFdctQuant{};
-
-    for (int r = 0; r < 8; ++r) {
-        for (int c = 0; c < 8; ++c) {
-            size_t const idx = static_cast<size_t>(r * 8 + c);
-            int const    ql  = std::clamp((static_cast<int>(kStdLumaQuant[idx]) * scale + 50) / 100, 1, 255);
-            int const    qc  = std::clamp((static_cast<int>(kStdChromaQuant[idx]) * scale + 50) / 100, 1, 255);
-            lumaQuant[idx]   = static_cast<uint8_t>(ql);
-            chromaQuant[idx] = static_cast<uint8_t>(qc);
-
-            float const aanFactor = 8.0f * kAanScale[static_cast<size_t>(r)] * kAanScale[static_cast<size_t>(c)];
-            lumaFdctQuant[idx]    = 1.0f / (aanFactor * static_cast<float>(ql));
-            chromaFdctQuant[idx]  = 1.0f / (aanFactor * static_cast<float>(qc));
-        }
-    }
-
-    std::vector<uint8_t> out;
-    out.reserve(static_cast<size_t>(width) * static_cast<size_t>(height) / 4u + 1024u);
+    out.reserve(out.size() + static_cast<size_t>(width) * static_cast<size_t>(height) / 3u + 1024u);
 
     // SOI
     out.push_back(0xFFu);
@@ -450,8 +513,8 @@ std::vector<uint8_t> encodeJpegRgba(
     out.insert(out.end(), kApp0, kApp0 + sizeof(kApp0));
 
     // DQT (0 = Luminance, 1 = Chrominance)
-    writeDqt(out, 0x00u, lumaQuant);
-    writeDqt(out, 0x01u, chromaQuant);
+    writeDqt(out, 0x00u, qt.lumaQuant);
+    writeDqt(out, 0x01u, qt.chromaQuant);
 
     // SOF0 (Baseline DCT, 8-bit, 3 components, 4:2:0)
     out.push_back(0xFFu);
@@ -503,85 +566,132 @@ std::vector<uint8_t> encodeJpegRgba(
     float        crBlock[64];
 
     for (int mcuY = 0; mcuY < height; mcuY += 16) {
-        // Precompute clamped source row pointers for this 16-row strip
+        // Precompute source row pointers for this 16-row strip
         uint8_t const* rowPtrs[16];
-        for (int dy = 0; dy < 16; ++dy) {
-            int const y    = std::min(mcuY + dy, height - 1);
-            int const srcY = flipVertical ? (height - 1 - y) : y;
-            rowPtrs[dy]    = rgba + static_cast<size_t>(srcY) * rowStride;
+        if (mcuY + 16 <= height) {
+            for (int dy = 0; dy < 16; ++dy) {
+                int const y    = mcuY + dy;
+                int const srcY = flipVertical ? (height - 1 - y) : y;
+                rowPtrs[dy]    = rgba + static_cast<size_t>(srcY) * rowStride;
+            }
+        } else {
+            for (int dy = 0; dy < 16; ++dy) {
+                int const y    = std::min(mcuY + dy, height - 1);
+                int const srcY = flipVertical ? (height - 1 - y) : y;
+                rowPtrs[dy]    = rgba + static_cast<size_t>(srcY) * rowStride;
+            }
         }
 
         for (int mcuX = 0; mcuX < width; mcuX += 16) {
-            // Precompute clamped x byte offsets for this 16-col strip
-            size_t xOffs[16];
-            for (int dx = 0; dx < 16; ++dx) {
-                int const x = std::min(mcuX + dx, width - 1);
-                xOffs[dx]   = static_cast<size_t>(x) * 4u;
-            }
+            if (mcuX + 16 <= width) {
+                // Fast interior path: no horizontal bounds clamping or offset table lookup
+                size_t const xBase = static_cast<size_t>(mcuX) * 4u;
+                for (int by = 0; by < 8; ++by) {
+                    uint8_t const* p0      = rowPtrs[by * 2] + xBase;
+                    uint8_t const* p1      = rowPtrs[by * 2 + 1] + xBase;
+                    int const      yBlkRow = (by >> 2) * 2;
+                    int const      yLocal0 = (by & 3) * 2;
+                    float*         yL0     = yBlocks[yBlkRow] + yLocal0 * 8;
+                    float*         yL1     = yL0 + 8;
+                    float*         yR0     = yBlocks[yBlkRow + 1] + yLocal0 * 8;
+                    float*         yR1     = yR0 + 8;
+                    float*         cbRow   = cbBlock + by * 8;
+                    float*         crRow   = crBlock + by * 8;
 
-            // Convert 16x16 RGBA -> 4 Y blocks (8x8) and 2x2-averaged Cb/Cr blocks (8x8)
-            for (int by = 0; by < 8; ++by) {
-                uint8_t const* row0 = rowPtrs[by * 2];
-                uint8_t const* row1 = rowPtrs[by * 2 + 1];
-                int const      yBlkRow = (by >> 2) * 2; // 0 for top 8 rows, 2 for bottom 8 rows
-                int const      yLocal0 = (by & 3) * 2;
-                int const      yLocal1 = yLocal0 + 1;
+                    for (int bx = 0; bx < 4; ++bx) {
+                        convertQuad(
+                            p0,
+                            p0 + 4,
+                            p1,
+                            p1 + 4,
+                            yL0[bx * 2],
+                            yL0[bx * 2 + 1],
+                            yL1[bx * 2],
+                            yL1[bx * 2 + 1],
+                            cbRow[bx],
+                            crRow[bx]
+                        );
+                        p0 += 8;
+                        p1 += 8;
+                    }
+                    for (int bx = 0; bx < 4; ++bx) {
+                        convertQuad(
+                            p0,
+                            p0 + 4,
+                            p1,
+                            p1 + 4,
+                            yR0[bx * 2],
+                            yR0[bx * 2 + 1],
+                            yR1[bx * 2],
+                            yR1[bx * 2 + 1],
+                            cbRow[bx + 4],
+                            crRow[bx + 4]
+                        );
+                        p0 += 8;
+                        p1 += 8;
+                    }
+                }
+            } else {
+                // Partial right-border MCU: clamp x offsets to width - 1
+                size_t xOffs[16];
+                for (int dx = 0; dx < 16; ++dx) {
+                    int const x = std::min(mcuX + dx, width - 1);
+                    xOffs[dx]   = static_cast<size_t>(x) * 4u;
+                }
 
-                for (int bx = 0; bx < 8; ++bx) {
-                    size_t const ox0 = xOffs[bx * 2];
-                    size_t const ox1 = xOffs[bx * 2 + 1];
+                for (int by = 0; by < 8; ++by) {
+                    uint8_t const* row0    = rowPtrs[by * 2];
+                    uint8_t const* row1    = rowPtrs[by * 2 + 1];
+                    int const      yBlkRow = (by >> 2) * 2;
+                    int const      yLocal0 = (by & 3) * 2;
+                    float*         yL0     = yBlocks[yBlkRow] + yLocal0 * 8;
+                    float*         yL1     = yL0 + 8;
+                    float*         yR0     = yBlocks[yBlkRow + 1] + yLocal0 * 8;
+                    float*         yR1     = yR0 + 8;
+                    float*         cbRow   = cbBlock + by * 8;
+                    float*         crRow   = crBlock + by * 8;
 
-                    uint8_t const* p00 = row0 + ox0;
-                    uint8_t const* p01 = row0 + ox1;
-                    uint8_t const* p10 = row1 + ox0;
-                    uint8_t const* p11 = row1 + ox1;
-
-                    float const r00 = static_cast<float>(p00[0]);
-                    float const g00 = static_cast<float>(p00[1]);
-                    float const b00 = static_cast<float>(p00[2]);
-
-                    float const r01 = static_cast<float>(p01[0]);
-                    float const g01 = static_cast<float>(p01[1]);
-                    float const b01 = static_cast<float>(p01[2]);
-
-                    float const r10 = static_cast<float>(p10[0]);
-                    float const g10 = static_cast<float>(p10[1]);
-                    float const b10 = static_cast<float>(p10[2]);
-
-                    float const r11 = static_cast<float>(p11[0]);
-                    float const g11 = static_cast<float>(p11[1]);
-                    float const b11 = static_cast<float>(p11[2]);
-
-                    int const yBlkIdx = yBlkRow + (bx >> 2);
-                    int const xLocal0 = (bx & 3) * 2;
-                    int const xLocal1 = xLocal0 + 1;
-
-                    yBlocks[yBlkIdx][yLocal0 * 8 + xLocal0] =
-                        std::clamp(0.29900f * r00 + 0.58700f * g00 + 0.11400f * b00 - 128.0f, -128.0f, 127.0f);
-                    yBlocks[yBlkIdx][yLocal0 * 8 + xLocal1] =
-                        std::clamp(0.29900f * r01 + 0.58700f * g01 + 0.11400f * b01 - 128.0f, -128.0f, 127.0f);
-                    yBlocks[yBlkIdx][yLocal1 * 8 + xLocal0] =
-                        std::clamp(0.29900f * r10 + 0.58700f * g10 + 0.11400f * b10 - 128.0f, -128.0f, 127.0f);
-                    yBlocks[yBlkIdx][yLocal1 * 8 + xLocal1] =
-                        std::clamp(0.29900f * r11 + 0.58700f * g11 + 0.11400f * b11 - 128.0f, -128.0f, 127.0f);
-
-                    // Average RGB over 2x2 quad for 4:2:0 chroma
-                    float const rAvg = 0.25f * (r00 + r01 + r10 + r11);
-                    float const gAvg = 0.25f * (g00 + g01 + g10 + g11);
-                    float const bAvg = 0.25f * (b00 + b01 + b10 + b11);
-
-                    int const cIdx = by * 8 + bx;
-                    cbBlock[cIdx]  = std::clamp(-0.16874f * rAvg - 0.33126f * gAvg + 0.50000f * bAvg, -128.0f, 127.0f);
-                    crBlock[cIdx]  = std::clamp(0.50000f * rAvg - 0.41869f * gAvg - 0.08131f * bAvg, -128.0f, 127.0f);
+                    for (int bx = 0; bx < 4; ++bx) {
+                        size_t const ox0 = xOffs[bx * 2];
+                        size_t const ox1 = xOffs[bx * 2 + 1];
+                        convertQuad(
+                            row0 + ox0,
+                            row0 + ox1,
+                            row1 + ox0,
+                            row1 + ox1,
+                            yL0[bx * 2],
+                            yL0[bx * 2 + 1],
+                            yL1[bx * 2],
+                            yL1[bx * 2 + 1],
+                            cbRow[bx],
+                            crRow[bx]
+                        );
+                    }
+                    for (int bx = 0; bx < 4; ++bx) {
+                        size_t const ox0 = xOffs[(bx + 4) * 2];
+                        size_t const ox1 = xOffs[(bx + 4) * 2 + 1];
+                        convertQuad(
+                            row0 + ox0,
+                            row0 + ox1,
+                            row1 + ox0,
+                            row1 + ox1,
+                            yR0[bx * 2],
+                            yR0[bx * 2 + 1],
+                            yR1[bx * 2],
+                            yR1[bx * 2 + 1],
+                            cbRow[bx + 4],
+                            crRow[bx + 4]
+                        );
+                    }
                 }
             }
 
-            encodeBlock(yBlocks[0], lumaFdctQuant, kDcLumaHuff, kAcLumaHuff, prevDcY, bw);
-            encodeBlock(yBlocks[1], lumaFdctQuant, kDcLumaHuff, kAcLumaHuff, prevDcY, bw);
-            encodeBlock(yBlocks[2], lumaFdctQuant, kDcLumaHuff, kAcLumaHuff, prevDcY, bw);
-            encodeBlock(yBlocks[3], lumaFdctQuant, kDcLumaHuff, kAcLumaHuff, prevDcY, bw);
-            encodeBlock(cbBlock, chromaFdctQuant, kDcChromaHuff, kAcChromaHuff, prevDcCb, bw);
-            encodeBlock(crBlock, chromaFdctQuant, kDcChromaHuff, kAcChromaHuff, prevDcCr, bw);
+            encodeBlock(yBlocks[0], qt.lumaFdctQuant, kDcLumaHuff, kAcLumaHuff, prevDcY, bw);
+            encodeBlock(yBlocks[1], qt.lumaFdctQuant, kDcLumaHuff, kAcLumaHuff, prevDcY, bw);
+            encodeBlock(yBlocks[2], qt.lumaFdctQuant, kDcLumaHuff, kAcLumaHuff, prevDcY, bw);
+            encodeBlock(yBlocks[3], qt.lumaFdctQuant, kDcLumaHuff, kAcLumaHuff, prevDcY, bw);
+            encodeBlock(cbBlock, qt.chromaFdctQuant, kDcChromaHuff, kAcChromaHuff, prevDcCb, bw);
+            encodeBlock(crBlock, qt.chromaFdctQuant, kDcChromaHuff, kAcChromaHuff, prevDcCr, bw);
         }
     }
 
@@ -590,6 +700,20 @@ std::vector<uint8_t> encodeJpegRgba(
     // EOI
     out.push_back(0xFFu);
     out.push_back(0xD9u);
+    return true;
+}
+
+std::vector<uint8_t> encodeJpegRgba(
+    uint8_t const* rgba,
+    int            width,
+    int            height,
+    int            quality,
+    bool           flipVertical
+) {
+    std::vector<uint8_t> out;
+    if (!encodeJpegRgbaInto(rgba, width, height, quality, flipVertical, out)) {
+        return {};
+    }
     return out;
 }
 

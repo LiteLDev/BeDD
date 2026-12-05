@@ -60,15 +60,22 @@ using GlGetErrorFn               = unsigned int (*)();
 using GlIsEnabledFn              = unsigned char (*)(unsigned int);
 using GlEnableFn                 = void (*)(unsigned int);
 using GlDisableFn                = void (*)(unsigned int);
+using GlFenceSyncFn              = void* (*)(unsigned int, unsigned int);
+using GlClientWaitSyncFn         = unsigned int (*)(void*, unsigned int, uint64_t);
+using GlDeleteSyncFn             = void (*)(void*);
 
 constexpr int          kEglWidth                  = 0x3057;
 constexpr int          kEglHeight                 = 0x3056;
 constexpr unsigned int kGlRgba                    = 0x1908u;
 constexpr unsigned int kGlRgba8                   = 0x8058u;
 constexpr unsigned int kGlUnsignedByte            = 0x1401u;
+constexpr unsigned int kGlPackRowLength           = 0x0D02u;
+constexpr unsigned int kGlPackSkipRows            = 0x0D03u;
+constexpr unsigned int kGlPackSkipPixels          = 0x0D04u;
 constexpr unsigned int kGlPackAlignment           = 0x0D05u;
 constexpr unsigned int kGlScissorTest             = 0x0C11u;
 constexpr unsigned int kGlColorBufferBit          = 0x00004000u;
+constexpr unsigned int kGlNearest                 = 0x2600u;
 constexpr unsigned int kGlLinear                  = 0x2601u;
 constexpr unsigned int kGlFramebuffer             = 0x8D40u;
 constexpr unsigned int kGlRenderbuffer            = 0x8D41u;
@@ -83,6 +90,12 @@ constexpr unsigned int kGlPixelPackBuffer         = 0x88EBu;
 constexpr unsigned int kGlPixelPackBufferBinding  = 0x88EDu;
 constexpr unsigned int kGlStreamRead              = 0x88E1u;
 constexpr unsigned int kGlMapReadBit              = 0x0001u;
+constexpr unsigned int                   kGlSyncGpuCommandsComplete = 0x9117u;
+[[maybe_unused]] constexpr unsigned int  kGlAlreadySignaled         = 0x911Au;
+constexpr unsigned int                   kGlTimeoutExpired          = 0x911Bu;
+[[maybe_unused]] constexpr unsigned int  kGlConditionSatisfied      = 0x911Cu;
+[[maybe_unused]] constexpr unsigned int  kGlWaitFailed              = 0x911Du;
+constexpr int          kStreamPboCount            = 3;
 constexpr size_t       kFpsRingCapacity           = 512u;
 constexpr int64_t      kFpsWindowUs               = 1'000'000;
 constexpr int64_t      kFpsStaleUs                = 2'000'000;
@@ -97,7 +110,7 @@ std::atomic<bool>     gEglHooked{false};
 std::atomic<bool>     gInputHooked{false};
 std::atomic<bool>     gAudioMuted{false};
 
-std::atomic<void*> gOrigEglSwapBuffers{nullptr};
+void*              gOrigEglSwapBuffers = nullptr;
 std::atomic<void*> gEglQuerySurface{nullptr};
 std::atomic<void*> gEglGetCurrentContext{nullptr};
 std::atomic<void*> gGlReadPixels{nullptr};
@@ -123,6 +136,9 @@ std::atomic<void*> gGlGetError{nullptr};
 std::atomic<void*> gGlIsEnabled{nullptr};
 std::atomic<void*> gGlEnable{nullptr};
 std::atomic<void*> gGlDisable{nullptr};
+std::atomic<void*> gGlFenceSync{nullptr};
+std::atomic<void*> gGlClientWaitSync{nullptr};
+std::atomic<void*> gGlDeleteSync{nullptr};
 std::atomic<bool>  gLazyGlResolved{false};
 
 // Frame sync + rolling 1-second FPS ring buffer
@@ -144,7 +160,7 @@ int                     gCaptureH    = 0;
 std::vector<uint8_t>    gCaptureBuf;
 std::string             gCaptureErr;
 
-// High-framerate preview streaming state (GLES 3.0 FBO + double-PBO + background JPEG encoder)
+// High-framerate preview streaming state (GLES 3.0 FBO + triple-PBO + fence sync + background JPEG encoder)
 struct StreamSubscriber {
     std::weak_ptr<bedd::ws::Connection> conn;
     int                                 fps      = 30;
@@ -163,22 +179,59 @@ struct StreamFrameStaging {
     bool                 ready          = false;
 };
 
+struct StreamGlFuncs {
+    bool                        loaded         = false;
+    bool                        hasGles3       = false;
+    GlReadPixelsFn              readPixels     = nullptr;
+    GlGetIntegervFn             getInt         = nullptr;
+    GlPixelStoreiFn             pixelStore     = nullptr;
+    GlGenFramebuffersFn         genFbo         = nullptr;
+    GlDeleteFramebuffersFn      delFbo         = nullptr;
+    GlBindFramebufferFn         bindFbo        = nullptr;
+    GlCheckFramebufferStatusFn  checkFbo       = nullptr;
+    GlGenRenderbuffersFn        genRbo         = nullptr;
+    GlDeleteRenderbuffersFn     delRbo         = nullptr;
+    GlBindRenderbufferFn        bindRbo        = nullptr;
+    GlRenderbufferStorageFn     rboStore       = nullptr;
+    GlFramebufferRenderbufferFn fboRbo         = nullptr;
+    GlBlitFramebufferFn         blitFbo        = nullptr;
+    GlGenBuffersFn              genBuf         = nullptr;
+    GlDeleteBuffersFn           delBuf         = nullptr;
+    GlBindBufferFn              bindBuf        = nullptr;
+    GlBufferDataFn              bufData        = nullptr;
+    GlMapBufferRangeFn          mapRange       = nullptr;
+    GlUnmapBufferFn             unmapBuf       = nullptr;
+    GlGetErrorFn                getErr         = nullptr;
+    GlIsEnabledFn               isEnabled      = nullptr;
+    GlEnableFn                  enable         = nullptr;
+    GlDisableFn                 disable        = nullptr;
+    GlFenceSyncFn               fenceSync      = nullptr;
+    GlClientWaitSyncFn          clientWaitSync = nullptr;
+    GlDeleteSyncFn              deleteSync     = nullptr;
+};
+
 struct StreamGlState {
-    void*                     context       = nullptr;
-    int                       width         = 0;
-    int                       height        = 0;
-    unsigned int              fbo           = 0;
-    unsigned int              rbo           = 0;
-    std::array<unsigned int, 2> pbos        = {0u, 0u};
-    std::array<bool, 2>       pboPending    = {false, false};
-    std::array<int, 2>        pboWidth      = {0, 0};
-    std::array<int, 2>        pboHeight     = {0, 0};
-    std::array<int, 2>        pboOrigWidth  = {0, 0};
-    std::array<int, 2>        pboOrigHeight = {0, 0};
-    int                       pboIndex      = 0;
-    bool                      pboReady      = false;
-    bool                      pboFailed     = false;
-    int64_t                   lastCaptureUs = 0;
+    void*                                     context       = nullptr;
+    int                                       width         = 0;
+    int                                       height        = 0;
+    unsigned int                              fbo           = 0;
+    unsigned int                              rbo           = 0;
+    std::array<unsigned int, kStreamPboCount> pbos          = {0u, 0u, 0u};
+    std::array<void*, kStreamPboCount>        pboSyncs      = {nullptr, nullptr, nullptr};
+    std::array<bool, kStreamPboCount>         pboPending    = {false, false, false};
+    std::array<int, kStreamPboCount>          pboWidth      = {0, 0, 0};
+    std::array<int, kStreamPboCount>          pboHeight     = {0, 0, 0};
+    std::array<int, kStreamPboCount>          pboOrigWidth  = {0, 0, 0};
+    std::array<int, kStreamPboCount>          pboOrigHeight = {0, 0, 0};
+    int                                       writeIdx      = 0;
+    int                                       readIdx       = 0;
+    int                                       pendingCount  = 0;
+    unsigned int                              blitFilter    = kGlLinear;
+    bool                                      blitVerified  = false;
+    bool                                      pboReady      = false;
+    bool                                      pboFailed     = false;
+    int64_t                                   nextCaptureUs = 0;
+    StreamGlFuncs                             gl;
 };
 
 std::mutex                                     gStreamSubMutex;
@@ -193,6 +246,7 @@ std::atomic<uint64_t>                          gStreamFramesSent{0};
 std::mutex              gStreamFrameMutex;
 std::condition_variable gStreamFrameCv;
 StreamFrameStaging      gStreamStaging;
+std::atomic<bool>       gStreamStagingReady{false};
 std::atomic<bool>       gStreamThreadStop{false};
 std::mutex              gStreamThreadMutex;
 std::thread             gStreamEncoderThread;
@@ -254,6 +308,9 @@ void resolveEglAndGlSymbols() {
     resolveOneSymbol(gGlIsEnabled, "glIsEnabled", glLibs);
     resolveOneSymbol(gGlEnable, "glEnable", glLibs);
     resolveOneSymbol(gGlDisable, "glDisable", glLibs);
+    resolveOneSymbol(gGlFenceSync, "glFenceSync", glLibs);
+    resolveOneSymbol(gGlClientWaitSync, "glClientWaitSync", glLibs);
+    resolveOneSymbol(gGlDeleteSync, "glDeleteSync", glLibs);
 }
 
 void recomputeStreamTargetsLocked() {
@@ -439,45 +496,118 @@ void computeStreamTargetSize(int srcW, int srcH, int maxWidth, int& dstW, int& d
     }
 }
 
+void populateStreamGlFuncs(StreamGlFuncs& gl) {
+    if (gl.loaded) {
+        return;
+    }
+    gl.readPixels     = reinterpret_cast<GlReadPixelsFn>(gGlReadPixels.load(std::memory_order_acquire));
+    gl.getInt         = reinterpret_cast<GlGetIntegervFn>(gGlGetIntegerv.load(std::memory_order_acquire));
+    gl.pixelStore     = reinterpret_cast<GlPixelStoreiFn>(gGlPixelStorei.load(std::memory_order_acquire));
+    gl.genFbo         = reinterpret_cast<GlGenFramebuffersFn>(gGlGenFramebuffers.load(std::memory_order_acquire));
+    gl.delFbo         = reinterpret_cast<GlDeleteFramebuffersFn>(gGlDeleteFramebuffers.load(std::memory_order_acquire));
+    gl.bindFbo        = reinterpret_cast<GlBindFramebufferFn>(gGlBindFramebuffer.load(std::memory_order_acquire));
+    gl.checkFbo       = reinterpret_cast<GlCheckFramebufferStatusFn>(gGlCheckFramebufferStatus.load(std::memory_order_acquire));
+    gl.genRbo         = reinterpret_cast<GlGenRenderbuffersFn>(gGlGenRenderbuffers.load(std::memory_order_acquire));
+    gl.delRbo         = reinterpret_cast<GlDeleteRenderbuffersFn>(gGlDeleteRenderbuffers.load(std::memory_order_acquire));
+    gl.bindRbo        = reinterpret_cast<GlBindRenderbufferFn>(gGlBindRenderbuffer.load(std::memory_order_acquire));
+    gl.rboStore       = reinterpret_cast<GlRenderbufferStorageFn>(gGlRenderbufferStorage.load(std::memory_order_acquire));
+    gl.fboRbo         = reinterpret_cast<GlFramebufferRenderbufferFn>(gGlFramebufferRenderbuffer.load(std::memory_order_acquire));
+    gl.blitFbo        = reinterpret_cast<GlBlitFramebufferFn>(gGlBlitFramebuffer.load(std::memory_order_acquire));
+    gl.genBuf         = reinterpret_cast<GlGenBuffersFn>(gGlGenBuffers.load(std::memory_order_acquire));
+    gl.delBuf         = reinterpret_cast<GlDeleteBuffersFn>(gGlDeleteBuffers.load(std::memory_order_acquire));
+    gl.bindBuf        = reinterpret_cast<GlBindBufferFn>(gGlBindBuffer.load(std::memory_order_acquire));
+    gl.bufData        = reinterpret_cast<GlBufferDataFn>(gGlBufferData.load(std::memory_order_acquire));
+    gl.mapRange       = reinterpret_cast<GlMapBufferRangeFn>(gGlMapBufferRange.load(std::memory_order_acquire));
+    gl.unmapBuf       = reinterpret_cast<GlUnmapBufferFn>(gGlUnmapBuffer.load(std::memory_order_acquire));
+    gl.getErr         = reinterpret_cast<GlGetErrorFn>(gGlGetError.load(std::memory_order_acquire));
+    gl.isEnabled      = reinterpret_cast<GlIsEnabledFn>(gGlIsEnabled.load(std::memory_order_acquire));
+    gl.enable         = reinterpret_cast<GlEnableFn>(gGlEnable.load(std::memory_order_acquire));
+    gl.disable        = reinterpret_cast<GlDisableFn>(gGlDisable.load(std::memory_order_acquire));
+    gl.fenceSync      = reinterpret_cast<GlFenceSyncFn>(gGlFenceSync.load(std::memory_order_acquire));
+    gl.clientWaitSync = reinterpret_cast<GlClientWaitSyncFn>(gGlClientWaitSync.load(std::memory_order_acquire));
+    gl.deleteSync     = reinterpret_cast<GlDeleteSyncFn>(gGlDeleteSync.load(std::memory_order_acquire));
+
+    gl.hasGles3 = gl.readPixels && gl.getInt && gl.pixelStore && gl.genFbo && gl.delFbo && gl.bindFbo && gl.checkFbo
+               && gl.genRbo && gl.delRbo && gl.bindRbo && gl.rboStore && gl.fboRbo && gl.blitFbo && gl.genBuf
+               && gl.delBuf && gl.bindBuf && gl.bufData && gl.mapRange && gl.unmapBuf && gl.getErr;
+    gl.loaded   = (gl.readPixels != nullptr);
+}
+
+bool hasAnyStreamGlResources(StreamGlState const& st) {
+    if (st.pboReady || st.fbo != 0u || st.rbo != 0u) {
+        return true;
+    }
+    for (int i = 0; i < kStreamPboCount; ++i) {
+        if (st.pbos[static_cast<size_t>(i)] != 0u || st.pboSyncs[static_cast<size_t>(i)] != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void destroyStreamGlResources(StreamGlState& st, bool deleteOnGl) {
     if (deleteOnGl) {
-        if (st.pbos[0] != 0u || st.pbos[1] != 0u) {
-            if (auto fn = reinterpret_cast<GlDeleteBuffersFn>(gGlDeleteBuffers.load(std::memory_order_acquire))) {
-                fn(2, st.pbos.data());
+        auto delSyncFn = st.gl.deleteSync
+                           ? st.gl.deleteSync
+                           : reinterpret_cast<GlDeleteSyncFn>(gGlDeleteSync.load(std::memory_order_acquire));
+        if (delSyncFn) {
+            for (void* sync : st.pboSyncs) {
+                if (sync != nullptr) {
+                    delSyncFn(sync);
+                }
+            }
+        }
+        bool const hasAnyPbo = std::any_of(st.pbos.begin(), st.pbos.end(), [](unsigned int id) { return id != 0u; });
+        if (hasAnyPbo) {
+            auto fn = st.gl.delBuf
+                        ? st.gl.delBuf
+                        : reinterpret_cast<GlDeleteBuffersFn>(gGlDeleteBuffers.load(std::memory_order_acquire));
+            if (fn) {
+                fn(kStreamPboCount, st.pbos.data());
             }
         }
         if (st.rbo != 0u) {
-            if (auto fn =
-                    reinterpret_cast<GlDeleteRenderbuffersFn>(gGlDeleteRenderbuffers.load(std::memory_order_acquire))) {
+            auto fn = st.gl.delRbo
+                        ? st.gl.delRbo
+                        : reinterpret_cast<GlDeleteRenderbuffersFn>(gGlDeleteRenderbuffers.load(std::memory_order_acquire));
+            if (fn) {
                 fn(1, &st.rbo);
             }
         }
         if (st.fbo != 0u) {
-            if (auto fn =
-                    reinterpret_cast<GlDeleteFramebuffersFn>(gGlDeleteFramebuffers.load(std::memory_order_acquire))) {
+            auto fn = st.gl.delFbo
+                        ? st.gl.delFbo
+                        : reinterpret_cast<GlDeleteFramebuffersFn>(gGlDeleteFramebuffers.load(std::memory_order_acquire));
+            if (fn) {
                 fn(1, &st.fbo);
             }
         }
     }
-    st.fbo           = 0u;
-    st.rbo           = 0u;
-    st.pbos          = {0u, 0u};
-    st.pboPending    = {false, false};
-    st.pboWidth      = {0, 0};
-    st.pboHeight     = {0, 0};
-    st.pboOrigWidth  = {0, 0};
-    st.pboOrigHeight = {0, 0};
-    st.pboIndex      = 0;
-    st.width         = 0;
-    st.height        = 0;
-    st.pboReady      = false;
+    st.fbo = 0u;
+    st.rbo = 0u;
+    st.pbos.fill(0u);
+    st.pboSyncs.fill(nullptr);
+    st.pboPending.fill(false);
+    st.pboWidth.fill(0);
+    st.pboHeight.fill(0);
+    st.pboOrigWidth.fill(0);
+    st.pboOrigHeight.fill(0);
+    st.writeIdx     = 0;
+    st.readIdx      = 0;
+    st.pendingCount = 0;
+    st.width        = 0;
+    st.height       = 0;
+    st.blitFilter   = kGlLinear;
+    st.blitVerified = false;
+    st.pboReady     = false;
 }
 
 void streamEncoderLoop() {
-    std::vector<uint8_t>                      workRgba;
-    std::vector<uint8_t>                      scaledRgba;
+    std::vector<uint8_t>                               workRgba;
+    std::vector<uint8_t>                               scaledRgba;
+    std::vector<uint8_t>                               packetBuf;
     std::vector<std::shared_ptr<bedd::ws::Connection>> targets;
-    std::vector<uint64_t>                     deadIds;
+    std::vector<uint64_t>                              deadIds;
 
     while (!gStreamThreadStop.load(std::memory_order_acquire)) {
         int  w              = 0;
@@ -503,6 +633,7 @@ void streamEncoderLoop() {
             targetMaxW           = gStreamStaging.targetMaxW;
             needsDownscale       = gStreamStaging.needsDownscale;
             gStreamStaging.ready = false;
+            gStreamStagingReady.store(false, std::memory_order_release);
         }
 
         if (gStreamSubscriberCount.load(std::memory_order_acquire) <= 0) {
@@ -520,28 +651,29 @@ void streamEncoderLoop() {
             encPtr = scaledRgba.data();
         }
 
-        int const                  quality = std::clamp(gStreamTargetQuality.load(std::memory_order_relaxed), 20, 95);
-        std::vector<uint8_t> const jpeg    = bedd::encodeJpegRgba(encPtr, encW, encH, quality, /*flipVertical=*/true);
-        if (jpeg.empty()) {
-            continue;
-        }
+        int const quality = std::clamp(gStreamTargetQuality.load(std::memory_order_relaxed), 20, 95);
 
-        uint8_t hdr[16]{};
-        hdr[0] = 'B';
-        hdr[1] = 'D';
-        hdr[2] = 'F';
-        hdr[3] = 'R';
-        hdr[4] = 1u; // version
-        hdr[5] = 1u; // format: 1 = JPEG
+        packetBuf.resize(16u);
+        packetBuf[0] = 'B';
+        packetBuf[1] = 'D';
+        packetBuf[2] = 'F';
+        packetBuf[3] = 'R';
+        packetBuf[4] = 1u; // version
+        packetBuf[5] = 1u; // format: 1 = JPEG
         auto writeLe16 = [](uint8_t* p, uint16_t v) {
             p[0] = static_cast<uint8_t>(v & 0xFFu);
             p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
         };
-        writeLe16(hdr + 6, static_cast<uint16_t>(std::clamp(encW, 0, 65535)));
-        writeLe16(hdr + 8, static_cast<uint16_t>(std::clamp(encH, 0, 65535)));
-        writeLe16(hdr + 10, static_cast<uint16_t>(std::clamp(origW, 0, 65535)));
-        writeLe16(hdr + 12, static_cast<uint16_t>(std::clamp(origH, 0, 65535)));
-        writeLe16(hdr + 14, 0u); // flags
+        writeLe16(packetBuf.data() + 6, static_cast<uint16_t>(std::clamp(encW, 0, 65535)));
+        writeLe16(packetBuf.data() + 8, static_cast<uint16_t>(std::clamp(encH, 0, 65535)));
+        writeLe16(packetBuf.data() + 10, static_cast<uint16_t>(std::clamp(origW, 0, 65535)));
+        writeLe16(packetBuf.data() + 12, static_cast<uint16_t>(std::clamp(origH, 0, 65535)));
+        writeLe16(packetBuf.data() + 14, 0u); // flags
+
+        if (!bedd::encodeJpegRgbaInto(encPtr, encW, encH, quality, /*flipVertical=*/true, packetBuf)
+            || packetBuf.size() <= 16u) {
+            continue;
+        }
 
         targets.clear();
         deadIds.clear();
@@ -567,13 +699,13 @@ void streamEncoderLoop() {
             continue;
         }
 
-        std::string_view const hdrView(reinterpret_cast<char const*>(hdr), sizeof(hdr));
-        std::string_view const jpegView(reinterpret_cast<char const*>(jpeg.data()), jpeg.size());
+        std::string_view const packetView(reinterpret_cast<char const*>(packetBuf.data()), packetBuf.size());
         bool                   sentAny = false;
         for (auto const& conn : targets) {
-            if (conn->closed() || !conn->send(bedd::ws::kBinary, {hdrView, jpegView})) {
+            bool dropped = false;
+            if (conn->closed() || !conn->sendBinaryStream(packetView, /*maxStallMs=*/300, &dropped)) {
                 deadIds.push_back(conn->id());
-            } else {
+            } else if (!dropped) {
                 sentAny = true;
             }
         }
@@ -610,6 +742,7 @@ void stopStreamEncoderThread() {
     {
         std::lock_guard lock(gStreamFrameMutex);
         gStreamStaging.ready = false;
+        gStreamStagingReady.store(false, std::memory_order_release);
         gStreamStaging.rgba.clear();
     }
     gStreamThreadStop.store(true, std::memory_order_release);
@@ -629,10 +762,10 @@ void handleStreamCaptureOnEglThread(int surfaceW, int surfaceH) {
     void* const curCtx = eglGetCtxFn ? eglGetCtxFn() : nullptr;
 
     if (gStreamSubscriberCount.load(std::memory_order_acquire) <= 0) {
-        if (st.pboReady || st.fbo != 0u || st.rbo != 0u || st.pbos[0] != 0u || st.pbos[1] != 0u) {
+        if (hasAnyStreamGlResources(st)) {
             destroyStreamGlResources(st, curCtx != nullptr && curCtx == st.context);
         }
-        st.lastCaptureUs = 0;
+        st.nextCaptureUs = 0;
         st.pboFailed     = false;
         gStreamPboActive.store(false, std::memory_order_relaxed);
         return;
@@ -644,18 +777,26 @@ void handleStreamCaptureOnEglThread(int surfaceW, int surfaceH) {
         return;
     }
 
-    int64_t const nowUs      = steadyNowUs();
-    int const     targetFps  = std::clamp(gStreamTargetFps.load(std::memory_order_relaxed), 1, 60);
-    int64_t const intervalUs = (1'000'000LL / targetFps) - 1000LL;
-    if (st.lastCaptureUs != 0 && (nowUs - st.lastCaptureUs) < intervalUs) {
-        return;
-    }
-    st.lastCaptureUs = nowUs;
-
     if (curCtx != st.context) {
         destroyStreamGlResources(st, false);
-        st.context   = curCtx;
-        st.pboFailed = false;
+        st.context       = curCtx;
+        st.pboFailed     = false;
+        st.nextCaptureUs = 0;
+    }
+
+    populateStreamGlFuncs(st.gl);
+
+    int64_t const nowUs      = steadyNowUs();
+    int const     targetFps  = std::clamp(gStreamTargetFps.load(std::memory_order_relaxed), 1, 60);
+    int64_t const intervalUs = 1'000'000LL / targetFps;
+    if (st.nextCaptureUs > nowUs + intervalUs + 5000LL) {
+        st.nextCaptureUs = nowUs;
+    }
+    bool const dueForCapture = (st.nextCaptureUs == 0) || (nowUs + 2500LL >= st.nextCaptureUs);
+
+    // If not yet due to kick a new capture and no pending PBOs can be harvested, skip all GL state work.
+    if (!dueForCapture && (!st.pboReady || st.pboFailed || st.pendingCount <= 0)) {
+        return;
     }
 
     int const maxWidth = std::clamp(gStreamTargetMaxWidth.load(std::memory_order_relaxed), 160, 1920);
@@ -666,54 +807,32 @@ void handleStreamCaptureOnEglThread(int surfaceW, int surfaceH) {
         return;
     }
 
-    auto readPixelsFn = reinterpret_cast<GlReadPixelsFn>(gGlReadPixels.load(std::memory_order_acquire));
-    auto getIntFn     = reinterpret_cast<GlGetIntegervFn>(gGlGetIntegerv.load(std::memory_order_acquire));
-    auto pixelStoreFn = reinterpret_cast<GlPixelStoreiFn>(gGlPixelStorei.load(std::memory_order_acquire));
-    auto genFboFn     = reinterpret_cast<GlGenFramebuffersFn>(gGlGenFramebuffers.load(std::memory_order_acquire));
-    auto delFboFn     = reinterpret_cast<GlDeleteFramebuffersFn>(gGlDeleteFramebuffers.load(std::memory_order_acquire));
-    auto bindFboFn    = reinterpret_cast<GlBindFramebufferFn>(gGlBindFramebuffer.load(std::memory_order_acquire));
-    auto checkFboFn =
-        reinterpret_cast<GlCheckFramebufferStatusFn>(gGlCheckFramebufferStatus.load(std::memory_order_acquire));
-    auto genRboFn = reinterpret_cast<GlGenRenderbuffersFn>(gGlGenRenderbuffers.load(std::memory_order_acquire));
-    auto delRboFn = reinterpret_cast<GlDeleteRenderbuffersFn>(gGlDeleteRenderbuffers.load(std::memory_order_acquire));
-    auto bindRboFn = reinterpret_cast<GlBindRenderbufferFn>(gGlBindRenderbuffer.load(std::memory_order_acquire));
-    auto rboStoreFn =
-        reinterpret_cast<GlRenderbufferStorageFn>(gGlRenderbufferStorage.load(std::memory_order_acquire));
-    auto fboRboFn =
-        reinterpret_cast<GlFramebufferRenderbufferFn>(gGlFramebufferRenderbuffer.load(std::memory_order_acquire));
-    auto blitFboFn = reinterpret_cast<GlBlitFramebufferFn>(gGlBlitFramebuffer.load(std::memory_order_acquire));
-    auto genBufFn  = reinterpret_cast<GlGenBuffersFn>(gGlGenBuffers.load(std::memory_order_acquire));
-    auto delBufFn  = reinterpret_cast<GlDeleteBuffersFn>(gGlDeleteBuffers.load(std::memory_order_acquire));
-    auto bindBufFn = reinterpret_cast<GlBindBufferFn>(gGlBindBuffer.load(std::memory_order_acquire));
-    auto bufDataFn = reinterpret_cast<GlBufferDataFn>(gGlBufferData.load(std::memory_order_acquire));
-    auto mapRangeFn = reinterpret_cast<GlMapBufferRangeFn>(gGlMapBufferRange.load(std::memory_order_acquire));
-    auto unmapBufFn = reinterpret_cast<GlUnmapBufferFn>(gGlUnmapBuffer.load(std::memory_order_acquire));
-    auto getErrFn   = reinterpret_cast<GlGetErrorFn>(gGlGetError.load(std::memory_order_acquire));
-    auto isEnabledFn = reinterpret_cast<GlIsEnabledFn>(gGlIsEnabled.load(std::memory_order_acquire));
-    auto enableFn    = reinterpret_cast<GlEnableFn>(gGlEnable.load(std::memory_order_acquire));
-    auto disableFn   = reinterpret_cast<GlDisableFn>(gGlDisable.load(std::memory_order_acquire));
-
-    bool const hasGles3 = readPixelsFn && getIntFn && pixelStoreFn && genFboFn && delFboFn && bindFboFn && checkFboFn
-                       && genRboFn && delRboFn && bindRboFn && rboStoreFn && fboRboFn && blitFboFn && genBufFn
-                       && delBufFn && bindBufFn && bufDataFn && mapRangeFn && unmapBufFn && getErrFn;
+    auto const& gl         = st.gl;
+    bool const  hasGles3   = gl.hasGles3;
+    bool const  savedGles3 = hasGles3;
 
     // Save GL state and restore unconditionally on scope exit
-    int           prevReadFbo   = 0;
-    int           prevDrawFbo   = 0;
-    int           prevPbo       = 0;
-    int           prevPackAlign = 4;
-    unsigned char prevScissor   = 0u;
-    bool const    savedGles3    = hasGles3;
+    int           prevReadFbo       = 0;
+    int           prevDrawFbo       = 0;
+    int           prevPbo           = 0;
+    int           prevPackAlign     = 4;
+    int           prevPackRowLength = 0;
+    int           prevPackSkipRows  = 0;
+    int           prevPackSkipPix   = 0;
+    unsigned char prevScissor       = 0u;
     if (savedGles3) {
-        getIntFn(kGlReadFramebufferBinding, &prevReadFbo);
-        getIntFn(kGlDrawFramebufferBinding, &prevDrawFbo);
-        getIntFn(kGlPixelPackBufferBinding, &prevPbo);
+        gl.getInt(kGlReadFramebufferBinding, &prevReadFbo);
+        gl.getInt(kGlDrawFramebufferBinding, &prevDrawFbo);
+        gl.getInt(kGlPixelPackBufferBinding, &prevPbo);
+        gl.getInt(kGlPackRowLength, &prevPackRowLength);
+        gl.getInt(kGlPackSkipRows, &prevPackSkipRows);
+        gl.getInt(kGlPackSkipPixels, &prevPackSkipPix);
     }
-    if (getIntFn) {
-        getIntFn(kGlPackAlignment, &prevPackAlign);
+    if (gl.getInt) {
+        gl.getInt(kGlPackAlignment, &prevPackAlign);
     }
-    if (isEnabledFn) {
-        prevScissor = isEnabledFn(kGlScissorTest);
+    if (gl.isEnabled) {
+        prevScissor = gl.isEnabled(kGlScissorTest);
     }
 
     struct GlStateGuard {
@@ -723,6 +842,9 @@ void handleStreamCaptureOnEglThread(int surfaceW, int surfaceH) {
         int                 prevDrawFbo;
         int                 prevPbo;
         int                 prevPackAlign;
+        int                 prevPackRowLength;
+        int                 prevPackSkipRows;
+        int                 prevPackSkipPix;
         GlEnableFn          enableFn;
         GlBindBufferFn      bindBufFn;
         GlBindFramebufferFn bindFboFn;
@@ -740,51 +862,73 @@ void handleStreamCaptureOnEglThread(int surfaceW, int surfaceH) {
                     bindFboFn(kGlReadFramebuffer, static_cast<unsigned int>(prevReadFbo));
                     bindFboFn(kGlDrawFramebuffer, static_cast<unsigned int>(prevDrawFbo));
                 }
+                if (pixelStoreFn) {
+                    pixelStoreFn(kGlPackRowLength, prevPackRowLength);
+                    pixelStoreFn(kGlPackSkipRows, prevPackSkipRows);
+                    pixelStoreFn(kGlPackSkipPixels, prevPackSkipPix);
+                }
             }
             if (pixelStoreFn) {
                 pixelStoreFn(kGlPackAlignment, prevPackAlign);
             }
         }
-    } guard{savedGles3, prevScissor, prevReadFbo, prevDrawFbo, prevPbo, prevPackAlign, enableFn, bindBufFn, bindFboFn,
-            pixelStoreFn};
+    } guard{savedGles3,
+            prevScissor,
+            prevReadFbo,
+            prevDrawFbo,
+            prevPbo,
+            prevPackAlign,
+            prevPackRowLength,
+            prevPackSkipRows,
+            prevPackSkipPix,
+            gl.enable,
+            gl.bindBuf,
+            gl.bindFbo,
+            gl.pixelStore};
 
-    if (hasGles3 && !st.pboFailed) {
+    if (hasGles3 && !st.pboFailed && dueForCapture) {
         if (!st.pboReady || st.width != dstW || st.height != dstH) {
-            if (st.pboReady || st.fbo != 0u || st.rbo != 0u || st.pbos[0] != 0u || st.pbos[1] != 0u) {
+            if (hasAnyStreamGlResources(st)) {
                 destroyStreamGlResources(st, true);
             }
 
             // Drain any pre-existing GL errors before checking our setup
-            for (int i = 0; i < 16 && getErrFn() != 0u; ++i) {
+            for (int i = 0; i < 16 && gl.getErr() != 0u; ++i) {
             }
 
             int prevRbo = 0;
-            getIntFn(kGlRenderbufferBinding, &prevRbo);
+            gl.getInt(kGlRenderbufferBinding, &prevRbo);
 
-            genFboFn(1, &st.fbo);
-            genRboFn(1, &st.rbo);
-            bindRboFn(kGlRenderbuffer, st.rbo);
-            rboStoreFn(kGlRenderbuffer, kGlRgba8, dstW, dstH);
-            bindFboFn(kGlFramebuffer, st.fbo);
-            fboRboFn(kGlFramebuffer, kGlColorAttachment0, kGlRenderbuffer, st.rbo);
-            unsigned int const fboStatus = checkFboFn(kGlFramebuffer);
-            bindRboFn(kGlRenderbuffer, static_cast<unsigned int>(prevRbo));
+            gl.genFbo(1, &st.fbo);
+            gl.genRbo(1, &st.rbo);
+            gl.bindRbo(kGlRenderbuffer, st.rbo);
+            gl.rboStore(kGlRenderbuffer, kGlRgba8, dstW, dstH);
+            gl.bindFbo(kGlFramebuffer, st.fbo);
+            gl.fboRbo(kGlFramebuffer, kGlColorAttachment0, kGlRenderbuffer, st.rbo);
+            unsigned int const fboStatus = gl.checkFbo(kGlFramebuffer);
+            gl.bindRbo(kGlRenderbuffer, static_cast<unsigned int>(prevRbo));
 
             size_t const byteSize = static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4u;
-            genBufFn(2, st.pbos.data());
-            for (int i = 0; i < 2; ++i) {
-                bindBufFn(kGlPixelPackBuffer, st.pbos[static_cast<size_t>(i)]);
-                bufDataFn(kGlPixelPackBuffer, static_cast<ptrdiff_t>(byteSize), nullptr, kGlStreamRead);
+            gl.genBuf(kStreamPboCount, st.pbos.data());
+            for (int i = 0; i < kStreamPboCount; ++i) {
+                gl.bindBuf(kGlPixelPackBuffer, st.pbos[static_cast<size_t>(i)]);
+                gl.bufData(kGlPixelPackBuffer, static_cast<ptrdiff_t>(byteSize), nullptr, kGlStreamRead);
             }
 
-            unsigned int const glErr = getErrFn();
-            if (fboStatus == kGlFramebufferComplete && glErr == 0u && st.fbo != 0u && st.rbo != 0u
-                && st.pbos[0] != 0u && st.pbos[1] != 0u) {
-                st.width      = dstW;
-                st.height     = dstH;
-                st.pboIndex   = 0;
-                st.pboPending = {false, false};
-                st.pboReady   = true;
+            unsigned int const glErr = gl.getErr();
+            bool const         allPbosOk =
+                st.pbos[0] != 0u && st.pbos[1] != 0u && st.pbos[2] != 0u;
+            if (fboStatus == kGlFramebufferComplete && glErr == 0u && st.fbo != 0u && st.rbo != 0u && allPbosOk) {
+                st.width        = dstW;
+                st.height       = dstH;
+                st.writeIdx     = 0;
+                st.readIdx      = 0;
+                st.pendingCount = 0;
+                st.pboPending.fill(false);
+                st.pboSyncs.fill(nullptr);
+                st.blitFilter   = kGlLinear;
+                st.blitVerified = false;
+                st.pboReady     = true;
                 gStreamPboActive.store(true, std::memory_order_relaxed);
             } else {
                 destroyStreamGlResources(st, true);
@@ -794,77 +938,182 @@ void handleStreamCaptureOnEglThread(int surfaceW, int surfaceH) {
         }
     }
 
+    auto advanceCapturePacing = [&]() {
+        if (st.nextCaptureUs == 0 || st.nextCaptureUs + 2 * intervalUs < nowUs) {
+            st.nextCaptureUs = nowUs + intervalUs;
+        } else {
+            st.nextCaptureUs += intervalUs;
+        }
+    };
+    bool paced = false;
+
     if (st.pboReady && !st.pboFailed) {
-        // Step A: harvest previous PBO without stalling the GPU pipeline
-        int const readIdx = 1 - st.pboIndex;
-        if (st.pboPending[static_cast<size_t>(readIdx)]) {
-            int const    frameW    = st.pboWidth[static_cast<size_t>(readIdx)];
-            int const    frameH    = st.pboHeight[static_cast<size_t>(readIdx)];
-            int const    origW     = st.pboOrigWidth[static_cast<size_t>(readIdx)];
-            int const    origH     = st.pboOrigHeight[static_cast<size_t>(readIdx)];
-            size_t const readBytes = static_cast<size_t>(frameW) * static_cast<size_t>(frameH) * 4u;
+        // Step A: non-blocking harvest of oldest completed PBO (runs even when !dueForCapture)
+        size_t const rIdx = static_cast<size_t>(st.readIdx);
+        if (st.pboPending[rIdx]) {
+            bool canHarvest   = false;
+            bool dropSlotOnly = false;
 
-            bindBufFn(kGlPixelPackBuffer, st.pbos[static_cast<size_t>(readIdx)]);
-            void* mapped = mapRangeFn(kGlPixelPackBuffer, 0, static_cast<ptrdiff_t>(readBytes), kGlMapReadBit);
-            if (mapped != nullptr) {
-                {
-                    std::lock_guard lock(gStreamFrameMutex);
-                    gStreamStaging.rgba.resize(readBytes);
-                    std::memcpy(gStreamStaging.rgba.data(), mapped, readBytes);
-                    gStreamStaging.width          = frameW;
-                    gStreamStaging.height         = frameH;
-                    gStreamStaging.origWidth      = origW;
-                    gStreamStaging.origHeight     = origH;
-                    gStreamStaging.targetMaxW     = maxWidth;
-                    gStreamStaging.needsDownscale = false;
-                    gStreamStaging.ready          = true;
+            if (st.pboSyncs[rIdx] != nullptr && gl.clientWaitSync) {
+                unsigned int const waitRes = gl.clientWaitSync(st.pboSyncs[rIdx], 0u, 0ULL);
+                if (waitRes == kGlTimeoutExpired) {
+                    // GPU has not finished DMA yet; do NOT stall the EGL thread.
+                    canHarvest = false;
+                } else {
+                    if (gl.deleteSync) {
+                        gl.deleteSync(st.pboSyncs[rIdx]);
+                    }
+                    st.pboSyncs[rIdx] = nullptr;
+                    if (waitRes == kGlWaitFailed) {
+                        dropSlotOnly = true;
+                    } else {
+                        canHarvest = true;
+                    }
                 }
-                gStreamFrameCv.notify_one();
-                (void)unmapBufFn(kGlPixelPackBuffer);
+            } else {
+                // Fallback when glFenceSync is unavailable: require 2-frame lag before mapping.
+                canHarvest = (st.pendingCount >= 2);
             }
-            st.pboPending[static_cast<size_t>(readIdx)] = false;
+
+            if (dropSlotOnly) {
+                st.pboPending[rIdx] = false;
+                st.readIdx          = (st.readIdx + 1) % kStreamPboCount;
+                if (st.pendingCount > 0) --st.pendingCount;
+            } else if (canHarvest) {
+                if (gStreamStagingReady.load(std::memory_order_acquire)) {
+                    // Backpressure: encoder has not consumed previous frame yet; skip mapping/memcpy.
+                    st.pboPending[rIdx] = false;
+                    st.readIdx          = (st.readIdx + 1) % kStreamPboCount;
+                    if (st.pendingCount > 0) --st.pendingCount;
+                } else {
+                    int const    frameW    = st.pboWidth[rIdx];
+                    int const    frameH    = st.pboHeight[rIdx];
+                    int const    origW     = st.pboOrigWidth[rIdx];
+                    int const    origH     = st.pboOrigHeight[rIdx];
+                    size_t const readBytes = static_cast<size_t>(frameW) * static_cast<size_t>(frameH) * 4u;
+
+                    gl.bindBuf(kGlPixelPackBuffer, st.pbos[rIdx]);
+                    void* mapped = gl.mapRange(kGlPixelPackBuffer, 0, static_cast<ptrdiff_t>(readBytes), kGlMapReadBit);
+                    if (mapped != nullptr) {
+                        {
+                            std::lock_guard lock(gStreamFrameMutex);
+                            gStreamStaging.rgba.resize(readBytes);
+                            std::memcpy(gStreamStaging.rgba.data(), mapped, readBytes);
+                            gStreamStaging.width          = frameW;
+                            gStreamStaging.height         = frameH;
+                            gStreamStaging.origWidth      = origW;
+                            gStreamStaging.origHeight     = origH;
+                            gStreamStaging.targetMaxW     = maxWidth;
+                            gStreamStaging.needsDownscale = false;
+                            gStreamStaging.ready          = true;
+                            gStreamStagingReady.store(true, std::memory_order_release);
+                        }
+                        gStreamFrameCv.notify_one();
+                        (void)gl.unmapBuf(kGlPixelPackBuffer);
+                    }
+                    st.pboPending[rIdx] = false;
+                    st.readIdx          = (st.readIdx + 1) % kStreamPboCount;
+                    if (st.pendingCount > 0) --st.pendingCount;
+                }
+            }
         }
 
-        // Step B: hardware-accelerated bilinear downsample from default backbuffer -> FBO
-        if (prevScissor && disableFn) {
-            disableFn(kGlScissorTest);
+        if (!dueForCapture) {
+            return;
         }
-        bindFboFn(kGlReadFramebuffer, 0u);
-        bindFboFn(kGlDrawFramebuffer, st.fbo);
-        blitFboFn(0, 0, srcW, srcH, 0, 0, dstW, dstH, kGlColorBufferBit, kGlLinear);
 
-        // Step C: kick async DMA readback from FBO into current PBO
-        bindFboFn(kGlReadFramebuffer, st.fbo);
-        bindBufFn(kGlPixelPackBuffer, st.pbos[static_cast<size_t>(st.pboIndex)]);
-        pixelStoreFn(kGlPackAlignment, 1);
-        readPixelsFn(0, 0, dstW, dstH, kGlRgba, kGlUnsignedByte, nullptr);
+        size_t const wIdx = static_cast<size_t>(st.writeIdx);
+        if (st.pboPending[wIdx]) {
+            // All 3 PBO slots are still in flight on the GPU; skip kicking a new capture this frame.
+            return;
+        }
 
-        st.pboWidth[static_cast<size_t>(st.pboIndex)]      = dstW;
-        st.pboHeight[static_cast<size_t>(st.pboIndex)]     = dstH;
-        st.pboOrigWidth[static_cast<size_t>(st.pboIndex)]  = srcW;
-        st.pboOrigHeight[static_cast<size_t>(st.pboIndex)] = srcH;
-        st.pboPending[static_cast<size_t>(st.pboIndex)]    = true;
-        st.pboIndex                                        = 1 - st.pboIndex;
-        return;
+        advanceCapturePacing();
+        paced = true;
+
+        // Step B: hardware-accelerated downsample from default backbuffer -> FBO
+        if (prevScissor && gl.disable) {
+            gl.disable(kGlScissorTest);
+        }
+        gl.bindFbo(kGlReadFramebuffer, 0u);
+        gl.bindFbo(kGlDrawFramebuffer, st.fbo);
+
+        if (!st.blitVerified) {
+            for (int i = 0; i < 16 && gl.getErr() != 0u; ++i) {
+            }
+            gl.blitFbo(0, 0, srcW, srcH, 0, 0, dstW, dstH, kGlColorBufferBit, st.blitFilter);
+            unsigned int blitErr = gl.getErr();
+            if (blitErr != 0u && st.blitFilter == kGlLinear) {
+                st.blitFilter = kGlNearest;
+                gl.blitFbo(0, 0, srcW, srcH, 0, 0, dstW, dstH, kGlColorBufferBit, kGlNearest);
+                blitErr = gl.getErr();
+            }
+            if (blitErr != 0u) {
+                destroyStreamGlResources(st, true);
+                st.pboFailed = true;
+                gStreamPboActive.store(false, std::memory_order_relaxed);
+            } else {
+                st.blitVerified = true;
+            }
+        } else {
+            gl.blitFbo(0, 0, srcW, srcH, 0, 0, dstW, dstH, kGlColorBufferBit, st.blitFilter);
+        }
+
+        if (!st.pboFailed) {
+            // Step C: kick async DMA readback from FBO into current PBO and record fence sync
+            gl.bindFbo(kGlReadFramebuffer, st.fbo);
+            gl.bindBuf(kGlPixelPackBuffer, st.pbos[wIdx]);
+            gl.pixelStore(kGlPackAlignment, 1);
+            gl.pixelStore(kGlPackRowLength, 0);
+            gl.pixelStore(kGlPackSkipRows, 0);
+            gl.pixelStore(kGlPackSkipPixels, 0);
+            gl.readPixels(0, 0, dstW, dstH, kGlRgba, kGlUnsignedByte, nullptr);
+
+            if (st.pboSyncs[wIdx] != nullptr && gl.deleteSync) {
+                gl.deleteSync(st.pboSyncs[wIdx]);
+                st.pboSyncs[wIdx] = nullptr;
+            }
+            if (gl.fenceSync) {
+                st.pboSyncs[wIdx] = gl.fenceSync(kGlSyncGpuCommandsComplete, 0u);
+            }
+
+            st.pboWidth[wIdx]      = dstW;
+            st.pboHeight[wIdx]     = dstH;
+            st.pboOrigWidth[wIdx]  = srcW;
+            st.pboOrigHeight[wIdx] = srcH;
+            st.pboPending[wIdx]    = true;
+            st.writeIdx            = (st.writeIdx + 1) % kStreamPboCount;
+            ++st.pendingCount;
+            return;
+        }
     }
 
     // Fallback path: sync glReadPixels from default backbuffer; encoder thread downscales off-thread
     gStreamPboActive.store(false, std::memory_order_relaxed);
-    if (!readPixelsFn) {
+    if (!dueForCapture || !gl.readPixels) {
         return;
     }
-    if (savedGles3) {
-        bindBufFn(kGlPixelPackBuffer, 0u);
-        bindFboFn(kGlReadFramebuffer, 0u);
+    if (gStreamStagingReady.load(std::memory_order_acquire)) {
+        return;
     }
-    if (pixelStoreFn) {
-        pixelStoreFn(kGlPackAlignment, 1);
+    if (!paced) {
+        advanceCapturePacing();
+    }
+    if (savedGles3) {
+        gl.bindBuf(kGlPixelPackBuffer, 0u);
+        gl.bindFbo(kGlReadFramebuffer, 0u);
+        gl.pixelStore(kGlPackRowLength, 0);
+        gl.pixelStore(kGlPackSkipRows, 0);
+        gl.pixelStore(kGlPackSkipPixels, 0);
+    }
+    if (gl.pixelStore) {
+        gl.pixelStore(kGlPackAlignment, 1);
     }
 
     thread_local std::vector<uint8_t> fallbackBuf;
     size_t const                      srcBytes = static_cast<size_t>(srcW) * static_cast<size_t>(srcH) * 4u;
     fallbackBuf.resize(srcBytes);
-    readPixelsFn(0, 0, srcW, srcH, kGlRgba, kGlUnsignedByte, fallbackBuf.data());
+    gl.readPixels(0, 0, srcW, srcH, kGlRgba, kGlUnsignedByte, fallbackBuf.data());
 
     {
         std::lock_guard lock(gStreamFrameMutex);
@@ -876,6 +1125,7 @@ void handleStreamCaptureOnEglThread(int surfaceW, int surfaceH) {
         gStreamStaging.targetMaxW     = maxWidth;
         gStreamStaging.needsDownscale = (srcW > maxWidth);
         gStreamStaging.ready          = true;
+        gStreamStagingReady.store(true, std::memory_order_release);
     }
     gStreamFrameCv.notify_one();
 }
@@ -1018,7 +1268,7 @@ unsigned int eglSwapBuffersDetour(void* dpy, void* surface) {
         handleStreamCaptureOnEglThread(w, h);
     }
 
-    auto orig = reinterpret_cast<EglSwapBuffersFn>(gOrigEglSwapBuffers.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<EglSwapBuffersFn>(__atomic_load_n(&gOrigEglSwapBuffers, __ATOMIC_ACQUIRE));
     unsigned int const result = orig ? orig(dpy, surface) : 0u;
 
     if (gEnabled.load(std::memory_order_relaxed)) {
@@ -1317,15 +1567,14 @@ private:
 
         resolveEglAndGlSymbols();
 
-        pl::memory::FuncPtr    orig = nullptr;
+        __atomic_store_n(&gOrigEglSwapBuffers, nullptr, __ATOMIC_RELEASE);
         pl::memory::HookHandle handle(
             sym,
             reinterpret_cast<pl::memory::FuncPtr>(&eglSwapBuffersDetour),
-            &orig,
+            reinterpret_cast<pl::memory::FuncPtr*>(&gOrigEglSwapBuffers),
             pl::memory::HookPriority::Normal
         );
-        if (handle.installed() && orig != nullptr) {
-            gOrigEglSwapBuffers.store(orig, std::memory_order_release);
+        if (handle.installed() && __atomic_load_n(&gOrigEglSwapBuffers, __ATOMIC_ACQUIRE) != nullptr) {
             gEglHooked.store(true, std::memory_order_release);
             mEglHook = std::move(handle);
             log.info(
@@ -1335,6 +1584,8 @@ private:
                 gGlReadPixels.load(std::memory_order_acquire)
             );
         } else {
+            handle.reset();
+            __atomic_store_n(&gOrigEglSwapBuffers, nullptr, __ATOMIC_RELEASE);
             gEglHooked.store(false, std::memory_order_release);
             log.warn("BeDD failed to install eglSwapBuffers hook");
         }
@@ -1473,7 +1724,7 @@ private:
         announceClosedIfNeeded();
         mEglHook.reset();
         gEglHooked.store(false, std::memory_order_release);
-        gOrigEglSwapBuffers.store(nullptr, std::memory_order_release);
+        __atomic_store_n(&gOrigEglSwapBuffers, nullptr, __ATOMIC_RELEASE);
         removeRunFiles();
     }
 

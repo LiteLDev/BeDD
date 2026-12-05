@@ -159,8 +159,8 @@ bool                  gInitialized  = false;
 std::atomic<bool>     gUpdateHooked{false};
 std::atomic<bool>     gInputHooked{false};
 std::atomic<bool>     gStopping{false};
-std::atomic<void*>    gOrigUpdate{nullptr};
-std::atomic<void*>    gOrigCiusTick{nullptr};
+void*                 gOrigUpdate{nullptr};
+void*                 gOrigCiusTick{nullptr};
 std::atomic<void*>    gClientInstance{nullptr};
 std::atomic<uint64_t> gUpdateTicks{0};
 std::atomic<uint64_t> gInputTicks{0};
@@ -484,7 +484,7 @@ void ciusTickDetour(void* self, void* execCtx) {
         }
     }
 
-    auto orig = reinterpret_cast<CiusTickFn>(gOrigCiusTick.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<CiusTickFn>(__atomic_load_n(&gOrigCiusTick, __ATOMIC_ACQUIRE));
     if (orig) {
         orig(self, execCtx);
     }
@@ -564,7 +564,7 @@ void tickHeldButtonsOnGameThread(void* ci, uint64_t curTick) noexcept {
 }
 
 bool clientInstanceUpdateDetour(void* ci, bool a, bool b) {
-    auto orig = reinterpret_cast<CiUpdateFn>(gOrigUpdate.load(std::memory_order_acquire));
+    auto orig = reinterpret_cast<CiUpdateFn>(__atomic_load_n(&gOrigUpdate, __ATOMIC_ACQUIRE));
     bool ret  = orig ? orig(ci, a, b) : false;
 
     if (!gStopping.load(std::memory_order_relaxed) && isSanePtr(ci)) {
@@ -614,12 +614,16 @@ bool BeddGameOps::init(GameOpsHookBackend backend) {
 
     if (!gUpdateHooked.load(std::memory_order_acquire)) {
         void* target = reinterpret_cast<void*>(gAnchors.ciUpdateVa);
-        void* orig   = nullptr;
-        if (gBackend.hook(target, reinterpret_cast<void*>(&clientInstanceUpdateDetour), &orig) && orig != nullptr) {
-            gOrigUpdate.store(orig, std::memory_order_release);
+        __atomic_store_n(&gOrigUpdate, nullptr, __ATOMIC_RELEASE);
+        bool const hooked = gBackend.hook(target, reinterpret_cast<void*>(&clientInstanceUpdateDetour), &gOrigUpdate);
+        if (hooked && __atomic_load_n(&gOrigUpdate, __ATOMIC_ACQUIRE) != nullptr) {
             gUpdateHooked.store(true, std::memory_order_release);
             gStatusReason.clear();
         } else {
+            if (hooked && gBackend.unhook) {
+                gBackend.unhook(target, reinterpret_cast<void*>(&clientInstanceUpdateDetour));
+            }
+            __atomic_store_n(&gOrigUpdate, nullptr, __ATOMIC_RELEASE);
             gStatusReason = "failed to install ClientInstance::update hook";
             gUpdateHooked.store(false, std::memory_order_release);
             return false;
@@ -630,11 +634,15 @@ bool BeddGameOps::init(GameOpsHookBackend backend) {
     if (gAnchors.canInput && gAnchors.isValidCodePtr(gAnchors.ciusTickVa)
         && !gInputHooked.load(std::memory_order_acquire)) {
         void* ciusTarget = reinterpret_cast<void*>(gAnchors.ciusTickVa);
-        void* ciusOrig   = nullptr;
-        if (gBackend.hook(ciusTarget, reinterpret_cast<void*>(&ciusTickDetour), &ciusOrig) && ciusOrig != nullptr) {
-            gOrigCiusTick.store(ciusOrig, std::memory_order_release);
+        __atomic_store_n(&gOrigCiusTick, nullptr, __ATOMIC_RELEASE);
+        bool const hooked = gBackend.hook(ciusTarget, reinterpret_cast<void*>(&ciusTickDetour), &gOrigCiusTick);
+        if (hooked && __atomic_load_n(&gOrigCiusTick, __ATOMIC_ACQUIRE) != nullptr) {
             gInputHooked.store(true, std::memory_order_release);
         } else {
+            if (hooked && gBackend.unhook) {
+                gBackend.unhook(ciusTarget, reinterpret_cast<void*>(&ciusTickDetour));
+            }
+            __atomic_store_n(&gOrigCiusTick, nullptr, __ATOMIC_RELEASE);
             gAnchors.notes.emplace_back("failed to install ClientInputUpdateSystemInternal::tick hook");
             gInputHooked.store(false, std::memory_order_release);
         }
@@ -690,7 +698,7 @@ void BeddGameOps::shutdown() {
             );
         }
     }
-    gOrigCiusTick.store(nullptr, std::memory_order_release);
+    __atomic_store_n(&gOrigCiusTick, nullptr, __ATOMIC_RELEASE);
     if (gUpdateHooked.exchange(false, std::memory_order_acq_rel)) {
         if (gBackend.unhook && gAnchors.ciUpdateVa != 0) {
             gBackend.unhook(
@@ -699,7 +707,7 @@ void BeddGameOps::shutdown() {
             );
         }
     }
-    gOrigUpdate.store(nullptr, std::memory_order_release);
+    __atomic_store_n(&gOrigUpdate, nullptr, __ATOMIC_RELEASE);
     gClientInstance.store(nullptr, std::memory_order_release);
 }
 

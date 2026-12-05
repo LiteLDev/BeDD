@@ -1370,7 +1370,7 @@ internal static class AndroidCommands
         if (!noManager && OperatingSystem.IsWindows())
             Launcher.EnsureManager(TimeSpan.FromSeconds(10), ctx.Notice);
 
-        return SpawnDetachedProxyAndRender(ctx, childArgs);
+        return SpawnDetachedProxyAndRender(ctx, serial, childArgs);
     }
 
     private static int Attach(Ctx ctx)
@@ -1409,7 +1409,7 @@ internal static class AndroidCommands
             label: label,
             renderDistance: renderDistance);
 
-        return SpawnDetachedProxyAndRender(ctx, childArgs);
+        return SpawnDetachedProxyAndRender(ctx, target.Serial, childArgs);
     }
 
     private static int Proxy(Ctx ctx)
@@ -1460,6 +1460,9 @@ internal static class AndroidCommands
         AppDomain.CurrentDomain.ProcessExit += exitHandler;
         try
         {
+            if (!string.IsNullOrWhiteSpace(serial))
+                StopExistingProxiesForSerial(serial, msg => ctx.Notice(msg), excludePid: Environment.ProcessId);
+
             RunProxyAsync(new AndroidProxyOptions
             {
                 Serial = serial,
@@ -1644,8 +1647,66 @@ internal static class AndroidCommands
         return childArgs;
     }
 
-    private static int SpawnDetachedProxyAndRender(Ctx ctx, List<string> childArgs)
+    internal static bool IsAndroidProxyForSerial(string? instance, string serial)
     {
+        if (string.IsNullOrWhiteSpace(instance) || string.IsNullOrWhiteSpace(serial))
+            return false;
+        return string.Equals(instance, "android-vm:" + serial, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(instance, "android-device:" + serial, StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static int StopExistingProxiesForSerial(
+        string serial,
+        Action<string>? notice = null,
+        string? runDir = null,
+        int? excludePid = null)
+    {
+        if (string.IsNullOrWhiteSpace(serial))
+            return 0;
+
+        int stopped = 0;
+        foreach (var ep in Discovery.List(prune: true, runDir: runDir))
+        {
+            if (ep.Pid == excludePid || !IsAndroidProxyForSerial(ep.Instance, serial))
+                continue;
+
+            try
+            {
+                using var client = GameClient.ConnectAsync(ep, TimeSpan.FromSeconds(1.5)).GetAwaiter().GetResult();
+                client.CallAsync("close", TimeSpan.FromSeconds(1.5)).GetAwaiter().GetResult();
+                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(1.5);
+                while (DateTime.UtcNow < deadline && Discovery.IsAlive(ep.Pid))
+                    Thread.Sleep(50);
+            }
+            catch (Exception ex) when (ex is GameClientException or OperationCanceledException or IOException)
+            {
+            }
+
+            if (Discovery.IsAlive(ep.Pid))
+                Launcher.Kill(ep.Pid, TimeSpan.FromSeconds(3), runDir);
+
+            if (!string.IsNullOrEmpty(ep.File))
+            {
+                try
+                {
+                    File.Delete(ep.File);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                }
+            }
+
+            notice?.Invoke($"replaced existing Android proxy for {serial} (pid {ep.Pid})");
+            stopped++;
+        }
+
+        return stopped;
+    }
+
+    private static int SpawnDetachedProxyAndRender(Ctx ctx, string serial, List<string> childArgs)
+    {
+        StopExistingProxiesForSerial(serial, msg => ctx.Notice(msg));
+
         string self = Environment.ProcessPath ?? throw CliError.Failure("ERR_ATTACH", "cannot tell where BeDD.exe is");
         var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (Environment.GetEnvironmentVariable("BEDD_HOME") is { Length: > 0 } beddHome)
