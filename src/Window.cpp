@@ -17,6 +17,7 @@ namespace bedd {
 namespace {
 
 std::atomic<HWND>    gWindow{nullptr};
+std::atomic<HWND>    gSubclassedWindow{nullptr};
 std::atomic<DWORD>   gGameThread{0};
 std::atomic<WNDPROC> gOrigProc{nullptr};
 std::atomic<bool>    gSubclassActive{false};
@@ -305,15 +306,37 @@ void traceTick() {
 
 void subclass(HWND h) {
     gGameThread = GetWindowThreadProcessId(h, nullptr);
+    if (gSubclassedWindow.load(std::memory_order_acquire) == h) {
+        gWindow.store(h, std::memory_order_release);
+        gSubclassActive.store(true, std::memory_order_release);
+        RECT c{};
+        GetClientRect(h, &c);
+        log().info(
+            "game window {} [{}] re-activated in existing WndProc chain (client {}x{}, thread {})",
+            static_cast<void*>(h),
+            narrow(classOf(h)),
+            c.right,
+            c.bottom,
+            gGameThread.load()
+        );
+        return;
+    }
     // Seed gOrigProc before installing subclassProc so a message arriving on the game thread
     // before SetWindowLongPtrW returns already has a valid next WndProc.
-    gOrigProc.store(reinterpret_cast<WNDPROC>(GetWindowLongPtrW(h, GWLP_WNDPROC)), std::memory_order_release);
-    gSubclassActive.store(true, std::memory_order_release);
+    auto cur = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(h, GWLP_WNDPROC));
+    if (cur && cur != &subclassProc) gOrigProc.store(cur, std::memory_order_release);
+    SetLastError(0);
     WNDPROC prev = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrW(h, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&subclassProc))
     );
+    if (!prev && GetLastError() != 0) {
+        log().warn("failed to subclass game window {} (err={})", static_cast<void*>(h), GetLastError());
+        return;
+    }
     if (prev && prev != &subclassProc) gOrigProc.store(prev, std::memory_order_release);
-    gWindow = h;
+    gSubclassedWindow.store(h, std::memory_order_release);
+    gSubclassActive.store(true, std::memory_order_release);
+    gWindow.store(h, std::memory_order_release);
     RECT c{};
     GetClientRect(h, &c);
     log().info(
@@ -336,7 +359,11 @@ void watch(std::stop_token stop) {
         if (!h || !IsWindow(h)) {
             if (h) {
                 log().warn("game window {} is gone", static_cast<void*>(h));
-                gWindow = nullptr;
+                gWindow       = nullptr;
+                HWND expected = h;
+                if (gSubclassedWindow.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
+                    gOrigProc.store(nullptr, std::memory_order_release);
+                }
             }
             if (HWND found = findGameWindow()) {
                 subclass(found);
@@ -490,18 +517,40 @@ void stopWindowWatcher() {
         gWatcher.join();
     }
     gSubclassActive.store(false, std::memory_order_release);
-    HWND    h    = gWindow.exchange(nullptr);
-    WNDPROC orig = gOrigProc.load(std::memory_order_acquire);
-    if (h && orig && IsWindow(h)) {
-        if (GetWindowLongPtrW(h, GWLP_WNDPROC) == reinterpret_cast<LONG_PTR>(&subclassProc)) {
-            SetWindowLongPtrW(h, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig));
-        } else {
-            log().warn(
-                "game window {} WndProc was subclassed by another mod; leaving chain intact in pass-through mode",
-                static_cast<void*>(h)
-            );
+    HWND    h      = gWindow.exchange(nullptr);
+    HWND    sub    = gSubclassedWindow.load(std::memory_order_acquire);
+    HWND    target = h ? h : sub;
+    WNDPROC orig   = gOrigProc.load(std::memory_order_acquire);
+    if (!target) return;
+    if (!IsWindow(target)) {
+        gSubclassedWindow.store(nullptr, std::memory_order_release);
+        gOrigProc.store(nullptr, std::memory_order_release);
+        return;
+    }
+    auto cur = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(target, GWLP_WNDPROC));
+    if (orig && cur == &subclassProc) {
+        SetLastError(0);
+        if (SetWindowLongPtrW(target, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig)) != 0 || GetLastError() == 0) {
+            gSubclassedWindow.store(nullptr, std::memory_order_release);
+            gOrigProc.store(nullptr, std::memory_order_release);
+            return;
         }
     }
+    // Another mod sits at the head of target's WndProc chain (or restoring failed), so
+    // subclassProc must stay in the chain in pass-through mode; pin our module so FreeLibrary
+    // cannot unmap subclassProc while target still references it.
+    gSubclassedWindow.store(target, std::memory_order_release);
+    HMODULE pinned = nullptr;
+    GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        reinterpret_cast<LPCWSTR>(&subclassProc),
+        &pinned
+    );
+    log().warn(
+        "game window {} WndProc was subclassed by another mod; leaving chain intact in pass-through mode (module "
+        "pinned)",
+        static_cast<void*>(target)
+    );
 }
 
 } // namespace bedd

@@ -108,13 +108,24 @@ int vkFromName(std::string name) {
 
 bool isButtonVk(int vk);
 
-int vkOf(json const& j) {
-    if (j.contains("vk")) {
-        if (!j["vk"].is_number_integer()) throw OpError("key: 'vk' must be an integer");
-        int vk = j["vk"].get<int>();
-        if (vk <= 0 || vk >= 256 || isButtonVk(vk)) throw OpError("key: bad vk " + std::to_string(vk));
-        return vk;
+int parseVkValue(json const& v, char const* opName) {
+    if (!v.is_number_integer()) throw OpError(std::string(opName) + ": vk must be an integer");
+    int64_t raw = -1;
+    if (v.is_number_unsigned()) {
+        uint64_t u = v.get<uint64_t>();
+        if (u < 1 || u > 254) throw OpError(std::string(opName) + ": bad vk " + std::to_string(u));
+        raw = static_cast<int64_t>(u);
+    } else {
+        raw = v.get<int64_t>();
+        if (raw < 1 || raw > 254) throw OpError(std::string(opName) + ": bad vk " + std::to_string(raw));
     }
+    int vk = static_cast<int>(raw);
+    if (isButtonVk(vk)) throw OpError(std::string(opName) + ": bad vk " + std::to_string(vk));
+    return vk;
+}
+
+int vkOf(json const& j) {
+    if (j.contains("vk")) return parseVkValue(j["vk"], "key");
     if (j.contains("key")) return vkFromName(j["key"].get<std::string>());
     throw OpError("key op needs 'key' or 'vk'");
 }
@@ -321,8 +332,8 @@ json managerInputOp(json const& j) {
     for (auto const& e : events) {
         std::string t = e.value("t", "");
         if (t == "key") {
-            int vk = e.at("vk").get<int>();
-            if (vk <= 0 || vk >= 256 || isButtonVk(vk)) throw OpError("input: bad vk " + std::to_string(vk));
+            if (!e.contains("vk")) throw OpError("input: key event needs 'vk'");
+            int vk = parseVkValue(e["vk"], "input");
             postKey(vk, e.value("down", true));
         } else if (t == "char") {
             int c = e.at("c").get<int>();

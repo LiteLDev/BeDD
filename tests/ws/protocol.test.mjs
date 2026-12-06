@@ -293,7 +293,7 @@ describe('BeDD WebSocket protocol', { skip }, () => {
   it('key: rejects out-of-range, non-integer, and mouse-button vks', { skip: !isClient }, async () => {
     const c = await Client.open();
     try {
-      for (const vk of [0, -1, 256, 1, 2]) {
+      for (const vk of [0, -1, 255, 256, 4294967361, 1, 2, 4, 5, 6]) {
         const r = await c.request({ op: 'key', vk });
         assert.equal(r.ok, false, JSON.stringify(r));
         assert.match(r.error, /bad vk/);
