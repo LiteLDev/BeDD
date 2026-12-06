@@ -39,7 +39,7 @@ jobs:
             sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
             sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
             [ -x "$sdkmanager" ] || { echo "::error::Android NDK not found and sdkmanager unavailable"; exit 1; }
-            yes | "$sdkmanager" "ndk;27.2.12479018" >/dev/null
+            { yes || true; } | "$sdkmanager" "ndk;27.2.12479018" >/dev/null
             ndk="$sdk/ndk/27.2.12479018"
           fi
           [ -f "$ndk/build/cmake/android.toolchain.cmake" ] || { echo "::error::android.toolchain.cmake not found under $ndk"; exit 1; }

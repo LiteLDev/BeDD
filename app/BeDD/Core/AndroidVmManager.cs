@@ -873,7 +873,7 @@ public sealed class AndroidVmManager
         return "http://" + trimmed;
     }
 
-    private static readonly Regex GuestProxyHostRegex = new(@"^[A-Za-z0-9._:-]+$", RegexOptions.CultureInvariant);
+    private static readonly Regex GuestProxyHostRegex = new(@"^[A-Za-z0-9._:-]+\z", RegexOptions.CultureInvariant);
 
     private void ApplyGuestProxySetting(string serial, string? resolvedProxy)
     {

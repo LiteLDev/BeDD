@@ -691,7 +691,7 @@ public static class AndroidModDeploy
             yield return baseModDir;
     }
 
-    private static readonly Regex RepoRegex = new(@"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$", RegexOptions.CultureInvariant);
+    private static readonly Regex RepoRegex = new(@"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\z", RegexOptions.CultureInvariant);
 
     internal static string ResolveRepo(string? repo)
     {

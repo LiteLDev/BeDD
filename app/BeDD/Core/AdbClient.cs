@@ -399,8 +399,8 @@ public sealed class AdbClient : IAdbClient
         }
     }
 
-    private static readonly Regex PackageNameRegex = new(@"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$", RegexOptions.CultureInvariant);
-    private static readonly Regex PropKeyRegex = new(@"^[A-Za-z0-9._-]+$", RegexOptions.CultureInvariant);
+    private static readonly Regex PackageNameRegex = new(@"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+\z", RegexOptions.CultureInvariant);
+    private static readonly Regex PropKeyRegex = new(@"^[A-Za-z0-9._-]+\z", RegexOptions.CultureInvariant);
 
     internal static string QuotePosixSingle(string arg) =>
         "'" + arg.Replace("'", "'\\''", StringComparison.Ordinal) + "'";

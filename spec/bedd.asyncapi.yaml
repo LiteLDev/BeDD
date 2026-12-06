@@ -730,15 +730,11 @@ components:
         grabbed: { type: boolean, description: 'The game holds the mouse (in a world: it confines and re-centres the cursor and turns the camera with relative movement).' }
     Modes:
       type: object
-      description: 'The ops of each mode (on Windows: arrays of op names; on Android: boolean capability flags).'
+      description: The ops of each mode.
       properties:
-        bedboo:
-          oneOf: [{ type: array, items: { type: string } }, { type: boolean }]
-        input:
-          oneOf: [{ type: array, items: { type: string } }, { type: boolean }]
-        ui:
-          oneOf: [{ type: array, items: { type: string } }, { type: boolean }]
-        oreui: { type: boolean, description: 'Android: Ore UI hook availability.' }
+        bedboo: { type: array, items: { type: string } }
+        input: { type: array, items: { type: string } }
+        ui: { type: array, items: { type: string } }
 
     StackSlot:
       type: object
@@ -2076,7 +2072,7 @@ components:
       name: stream
       title: stream request
       description: |
-        Android hybrid live preview frame stream (`libbedd_android.so` GLES 3.0 double-PBO async
+        Android hybrid live preview frame stream (`libbedd_android.so` GLES 3.0 triple-PBO async
         readback). `action: "start"` (alias `subscribe`) subscribes this WebSocket connection to
         binary `BDFR` image frames; `action: "stop"` (alias `unsubscribe`) ends the subscription;
         `action: "status"` (default when `action` is omitted) returns current stream status and
