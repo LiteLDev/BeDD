@@ -58,6 +58,15 @@ set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
 set(JSON_Install OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(nlohmann_json preloader_android)
 
+# fmt 11.2.0 (pulled by preloader_android) calls unqualified malloc/free in fmt/format.h
+# without including <stdlib.h>, which fails under NDK r30 / libc++ 21 transitive-header pruning.
+if(TARGET fmt)
+    target_compile_options(fmt PRIVATE
+        $<$<CXX_COMPILER_ID:Clang,GNU>:-include>
+        $<$<CXX_COMPILER_ID:Clang,GNU>:stdlib.h>
+    )
+endif()
+
 add_library(bedd_android_core STATIC
     PosixWsServer.cpp
     MiniPng.cpp

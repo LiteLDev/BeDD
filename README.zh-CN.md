@@ -111,7 +111,7 @@ BeDD.exe launch --slot 2 --json
   `android vm setup` 使用纯 C# 自动下载 `platform-tools`、模拟器及带 Google Play 的系统镜像（无需 Android Studio 或 Java）；
   `android vm create|config|auth|start|stop|remove` 管理 AVD 与正版 Google 账号认证；`android mod install` 自动部署/更新原生
   ARM64 PreLoader 模组（`android/`）；`android launch --avd <name> --version <ver> --json` 一步完成账号校验、模组同步、
-  LeviLauncher 实例直启与管理窗口预览（模拟器默认离屏 DWM 零拷贝预览，`--headless` 与真机走 GLES 3.0 双 PBO `BDFR` JPEG 推流）。
+  LeviLauncher 实例直启与管理窗口预览（模拟器默认离屏 DWM 零拷贝预览，`--headless` 与真机走 GLES 3.0 三 PBO `BDFR` JPEG 推流）。
 - **测试框架**：
 
   ```
