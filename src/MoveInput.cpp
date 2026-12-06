@@ -105,12 +105,6 @@ std::optional<Override> live() {
     return gOverride;
 }
 
-// In-world input only: never while a screen (pause menu, chat, inventory, ...) has the input.
-bool inWorldInput() {
-    auto ci = ll::service::getClientInstance();
-    return ci && ci->getMouseGrabbed() && !ci->isShowingMenu();
-}
-
 // Like a keyboard: a diagonal is no faster than a straight line.
 Override normalized(Override o) {
     float len = std::sqrt(o.x * o.x + o.z * o.z);
@@ -125,6 +119,13 @@ Override normalized(Override o) {
 // ---------------------------------------------------------------------------------------------
 // Hooks (client thread)
 // ---------------------------------------------------------------------------------------------
+
+// In-world input only: never while a screen (pause menu, chat, inventory, ...) has the input.
+bool inWorldInput() {
+    auto ci = ll::service::getClientInstance();
+    return ci && ci->getMouseGrabbed() && !ci->isShowingMenu();
+}
+
 bool gPrevJump = false, gPrevSneak = false; // last state written, for the pressed/released edges
 
 void writeState(MoveInputState& s, Override const& o) {

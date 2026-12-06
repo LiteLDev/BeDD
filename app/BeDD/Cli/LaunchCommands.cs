@@ -94,6 +94,11 @@ internal static class LaunchCommands
                     case "pinned-missing":
                         ctx.Warn($"{info.Name} has the BeDD mod from {mod.From}, which has no build any more: the mod was left as it is ({Dispatcher.ProgramName} mod install {info.Name} to take the default build)");
                         break;
+                    case "no-source":
+                        if (!File.Exists(Path.Combine(ModDeploy.ModDir(info), "BeDD.dll")))
+                            throw mod.Error ?? CliError.NotFound("ERR_MOD_SOURCE", $"found no build of the BeDD mod for {info.Name}");
+                        ctx.Warn($"found no newer BeDD mod source for {info.Name}: keeping the installed BeDD.dll");
+                        break;
                     case "running":
                         ctx.Warn($"{info.Name} has a game running: its BeDD mod was left as it is");
                         break;

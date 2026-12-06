@@ -32,13 +32,13 @@ administrator rights, into `%LOCALAPPDATA%\Programs\BeDD`, `BeDD.exe` on `PATH`,
 | | |
 |---|---|
 | `BeDD/BeDD.exe` | the app: manager window and command line |
-| `BeDD/mod/BeDD/` | the default client module `BeDD.exe` puts into a game for a run |
-| `BeDD/mod/BeDD-server/` | the default module for a Bedrock Dedicated Server (client and server mode) |
-| `BeDD/mod/versions/<game>/` | optional per-version client/server modules (`1.26.10`–`1.26.60`) resolved automatically by game line |
+| `BeDD/mod/BeDD/` | the default (`1.26.60`) client module `BeDD.exe` puts into a game for a run |
+| `BeDD/mod/BeDD-server/` | the default (`1.26.60`) module for a Bedrock Dedicated Server (client and server mode) |
+| `BeDD/mod/versions/<game>/` | optional per-version client/server modules (not bundled in prebuilt releases; build from source for `1.26.10`–`1.26.51`) |
 | `BeDD/spec/` | `bedd.asyncapi.yaml`, the WebSocket protocol |
 
-Supports Minecraft Bedrock **1.26.10** through **1.26.60** (GDK; default **1.26.60** with LeviLamina **26.60.x**), installed as instances of
-[LeviLauncher](https://github.com/LiteLDev/LeviLauncher) **1.1 or newer**. Pass `--mc-version <ver>` (e.g. `1.26.40` or `26.40`) to `launch`, `instance clone`, `instance list --bases`, or `server init` to target a specific version line. Not a lip package, not on LeviMC Mods;
+Supports Minecraft Bedrock **1.26.10** through **1.26.60** (GDK; prebuilt release installers and zips ship the default **1.26.60** module with LeviLamina **26.60.x**), installed as instances of
+[LeviLauncher](https://github.com/LiteLDev/LeviLauncher) **1.1 or newer**. Additional lines (**1.26.10**–**1.26.51**) can be built from source (e.g. `xmake f -y --mc_version=26.40 && xmake -y`) into `mod/versions/<game>/` (or used from a checkout's `bin/versions/<game>/`); pass `--mc-version <ver>` (e.g. `1.26.40` or `26.40`) to `launch`, `instance clone`, `instance list --bases`, or `server init` to target a specific version line. Not a lip package, not on LeviMC Mods;
 only the test PC needs it.
 
 `BeDD.exe` only reads your LeviLauncher instance (`LeviLauncher.exe instance list --json`; set `BEDD_LEVILAUNCHER`

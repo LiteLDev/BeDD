@@ -18,6 +18,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <new>
 #include <optional>
 #include <type_traits>
 
@@ -29,11 +30,16 @@ namespace bedd::compat {
 template <class T>
 class OptionalValue {
 public:
+    OptionalValue()                     = default;
+    OptionalValue(OptionalValue const&) = default;
+
     explicit operator bool() const noexcept { return mHas; }
-    T const& operator*() const noexcept { return *reinterpret_cast<T const*>(mBuf); }
+    T const& operator*() const noexcept { return *std::launder(reinterpret_cast<T const*>(mBuf)); }
     void     emplace(T const& v) noexcept {
         static_assert(std::is_trivially_destructible_v<T>);
-        std::memcpy(mBuf, &v, sizeof(T));
+        if (static_cast<void const*>(mBuf) != static_cast<void const*>(&v)) {
+            std::memcpy(mBuf, &v, sizeof(T));
+        }
         mHas = true;
     }
     OptionalValue& operator=(T const& v) noexcept {
@@ -41,6 +47,7 @@ public:
         return *this;
     }
     OptionalValue& operator=(OptionalValue const& other) noexcept {
+        if (this == &other) return *this;
         if (other.mHas) emplace(*other);
         else reset();
         return *this;

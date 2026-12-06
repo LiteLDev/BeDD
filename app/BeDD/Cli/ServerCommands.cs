@@ -184,9 +184,10 @@ internal static class ServerCommands
         if (port != 0 && (port < 1 || port > 65534))
             throw CliError.Usage("--port must be between 1 and 65534");
         var sets = ParseSets(ctx.Strings("set"));
-        var target = BuildInfo.ResolveTarget(ctx.String("mc-version"));
+        string? llVersion = ctx.String("ll-version");
+        var target = Servers.ResolveInitTarget(Servers.DirOf(name), ctx.String("mc-version"), llVersion);
         string? from = Servers.FindModSource(ctx.String("from"), Environment.GetEnvironmentVariable("BEDD_SERVER_MOD_DIR"),
-            AppContext.BaseDirectory, Environment.CurrentDirectory, gameVersion: target?.GameVersion);
+            AppContext.BaseDirectory, Environment.CurrentDirectory, gameVersion: target.GameVersion);
         if (ctx.String("from") is { } given && !Directory.Exists(from))
             throw CliError.NotFound("ERR_MODULE_NOT_FOUND", $"no folder {given}");
         if (from is not null)
@@ -197,8 +198,8 @@ internal static class ServerCommands
             Port = port,
             ModuleDir = from,
             Properties = sets,
-            GameVersion = target?.GameVersion,
-            LeviLaminaVersion = ctx.String("ll-version"),
+            GameVersion = target.GameVersion,
+            LeviLaminaVersion = llVersion,
         }, ctx.Notice, ctx.Warn));
         var pid = Servers.FindProcesses(server.Dir).FirstOrDefault();
         return ctx.Render(ServerJson(server, pid, pid > 0 ? Servers.EndpointOf(pid) : null), [server.Name], w =>

@@ -100,8 +100,7 @@ target(is_config("target_type", "server") and "BeDD-server" or "BeDD")
         target:add("defines",
             "BEDD_MC_MAJOR=" .. maj,
             "BEDD_MC_MINOR=" .. min,
-            "BEDD_MC_VERSION_NUM=" .. ver_num,
-            'BEDD_GAME_VERSION="1.' .. mc .. '"'
+            "BEDD_MC_VERSION_NUM=" .. ver_num
         )
     end)
     add_cxflags("/utf-8", "/W4", "/EHa")

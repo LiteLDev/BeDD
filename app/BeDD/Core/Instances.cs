@@ -202,12 +202,17 @@ public static partial class InstanceStore
     // baseName: only a clone of that LeviLauncher instance (null = BEDD_INSTANCE, when set).
     public static InstanceInfo? Resolve(string root, string? name, int slot, string? baseName = null, string? gameVersion = null)
     {
+        var target = BuildInfo.ResolveTarget(gameVersion);
         if (name is not null)
         {
             CheckName(name);
-            return Inspect(Path.Combine(root, name));
+            var existing = Inspect(Path.Combine(root, name));
+            if (existing is not null && target is not null && !target.MatchesGame(existing.GameVersion))
+                throw CliError.Conflict("ERR_VERSION_MISMATCH",
+                    $"instance '{name}' is Minecraft {existing.GameVersion}, not {target.GameVersion}",
+                    $"omit --mc-version or pass --mc-version {BuildInfo.GameLine(existing.GameVersion) ?? existing.GameVersion}");
+            return existing;
         }
-        var target = BuildInfo.ResolveTarget(gameVersion);
         if (!Directory.Exists(root))
             return null;
         // The clone for the slot: of the base asked for, of the game BeDD supports (or gameVersion),
@@ -308,6 +313,10 @@ public static partial class InstanceStore
             var existing = Inspect(Path.Combine(root, name));
             if (existing is not null)
             {
+                if (target is not null && !target.MatchesGame(existing.GameVersion))
+                    throw CliError.Conflict("ERR_VERSION_MISMATCH",
+                        $"instance '{name}' is Minecraft {existing.GameVersion}, not {target.GameVersion}",
+                        $"omit --mc-version or pass --mc-version {BuildInfo.GameLine(existing.GameVersion) ?? existing.GameVersion}");
                 if (!string.IsNullOrWhiteSpace(o.Base) && !string.Equals(o.Base.Trim(), existing.Base, StringComparison.OrdinalIgnoreCase) && !o.Force)
                     throw CliError.Conflict("ERR_OTHER_BASE", $"{name} is a clone of '{existing.Base}', not '{o.Base}'",
                         $"{Dispatcher.ProgramName} instance clone --slot {existing.Slot} --base \"{o.Base}\" --force");

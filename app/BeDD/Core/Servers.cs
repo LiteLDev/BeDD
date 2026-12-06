@@ -529,12 +529,29 @@ public static partial class Servers
         }
     }
 
+    // Determines the Minecraft target line for a server in priority order:
+    // 1. explicit --mc-version;
+    // 2. --ll-version matched by major.minor against BuildInfo.SupportedTargets;
+    // 3. installed mods\LeviLamina\manifest.json "version" when already present;
+    // 4. BuildInfo.DefaultTarget.
+    public static GameVersionTarget ResolveInitTarget(string serverDir, string? mcVersion, string? llVersion)
+    {
+        if (BuildInfo.ResolveTarget(mcVersion) is { } explicitTarget)
+            return explicitTarget;
+        if (BuildInfo.FindTargetByLoader(llVersion) is { } llTarget)
+            return llTarget;
+        var manifest = ReadJson(Path.Combine(serverDir, "mods", "LeviLamina", "manifest.json"));
+        if (BuildInfo.FindTargetByLoader(Str(manifest?["version"])) is { } installedTarget)
+            return installedTarget;
+        return BuildInfo.DefaultTarget;
+    }
+
     private static ServerInfo InitLocked(InitOptions o, string serversDir, Action<string> notice, Action<string> warn)
     {
-        var target = BuildInfo.ResolveTarget(o.GameVersion) ?? BuildInfo.DefaultTarget;
+        var server = Get(o.Name, serversDir);
+        var target = ResolveInitTarget(server.Dir, o.GameVersion, o.LeviLaminaVersion);
         string llVersion = !string.IsNullOrWhiteSpace(o.LeviLaminaVersion) ? o.LeviLaminaVersion.Trim() : target.LeviLaminaVersion;
         string gameVer = target.GameVersion;
-        var server = Get(o.Name, serversDir);
         if (!server.Installed)
         {
             if (FindProcesses(server.Dir).Count > 0)

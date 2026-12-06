@@ -221,14 +221,15 @@ json apply(Command& c, ClientInstance& client, LocalPlayer& player) {
     } else if (c.op == "action") {
         std::string name = c.req["name"].get<std::string>();
         if (name == "swing") { // no key: it works with a screen open too
-            bool off = c.req.value("hand", "main") == "off";
 #if BEDD_MC_AT_LEAST(26, 51)
+            bool off = c.req.value("hand", "main") == "off";
             player.swing(ActorSwingSource::None, off ? HandSlot::Offhand : HandSlot::Mainhand);
+            r["hand"] = off ? "off" : "main";
 #else
             player.swing(ActorSwingSource::None);
+            r["hand"] = "main";
 #endif
             r["name"] = name;
-            r["hand"] = off ? "off" : "main";
             return r;
         }
         // (Escape would close a screen instead of pausing, so pause waits for the world too)

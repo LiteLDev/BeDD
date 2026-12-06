@@ -82,9 +82,13 @@ public static class ModDeploy
         }
         if (line is not null)
         {
+            string xmakeMc = line.StartsWith("1.", StringComparison.Ordinal) ? line[2..] : line;
+            string locations = allowDefaultFallback
+                ? $"mod\\versions\\{line}\\{ModName}, mod\\{ModName}, bin\\versions\\{line}\\{ModName} or bin\\{ModName}"
+                : $"mod\\versions\\{line}\\{ModName} or bin\\versions\\{line}\\{ModName}";
             throw CliError.NotFound("ERR_MOD_SOURCE",
-                $"found no build of the BeDD mod for Minecraft {line} (mod\\versions\\{line}\\{ModName} or bin\\versions\\{line}\\{ModName})",
-                $"xmake f --mc_version={line} && xmake build -y, or {Dispatcher.ProgramName} mod install <instance> --from <folder with BeDD.dll>");
+                $"found no build of the BeDD mod for Minecraft {line} ({locations})",
+                $"xmake f -y --mc_version={xmakeMc} && xmake -y, or {Dispatcher.ProgramName} mod install <instance> --from <folder with BeDD.dll>");
         }
         throw CliError.NotFound("ERR_MOD_SOURCE", "found no build of the BeDD mod (mod\\BeDD next to BeDD.exe, or bin\\BeDD of a checkout)",
             $"{Dispatcher.ProgramName} mod install <instance> --from <folder with BeDD.dll>");
@@ -144,9 +148,9 @@ public static class ModDeploy
     private static readonly string[] ModFiles = ["BeDD.dll", "BeDD.pdb", "manifest.json"];
 
     // What EnsureCurrent did: "installed", "updated", "current", "running" (left alone, its game
-    // runs), "no-source" (no build of the mod to compare with) or "pinned-missing" (the folder of
-    // the PinFile has no build any more: left alone; From is that folder).
-    public sealed record EnsureResult(string Action, string? From, string? To);
+    // runs), "no-source" (no build of the mod to compare with; Error holds the FindSource CliError)
+    // or "pinned-missing" (the folder of the PinFile has no build any more: left alone; From is that folder).
+    public sealed record EnsureResult(string Action, string? From, string? To, CliError? Error = null);
 
     // Keeps the mod of a BeDD clone the build that comes with this BeDD.exe, so a clone made before
     // BeDD was upgraded does not run the old mod: installs it when missing (with the mod's default
@@ -169,9 +173,9 @@ public static class ModDeploy
             {
                 source = FindSource(null, cwd, appDir, i.GameVersion);
             }
-            catch (CliError)
+            catch (CliError e)
             {
-                return new EnsureResult("no-source", null, null);
+                return new EnsureResult("no-source", null, null, e);
             }
         }
         string? to = Cloner.ModVersion(source);
