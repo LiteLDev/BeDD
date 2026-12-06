@@ -25,6 +25,7 @@
 // (W/A/S/D, SPACE, LSHIFT, LCTRL) and reports via:'keys'; a timer thread lets them go at the deadline.
 // Everything here is off unless config.json has "gameHooks": true.
 #include "BeDD.h"
+#include "VersionCompat.h"
 
 #include <algorithm>
 #include <array>
@@ -38,11 +39,13 @@
 #include "ll/api/memory/Hook.h"
 #include "ll/api/service/TargetedBedrock.h"
 
+#if BEDD_MC_AT_LEAST(26, 32)
 #include "mc/client/entity/systems/ClientInputUpdateSystem.h"
-#include "mc/client/game/ClientInstance.h"
 #include "mc/entity/components/MoveInputComponent.h"
 #include "mc/entity/components/RawMoveInputComponent.h"
 #include "mc/input/MoveInputState.h"
+#endif
+#include "mc/client/game/ClientInstance.h"
 
 namespace bedd {
 
@@ -50,7 +53,9 @@ namespace {
 
 using json  = nlohmann::json;
 using Clock = std::chrono::steady_clock;
+#if BEDD_MC_AT_LEAST(26, 32)
 using Flag  = MoveInputState::Flag;
+#endif
 
 struct Override {
     float             x = 0, z = 0; // player_auth_input move_vector: x = left - right, z = forward - back
@@ -100,15 +105,27 @@ std::optional<Override> live() {
     return gOverride;
 }
 
+// Like a keyboard: a diagonal is no faster than a straight line.
+Override normalized(Override o) {
+    float len = std::sqrt(o.x * o.x + o.z * o.z);
+    if (len > 1.0f) {
+        o.x /= len;
+        o.z /= len;
+    }
+    return o;
+}
+
+#if BEDD_MC_AT_LEAST(26, 32)
+// ---------------------------------------------------------------------------------------------
+// Hooks (client thread)
+// ---------------------------------------------------------------------------------------------
+
 // In-world input only: never while a screen (pause menu, chat, inventory, ...) has the input.
 bool inWorldInput() {
     auto ci = ll::service::getClientInstance();
     return ci && ci->getMouseGrabbed() && !ci->isShowingMenu();
 }
 
-// ---------------------------------------------------------------------------------------------
-// Hooks (client thread)
-// ---------------------------------------------------------------------------------------------
 bool gPrevJump = false, gPrevSneak = false; // last state written, for the pressed/released edges
 
 void writeState(MoveInputState& s, Override const& o) {
@@ -148,16 +165,6 @@ void writeState(MoveInputState& s, Override const& o) {
     set(Flag::SneakInputWasReleased, !o.sneak && gPrevSneak);
     set(Flag::SprintDown, o.sprint);
     s.mAnalogMoveVector = Vec2{o.x, o.z};
-}
-
-// Like a keyboard: a diagonal is no faster than a straight line.
-Override normalized(Override o) {
-    float len = std::sqrt(o.x * o.x + o.z * o.z);
-    if (len > 1.0f) {
-        o.x /= len;
-        o.z /= len;
-    }
-    return o;
 }
 
 // The override to apply on this tick, if any.
@@ -227,6 +234,7 @@ LL_TYPE_STATIC_HOOK(
     gPrevSneak = o->sneak;
     ++gApplied;
 }
+#endif // BEDD_MC_AT_LEAST(26, 32)
 
 // ---------------------------------------------------------------------------------------------
 // Key fallback (default keymap; any thread)
@@ -294,6 +302,7 @@ json badArgs(std::string const& what) {
 void installMoveInputHooks() {
     if (!options().gameHooks || gInstalled) return;
     gInstalled = true;
+#if BEDD_MC_AT_LEAST(26, 32)
     int rawRc = 0, stateRc = 0;
     {
         HookPause pause;
@@ -314,6 +323,10 @@ void installMoveInputHooks() {
         log().error("input: hooking ClientInputUpdateSystem failed (raw={} state={}); falling back to keys", rawRc, stateRc);
         gKeyTimer = std::jthread(keyTimer);
     }
+#else
+    log().info("input: ClientInputUpdateSystem hooks unavailable on this game version; using key fallback");
+    gKeyTimer = std::jthread(keyTimer);
+#endif
 }
 
 void uninstallMoveInputHooks() {
@@ -324,9 +337,11 @@ void uninstallMoveInputHooks() {
         gKeyTimer.request_stop();
         gKeyTimer.join();
     }
+#if BEDD_MC_AT_LEAST(26, 32)
     HookPause pause;
     if (gRawHooked.exchange(false)) ExtractRawHidHook::unhook(false);
     if (gStateHooked.exchange(false)) UpdatePlayerStateHook::unhook(false);
+#endif
 }
 
 void clearMoveInput() {

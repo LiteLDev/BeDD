@@ -23,6 +23,7 @@
 // a local world (ClientStartJoinLevelEvent::isJoiningLocalServer), or a remote host:port (the
 // client's GameConnectionInfo).
 #include "BeDD.h"
+#include "VersionCompat.h"
 
 #include <algorithm>
 #include <atomic>
@@ -265,11 +266,19 @@ json connectionLocked() {
 } // namespace
 
 // Outside the anonymous namespace: the macro's static members would be unused there.
+#if BEDD_MC_AT_LEAST(26, 60)
 LL_TYPE_INSTANCE_HOOK(JoinUpdateHook, ll::memory::HookPriority::Normal, ClientInstance, &ClientInstance::$update, bool, bool isInitFinished, bool allowGameUpdate) {
     bool r = origin(isInitFinished, allowGameUpdate);
     if (isInitFinished) frame();
     return r;
 }
+#else
+LL_TYPE_INSTANCE_HOOK(JoinUpdateHook, ll::memory::HookPriority::Normal, ClientInstance, &ClientInstance::$update, bool, bool isInitFinished) {
+    bool r = origin(isInitFinished);
+    if (isInitFinished) frame();
+    return r;
+}
+#endif
 
 // The client gives up a connection (and shows why): the attempt in progress failed.
 LL_TYPE_INSTANCE_HOOK(

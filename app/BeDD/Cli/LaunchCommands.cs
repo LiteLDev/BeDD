@@ -25,6 +25,8 @@ internal static class LaunchCommands
         Flags =
         [
             Flag.Int("slot", "", "<n>", "the clone of the base instance for this slot when no instance is named", 1),
+            Flag.String("mc-version", "", "<ver>", "Minecraft version line to launch (e.g. 1.26.40 or 26.40)"),
+            Flag.String("base", "", "<name>", "the LeviLauncher base instance to clone when no instance is named"),
             Flag.String("dir", "", "<folder>", "start the instance in this folder instead (any folder with Minecraft.Windows.exe)"),
             Flag.String("label", "", "<text>", "the game's name in the manager window (default: BEDD_LABEL, else the calling repository)"),
             Flag.Bool("exclusive-signaling", "", "have the PC to itself: wait for every other game to close, keep new ones waiting"),
@@ -54,11 +56,14 @@ internal static class LaunchCommands
         var timeout = Launcher.ParseDuration(ctx.String("timeout") ?? "3m");
         var lockTimeout = Launcher.ParseDuration(ctx.String("lock-timeout") ?? "2h");
 
+        IGameRuntime runtime = WindowsGdkRuntime.Shared;
         string dir, instance;
         if (dirFlag is not null)
         {
             if (name is not null)
                 throw CliError.Usage("name an instance or pass --dir, not both");
+            if (ctx.String("mc-version") is not null || ctx.String("base") is not null)
+                throw CliError.Usage("--mc-version and --base cannot be used with --dir");
             dir = Path.GetFullPath(dirFlag);
             if (!Directory.Exists(dir))
                 throw CliError.NotFound("ERR_INSTANCE_NOT_FOUND", $"no folder {dir}");
@@ -66,10 +71,18 @@ internal static class LaunchCommands
         }
         else
         {
-            InstanceInfo info = InstanceStore.EnsureClone(name, slot, ctx.Notice);
+            InstanceInfo info = runtime.EnsureInstance(new CloneOptions
+            {
+                Name = name,
+                Slot = slot,
+                Base = ctx.String("base"),
+                GameVersion = ctx.String("mc-version"),
+                Progress = ctx.Notice,
+                Warn = ctx.Warn,
+            });
             if (!ctx.Bool("keep-mod"))
             {
-                var mod = ModDeploy.EnsureCurrent(info, ctx.Warn);
+                var mod = runtime.EnsureMod(info, ctx.Warn);
                 switch (mod.Action)
                 {
                     case "installed":
@@ -80,6 +93,11 @@ internal static class LaunchCommands
                         break;
                     case "pinned-missing":
                         ctx.Warn($"{info.Name} has the BeDD mod from {mod.From}, which has no build any more: the mod was left as it is ({Dispatcher.ProgramName} mod install {info.Name} to take the default build)");
+                        break;
+                    case "no-source":
+                        if (!File.Exists(Path.Combine(ModDeploy.ModDir(info), "BeDD.dll")))
+                            throw mod.Error ?? CliError.NotFound("ERR_MOD_SOURCE", $"found no build of the BeDD mod for {info.Name}");
+                        ctx.Warn($"found no newer BeDD mod source for {info.Name}: keeping the installed BeDD.dll");
                         break;
                     case "running":
                         ctx.Warn($"{info.Name} has a game running: its BeDD mod was left as it is");
@@ -94,7 +112,7 @@ internal static class LaunchCommands
             : Environment.GetEnvironmentVariable("BEDD_LABEL") is { Length: > 0 } e ? e
             : Launcher.CallerLabel(Environment.CurrentDirectory);
 
-        var result = Launcher.Launch(new LaunchOptions
+        var result = runtime.Launch(new LaunchOptions
         {
             Dir = dir,
             Instance = instance,

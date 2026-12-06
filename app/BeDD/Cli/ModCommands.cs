@@ -24,9 +24,9 @@ internal static class ModCommands
             Description = "Copy BeDD.dll and manifest.json into <instance>\\mods\\BeDD, write its config\\config.json with only the\n" +
                 "settings given (every other one keeps the mod's default) and switch LeviLamina to its built-in crash logger\n" +
                 "(no console window as the game starts). Replaces an earlier install, its config included.\n" +
-                "The files come from --from, else BEDD_MOD_DIR, else mod\\BeDD next to BeDD.exe, else bin\\BeDD of the checkout\n" +
-                "the current folder is in. With --from, launch keeps the mod current with that folder (not the default\n" +
-                "source) until the next install without --from.",
+                "The files come from --from, else BEDD_MOD_DIR, else mod\\versions\\<game>\\BeDD or mod\\BeDD next to BeDD.exe,\n" +
+                "else bin\\versions\\<game>\\BeDD or bin\\BeDD of the checkout the current folder is in. With --from, launch keeps\n" +
+                "the mod current with that folder (not the default source) until the next install without --from.",
             Args = "<instance>",
             MinArgs = 1,
             MaxArgs = 1,
@@ -79,7 +79,7 @@ internal static class ModCommands
         var settings = Settings(ctx);
         // Bad settings fail before anything is copied.
         ModDeploy.Apply(new JsonObject(), settings);
-        string source = ModDeploy.FindSource(ctx.String("from"));
+        string source = ModDeploy.FindSource(ctx.String("from"), gameVersion: i.GameVersion);
         ctx.Verbose($"installing the mod from {source}");
         var result = ModDeploy.Install(i, source, settings, ctx.Warn, pin: !string.IsNullOrWhiteSpace(ctx.String("from")));
         if ((string?)result["crashLogger"] == "noConfig")

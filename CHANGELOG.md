@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Multi-version support for Minecraft Bedrock 1.26.10–1.26.60**:
+  - `xmake.lua` accepts `--mc_version=26.10|26.20|26.32|26.40|26.51|26.60` (default `26.60`, preserving `xmake-requires.lock`) and `--ll_version=<ver>`, staging versioned outputs under `bin/versions/1.<mc_version>/{BeDD,BeDD-server}` while adapting C++ SDK differences across versions via `src/VersionCompat.h`.
+  - `BeDD.exe` recognizes all supported LeviLauncher base versions (`1.26.10`–`1.26.60`), adds `--mc-version` (and `--base` on `launch`, `--ll-version` on `server init`), reports `supportedVersions` in `version --json`, and resolves version-matched `BeDD` / `BeDD-server` builds under `mod/versions/<game>/` and `bin/versions/<game>/` without mixing DLLs across game lines.
+  - Added an `IGameRuntime` / `WindowsGdkRuntime` abstraction seam in `app/BeDD/Core/GameRuntime.cs` for future runtime backends.
+
 ### Changed
 
 - The documentation moved to the levimc.org repository ([`docs/BeDD/`](https://github.com/LiteLDev/liteldev.github.io/tree/main/docs/BeDD)); this repository no longer builds a docs site. English stays at <https://levimc.org/BeDD/>, Chinese moves to <https://levimc.org/zh-Hans/BeDD/>.

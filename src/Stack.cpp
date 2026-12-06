@@ -24,6 +24,7 @@
 // ClientNetworkHandler::handle(ItemStackResponsePacket)), the client asks the server for its
 // inventory (see resync()), as it does itself when it finds its inventory out of step.
 #include "BeDD.h"
+#include "VersionCompat.h"
 
 #include <deque>
 #include <future>
@@ -51,6 +52,14 @@
 #include "mc/network/NetworkSystem.h"
 #include "mc/network/Packet.h"
 #include "mc/network/packet/ItemStackRequestPacket.h"
+#if BEDD_MC_BEFORE(26, 40)
+#include "mc/world/inventory/network/ItemStackRequestAction.h"
+#include "mc/world/inventory/network/ItemStackRequestActionTransferBase.h"
+#include "mc/world/inventory/network/ItemStackRequestActionType.h"
+#include "mc/world/inventory/network/ItemStackRequestBatch.h"
+#include "mc/world/inventory/network/ItemStackRequestData.h"
+#include "mc/world/inventory/network/ItemStackRequestSlotInfo.h"
+#endif
 #include "mc/network/packet/ItemStackResponseContainerInfo.h"
 #include "mc/network/packet/ItemStackResponseSlotInfo.h"
 #include "mc/network/packet/ItemStackResponseInfo.h"
@@ -157,6 +166,7 @@ void remember(int callerId, int clientId) {
 }
 
 // A slot's stack id that names a caller request (pending, or the current one) names the client's.
+#if BEDD_MC_AT_LEAST(26, 40)
 void renameSlot(ItemStackRequestCereal::SlotInfoData& slot) {
     auto& v = slot.mNetIdVariant->mVariant.get();
     if (v.index() != 1) return; // a server stack id (or a legacy request id) stays
@@ -168,6 +178,14 @@ template <class A>
 concept HasSource = requires(A a) { a.mSource; };
 template <class A>
 concept HasDestination = requires(A a) { a.mDestination; };
+#else
+void renameSlot(ItemStackRequestSlotInfo& slot) {
+    auto& v = slot.mNetIdVariant.mVariant.get();
+    if (v.index() != 1) return; // a server stack id (or a legacy request id) stays
+    auto& id = std::get<ItemStackRequestId>(v);
+    if (auto it = gIdMap.find(id.mRawId); it != gIdMap.end()) id.mRawId = it->second;
+}
+#endif
 
 // The next request id of ours (see kFirstId).
 int nextClientId(ItemStackRequestId& id) {
@@ -199,7 +217,8 @@ json sendNow(Level& level, Job const& job) {
             "item_stack_request has " + std::to_string(job.body.size() - stream.mReadPointer)
                 + " bytes the game does not read (another protocol version?)"
         );
-    auto& packet   = static_cast<ItemStackRequestPacket&>(*base);
+    auto& packet = static_cast<ItemStackRequestPacket&>(*base);
+#if BEDD_MC_AT_LEAST(26, 40)
     auto& requests = packet.mRequests.get();
     if (requests.empty()) return fail("bad_args", "item_stack_request has no request");
 
@@ -229,9 +248,50 @@ json sendNow(Level& level, Job const& job) {
         ids.push_back(clientId);
         map[std::to_string(callerId)] = clientId;
     }
+    size_t requestCount = requests.size();
+#else
+    auto* batch = packet.mRequestBatch.get();
+    if (!batch || batch->mRequests->empty()) return fail("bad_args", "item_stack_request has no request");
+
+    json ids = json::array();
+    json map = json::object();
+    for (auto& request : batch->mRequests.get()) {
+        if (!request) continue;
+        auto& id       = request->mClientRequestId.get();
+        int   callerId = id.mRawId;
+        int   clientId = nextClientId(id);
+        remember(callerId, clientId);
+        for (auto& action : request->mActions.get()) {
+            if (!action) continue;
+            switch (action->mActionType) {
+            case ItemStackRequestActionType::Take:
+            case ItemStackRequestActionType::Place:
+            case ItemStackRequestActionType::Swap:
+            case ItemStackRequestActionType::Drop:
+            case ItemStackRequestActionType::Destroy:
+            case ItemStackRequestActionType::Consume: {
+                auto& transfer = static_cast<ItemStackRequestActionTransferBase&>(*action);
+                renameSlot(transfer.mSrc.get());
+                if (transfer.mIsDstSerialized) renameSlot(transfer.mDst.get());
+                break;
+            }
+            default: break;
+            }
+        }
+        // Forget the oldest when answers never came (a disconnect): at most kIdMapCap are tracked.
+        if (gAwaiting.insert(clientId).second) gAwaitingOrder.push_back(clientId);
+        while (gAwaitingOrder.size() > kIdMapCap) {
+            gAwaiting.erase(gAwaitingOrder.front());
+            gAwaitingOrder.pop_front();
+        }
+        ids.push_back(clientId);
+        map[std::to_string(callerId)] = clientId;
+    }
+    size_t requestCount = batch->mRequests->size();
+#endif
     player->sendNetworkPacket(packet);
-    gSent += requests.size();
-    if (options().trace) log().info("stack: sent {} request(s) {}", requests.size(), map.dump());
+    gSent += requestCount;
+    if (options().trace) log().info("stack: sent {} request(s) {}", requestCount, map.dump());
     return {
         {"ok",         true                                 },
         {"via",        "raw"                                },
