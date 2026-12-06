@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Isolate child process stdout, stderr, and console handles in `Launcher.Start` so `BeDD.exe launch --json` output is not corrupted and parent pipes close cleanly.
+- Window subclassing now dispatches synthetic messages from the head of the `GWLP_WNDPROC` chain (so mods that subclass the window after Be.D.D., such as ImGui overlays, still observe synthetic input), seeds `gOrigProc` before installing `subclassProc`, and leaves the chain intact in pass-through mode on shutdown when another mod sits ahead of Be.D.D.
+- `Audio.cpp` now hooks `FMOD::System::close` and `FMOD::System::release` to untrack closed or destroyed FMOD systems, preventing stale `master` channel group pointers on later audio toggles.
+- `op: "key"` now validates `vk` (integer `1..254`, non-mouse-button) consistently with manager input forwarding.
 
 ## [0.4.0] - 2026-11-15
 

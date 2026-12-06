@@ -30,11 +30,12 @@ namespace bedd {
 namespace {
 
 // FMOD::System and FMOD::ChannelControl members, called with the object as the first argument.
-using InitFn      = int (*)(void* system, int maxChannels, unsigned flags, void* extra);
-using PlaySoundFn = int (*)(void* system, void* sound, void* group, bool paused, void** channel);
-using MasterFn    = int (*)(void* system, void** group);
-using SetMuteFn   = int (*)(void* control, bool mute);
-using UpdateFn    = int (*)(void* system);
+using InitFn            = int (*)(void* system, int maxChannels, unsigned flags, void* extra);
+using PlaySoundFn       = int (*)(void* system, void* sound, void* group, bool paused, void** channel);
+using MasterFn          = int (*)(void* system, void** group);
+using SetMuteFn         = int (*)(void* control, bool mute);
+using UpdateFn          = int (*)(void* system);
+using SystemLifecycleFn = int (*)(void* system);
 
 constexpr unsigned kInitThreadUnsafe = 0x00100000; // FMOD_INIT_THREAD_UNSAFE
 
@@ -44,12 +45,16 @@ constexpr char kPlaySound[] =
 constexpr char kMaster[]  = "?getMasterChannelGroup@System@FMOD@@QEAA?AW4FMOD_RESULT@@PEAPEAVChannelGroup@2@@Z";
 constexpr char kSetMute[] = "?setMute@ChannelControl@FMOD@@QEAA?AW4FMOD_RESULT@@_N@Z";
 constexpr char kUpdate[]  = "?update@System@FMOD@@QEAA?AW4FMOD_RESULT@@XZ";
+constexpr char kClose[]   = "?close@System@FMOD@@QEAA?AW4FMOD_RESULT@@XZ";
+constexpr char kRelease[] = "?release@System@FMOD@@QEAA?AW4FMOD_RESULT@@XZ";
 
-InitFn      o_init      = nullptr;
-PlaySoundFn o_playSound = nullptr;
-SetMuteFn   o_setMute   = nullptr;
-UpdateFn    o_update    = nullptr;
-MasterFn    gGetMaster  = nullptr;
+std::atomic<InitFn>            o_init{nullptr};
+std::atomic<PlaySoundFn>       o_playSound{nullptr};
+std::atomic<SetMuteFn>         o_setMute{nullptr};
+std::atomic<UpdateFn>          o_update{nullptr};
+std::atomic<SystemLifecycleFn> o_close{nullptr};
+std::atomic<SystemLifecycleFn> o_release{nullptr};
+MasterFn                       gGetMaster = nullptr;
 
 bool              gInstalled = false;
 std::atomic<bool> gAudible{false}; // the manager turned the sound on
@@ -79,8 +84,9 @@ void track(void* system) {
         std::lock_guard lock(gMutex);
         if (findLocked(system)) return;
     }
-    void* master = nullptr;
-    if (!o_setMute || gGetMaster(system, &master) != 0 || !master) return;
+    void* master  = nullptr;
+    auto  setMute = o_setMute.load(std::memory_order_acquire);
+    if (!setMute || gGetMaster(system, &master) != 0 || !master) return;
     bool audible = gAudible.load();
     bool unsafe  = false;
     {
@@ -103,11 +109,13 @@ void track(void* system) {
         audible ? "audible" : "muted",
         unsafe ? " (initialised thread-unsafe)" : ""
     );
-    o_setMute(master, !audible);
+    setMute(master, !audible);
 }
 
 // A switch the system still waits for, done on its own thread (its update or playSound).
 void applyPending(void* system) {
+    auto setMute = o_setMute.load(std::memory_order_acquire);
+    if (!setMute) return;
     void* master   = nullptr;
     bool  gameMute = false;
     bool  audible  = gAudible.load();
@@ -121,33 +129,57 @@ void applyPending(void* system) {
         master     = s->master;
         gameMute   = s->gameMute;
     }
-    o_setMute(master, gameMute || !audible);
+    setMute(master, gameMute || !audible);
 }
 
 int d_init(void* system, int maxChannels, unsigned flags, void* extra) {
+    auto orig = o_init.load(std::memory_order_acquire);
     {
         std::lock_guard lock(gMutex);
         std::erase_if(gInitFlags, [&](auto const& f) { return f.first == system; });
         gInitFlags.emplace_back(system, flags);
     }
-    int rc = o_init(system, maxChannels, flags, extra);
+    if (!orig) return 0;
+    int rc = orig(system, maxChannels, flags, extra);
     if (rc == 0) track(system);
     return rc;
 }
 
 int d_update(void* system) {
+    auto orig = o_update.load(std::memory_order_acquire);
     applyPending(system);
-    return o_update(system);
+    return orig ? orig(system) : 0;
 }
 
 int d_playSound(void* system, void* sound, void* group, bool paused, void** channel) {
+    auto orig = o_playSound.load(std::memory_order_acquire);
     track(system); // a system initialised before the hooks
     applyPending(system);
-    return o_playSound(system, sound, group, paused, channel);
+    return orig ? orig(system, sound, group, paused, channel) : 0;
+}
+
+// Drop a closed or released system before FMOD frees its master channel group.
+void untrack(void* system) {
+    std::lock_guard lock(gMutex);
+    std::erase_if(gSystems, [&](System const& s) { return s.system == system; });
+    std::erase_if(gInitFlags, [&](auto const& f) { return f.first == system; });
+}
+
+int d_close(void* system) {
+    auto orig = o_close.load(std::memory_order_acquire);
+    untrack(system);
+    return orig ? orig(system) : 0;
+}
+
+int d_release(void* system) {
+    auto orig = o_release.load(std::memory_order_acquire);
+    untrack(system);
+    return orig ? orig(system) : 0;
 }
 
 // While silent, the game unmuting a master group (it does when it regains focus) keeps it muted.
 int d_setMute(void* control, bool mute) {
+    auto orig   = o_setMute.load(std::memory_order_acquire);
     bool master = false;
     {
         std::lock_guard lock(gMutex);
@@ -157,20 +189,40 @@ int d_setMute(void* control, bool mute) {
             master     = true;
         }
     }
-    return o_setMute(control, mute || (master && !gAudible.load()));
+    return orig ? orig(control, mute || (master && !gAudible.load())) : 0;
 }
 
 struct FmodHook {
     char const* name;
     void*       detour;
-    void**      original;
-    void*       target = nullptr;
+    void (*setOriginal)(void*);
+    void* target = nullptr;
 };
-std::array<FmodHook, 4> gHooks{
-    FmodHook{kSetMute,   reinterpret_cast<void*>(&d_setMute),   reinterpret_cast<void**>(&o_setMute)  },
-    FmodHook{kInit,      reinterpret_cast<void*>(&d_init),      reinterpret_cast<void**>(&o_init)     },
-    FmodHook{kPlaySound, reinterpret_cast<void*>(&d_playSound), reinterpret_cast<void**>(&o_playSound)},
-    FmodHook{kUpdate,    reinterpret_cast<void*>(&d_update),    reinterpret_cast<void**>(&o_update)   },
+std::array<FmodHook, 6> gHooks{
+    FmodHook{
+             kSetMute,                                                                                         reinterpret_cast<void*>(&d_setMute),
+             [](void* p) { o_setMute.store(reinterpret_cast<SetMuteFn>(p), std::memory_order_release); },
+             },
+    FmodHook{
+             kInit,                                                                                                reinterpret_cast<void*>(&d_init),
+             [](void* p) { o_init.store(reinterpret_cast<InitFn>(p), std::memory_order_release); },
+             },
+    FmodHook{
+             kPlaySound,reinterpret_cast<void*>(&d_playSound),
+             [](void* p) { o_playSound.store(reinterpret_cast<PlaySoundFn>(p), std::memory_order_release); },
+             },
+    FmodHook{
+             kUpdate,                                                                                                              reinterpret_cast<void*>(&d_update),
+             [](void* p) { o_update.store(reinterpret_cast<UpdateFn>(p), std::memory_order_release); },
+             },
+    FmodHook{
+             kClose, reinterpret_cast<void*>(&d_close),
+             [](void* p) { o_close.store(reinterpret_cast<SystemLifecycleFn>(p), std::memory_order_release); },
+             },
+    FmodHook{
+             kRelease,                                                                                          reinterpret_cast<void*>(&d_release),
+             [](void* p) { o_release.store(reinterpret_cast<SystemLifecycleFn>(p), std::memory_order_release); },
+             },
 };
 
 } // namespace
@@ -191,18 +243,14 @@ void installAudioHooks() {
         HookPause pause;
         for (auto& h : gHooks) {
             if (!gGetMaster || !h.target) continue;
-            int rc = ll::memory::hook(
-                h.target,
-                h.detour,
-                reinterpret_cast<ll::memory::FuncPtr*>(h.original),
-                ll::memory::HookPriority::Highest,
-                false
-            );
-            if (rc != 0 || !*h.original) {
-                *h.original = nullptr;
-                h.target    = nullptr;
+            ll::memory::FuncPtr orig = nullptr;
+            int rc = ll::memory::hook(h.target, h.detour, &orig, ll::memory::HookPriority::Highest, false);
+            if (rc != 0 || !orig) {
+                h.setOriginal(nullptr);
+                h.target = nullptr;
                 continue;
             }
+            h.setOriginal(orig);
             ++installed;
         }
     }
@@ -215,23 +263,27 @@ void uninstallAudioHooks() {
     if (!gInstalled) return;
     gInstalled = false;
     // The game stays as it is: it is shutting down, and an unmuted master would let its last sounds out.
-    HookPause pause;
-    for (auto& h : gHooks) {
-        if (!h.target) continue;
-        ll::memory::unhook(h.target, h.detour, false);
-        h.target    = nullptr;
-        *h.original = nullptr;
+    {
+        HookPause pause;
+        for (auto& h : gHooks) {
+            if (!h.target) continue;
+            ll::memory::unhook(h.target, h.detour, false);
+            h.target = nullptr;
+        }
     }
+    for (auto& h : gHooks) h.setOriginal(nullptr);
 }
 
 bool setAudible(bool on) {
-    if (!o_setMute) return false;
-    bool                before = gAudible.exchange(on);
+    auto setMute = o_setMute.load(std::memory_order_acquire);
+    if (!setMute) return false;
+    bool                hasUpdate = o_update.load(std::memory_order_acquire) != nullptr;
+    bool                before    = gAudible.exchange(on);
     std::vector<System> now;
     {
         std::lock_guard lock(gMutex);
         for (auto& s : gSystems) {
-            if (o_update || s.unsafe) {
+            if (hasUpdate || s.unsafe) {
                 s.pending = true; // at its next update (or playSound), on its own thread
                 continue;
             }
@@ -240,7 +292,7 @@ bool setAudible(bool on) {
             now.push_back(s);
         }
     }
-    for (auto const& s : now) o_setMute(s.master, s.gameMute || !on);
+    for (auto const& s : now) setMute(s.master, s.gameMute || !on);
     if (before != on) log().info("the manager turned the game's sound {}", on ? "on (it plays on this PC)" : "off");
     return true;
 }
@@ -249,7 +301,7 @@ bool audible() { return gAudible.load(); }
 
 std::string audioStats() {
     std::lock_guard lock(gMutex);
-    if (!o_setMute) return "not hooked";
+    if (!o_setMute.load(std::memory_order_acquire)) return "not hooked";
     return std::to_string(gSystems.size()) + " FMOD system(s), " + (gAudible.load() ? "audible" : "muted");
 }
 
