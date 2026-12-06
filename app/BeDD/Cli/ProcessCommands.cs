@@ -119,9 +119,23 @@ internal static class ProcessCommands
             targets.Add(TargetForPid(p));
         else if (all)
         {
-            Discovery.List(prune: true);
+            var discovered = Discovery.List(prune: true);
+            var seenPids = new HashSet<int>();
             foreach (var g in Launcher.GamesOf(Paths.Instances, anyUnder: true))
-                targets.Add(new Target(g.Pid, Launcher.InstanceOf(g.Exe)));
+            {
+                if (seenPids.Add(g.Pid))
+                    targets.Add(new Target(g.Pid, Launcher.InstanceOf(g.Exe)));
+            }
+            foreach (var ep in discovered)
+            {
+                if (ep.InstanceDir.Length == 0 &&
+                    IsAndroidEndpoint(ep) &&
+                    Launcher.IsBeDDProcess(ep) &&
+                    seenPids.Add(ep.Pid))
+                {
+                    targets.Add(new Target(ep.Pid, ep.Instance, ep));
+                }
+            }
             if (targets.Count > 0 && !ctx.Bool("yes") && !Confirm(ctx, $"stop {targets.Count} game(s): " +
                     string.Join(", ", targets.Select(t => $"{t.Instance} (pid {t.Pid})")) + "?"))
                 throw new CliError(ExitCode.Declined, "ERR_DECLINED", "not stopped", $"{Dispatcher.ProgramName} stop --all --yes");
@@ -177,17 +191,16 @@ internal static class ProcessCommands
         throw CliError.Conflict("ERR_NOT_BEDD", $"pid {pid} ({exe}) is not a BeDD game", $"{Dispatcher.ProgramName} ps --all");
     }
 
+    private static bool IsAndroidEndpoint(GameEndpoint ep) =>
+        ep.Instance.StartsWith("android-vm:", StringComparison.OrdinalIgnoreCase) ||
+        ep.Instance.StartsWith("android-device:", StringComparison.OrdinalIgnoreCase) ||
+        ep.Instance.StartsWith("android:", StringComparison.OrdinalIgnoreCase);
+
     private static bool TryGracefulAndroidClose(Target target)
     {
         var ep = target.Endpoint;
-        if (ep is null || ep.InstanceDir.Length > 0)
+        if (ep is null || ep.InstanceDir.Length > 0 || !IsAndroidEndpoint(ep))
             return false;
-        if (!ep.Instance.StartsWith("android-vm:", StringComparison.OrdinalIgnoreCase) &&
-            !ep.Instance.StartsWith("android-device:", StringComparison.OrdinalIgnoreCase) &&
-            !ep.Instance.StartsWith("android:", StringComparison.OrdinalIgnoreCase))
-        {
-            return false;
-        }
         try
         {
             SendCloseAsync(ep).GetAwaiter().GetResult();

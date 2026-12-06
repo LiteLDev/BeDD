@@ -873,6 +873,8 @@ public sealed class AndroidVmManager
         return "http://" + trimmed;
     }
 
+    private static readonly Regex GuestProxyHostRegex = new(@"^[A-Za-z0-9._:-]+$", RegexOptions.CultureInvariant);
+
     private void ApplyGuestProxySetting(string serial, string? resolvedProxy)
     {
         try
@@ -885,13 +887,17 @@ public sealed class AndroidVmManager
                 return;
             }
 
-            if (!Uri.TryCreate(resolvedProxy, UriKind.Absolute, out var uri) || uri.Port <= 0)
+            if (!Uri.TryCreate(resolvedProxy, UriKind.Absolute, out var uri) || uri.Port is < 1 or > 65535)
                 return;
-            string guestHost = uri.Host is "127.0.0.1" or "localhost" or "::1" ? "10.0.2.2" : uri.Host;
-            string hostPort = $"{guestHost}:{uri.Port}";
-            _adb.Shell(serial, $"settings put global http_proxy {hostPort}", 8000);
-            _adb.Shell(serial, $"settings put global global_http_proxy_host {guestHost}", 8000);
-            _adb.Shell(serial, $"settings put global global_http_proxy_port {uri.Port}", 8000);
+            string rawHost = uri.Host.Trim('[', ']');
+            string guestHost = rawHost is "127.0.0.1" or "localhost" or "::1" ? "10.0.2.2" : rawHost;
+            if (!GuestProxyHostRegex.IsMatch(guestHost))
+                return;
+            string portText = uri.Port.ToString(CultureInfo.InvariantCulture);
+            string hostPort = $"{guestHost}:{portText}";
+            _adb.Shell(serial, $"settings put global http_proxy {AdbClient.QuotePosixSingle(hostPort)}", 8000);
+            _adb.Shell(serial, $"settings put global global_http_proxy_host {AdbClient.QuotePosixSingle(guestHost)}", 8000);
+            _adb.Shell(serial, $"settings put global global_http_proxy_port {AdbClient.QuotePosixSingle(portText)}", 8000);
         }
         catch (Exception)
         {

@@ -50,28 +50,48 @@ public interface IAdbClient
 
     string GetProp(string serial, string prop)
     {
-        var (exit, stdout, _) = Shell(serial, $"getprop {prop}", 10000);
+        if (string.IsNullOrWhiteSpace(prop))
+            throw new ArgumentException("prop is required", nameof(prop));
+        string key = prop.Trim();
+        if (!AdbClient.IsValidPropKey(key))
+            throw new ArgumentException($"invalid Android property key '{prop}'", nameof(prop));
+        var (exit, stdout, _) = Shell(serial, $"getprop {key}", 10000);
         return exit == 0 ? stdout.Trim() : "";
     }
 
     bool HasPackage(string serial, string packageName)
     {
-        var (exit, stdout, _) = Shell(serial, $"pm path {packageName}", 10000);
+        if (string.IsNullOrWhiteSpace(packageName))
+            throw new ArgumentException("packageName is required", nameof(packageName));
+        string pkg = packageName.Trim();
+        if (!AdbClient.IsValidPackageName(pkg))
+            throw new ArgumentException($"invalid Android package name '{packageName}'", nameof(packageName));
+        var (exit, stdout, _) = Shell(serial, $"pm path {pkg}", 10000);
         return exit == 0 && stdout.Contains("package:", StringComparison.Ordinal);
     }
 
     void StartApp(string serial, string packageName)
     {
-        var (exit, _, stderr) = Shell(serial, $"monkey -p {packageName} -c android.intent.category.LAUNCHER 1", 15000);
+        if (string.IsNullOrWhiteSpace(packageName))
+            throw new ArgumentException("packageName is required", nameof(packageName));
+        string pkg = packageName.Trim();
+        if (!AdbClient.IsValidPackageName(pkg))
+            throw new ArgumentException($"invalid Android package name '{packageName}'", nameof(packageName));
+        var (exit, _, stderr) = Shell(serial, $"monkey -p {pkg} -c android.intent.category.LAUNCHER 1", 15000);
         if (exit != 0)
-            throw new InvalidOperationException($"failed to start '{packageName}': {stderr.Trim()}");
+            throw new InvalidOperationException($"failed to start '{pkg}': {stderr.Trim()}");
     }
 
     void ForceStopApp(string serial, string packageName)
     {
-        var (exit, _, stderr) = Shell(serial, $"am force-stop {packageName}", 15000);
+        if (string.IsNullOrWhiteSpace(packageName))
+            throw new ArgumentException("packageName is required", nameof(packageName));
+        string pkg = packageName.Trim();
+        if (!AdbClient.IsValidPackageName(pkg))
+            throw new ArgumentException($"invalid Android package name '{packageName}'", nameof(packageName));
+        var (exit, _, stderr) = Shell(serial, $"am force-stop {pkg}", 15000);
         if (exit != 0)
-            throw new InvalidOperationException($"failed to force-stop '{packageName}': {stderr.Trim()}");
+            throw new InvalidOperationException($"failed to force-stop '{pkg}': {stderr.Trim()}");
     }
 
     string DumpLogcat(string serial, string tag, int maxLines = 200) => "";
@@ -379,13 +399,28 @@ public sealed class AdbClient : IAdbClient
         }
     }
 
+    private static readonly Regex PackageNameRegex = new(@"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$", RegexOptions.CultureInvariant);
+    private static readonly Regex PropKeyRegex = new(@"^[A-Za-z0-9._-]+$", RegexOptions.CultureInvariant);
+
+    internal static string QuotePosixSingle(string arg) =>
+        "'" + arg.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+
+    internal static bool IsValidPackageName(string? pkg) =>
+        !string.IsNullOrEmpty(pkg) && PackageNameRegex.IsMatch(pkg);
+
+    internal static bool IsValidPropKey(string? prop) =>
+        !string.IsNullOrEmpty(prop) && PropKeyRegex.IsMatch(prop);
+
     public string GetProp(string serial, string prop)
     {
         if (string.IsNullOrWhiteSpace(serial))
             throw new ArgumentException("serial is required", nameof(serial));
         if (string.IsNullOrWhiteSpace(prop))
             throw new ArgumentException("prop is required", nameof(prop));
-        var (exit, stdout, _) = Shell(serial, $"getprop {prop.Trim()}", 10000);
+        string key = prop.Trim();
+        if (!IsValidPropKey(key))
+            throw new ArgumentException($"invalid Android property key '{prop}'", nameof(prop));
+        var (exit, stdout, _) = Shell(serial, $"getprop {QuotePosixSingle(key)}", 10000);
         return exit == 0 ? stdout.Trim() : "";
     }
 
@@ -395,7 +430,10 @@ public sealed class AdbClient : IAdbClient
             throw new ArgumentException("serial is required", nameof(serial));
         if (string.IsNullOrWhiteSpace(packageName))
             throw new ArgumentException("packageName is required", nameof(packageName));
-        var (exit, stdout, _) = Shell(serial, $"pm path {packageName.Trim()}", 10000);
+        string pkg = packageName.Trim();
+        if (!IsValidPackageName(pkg))
+            throw new ArgumentException($"invalid Android package name '{packageName}'", nameof(packageName));
+        var (exit, stdout, _) = Shell(serial, $"pm path {QuotePosixSingle(pkg)}", 10000);
         return exit == 0 && stdout.Contains("package:", StringComparison.Ordinal);
     }
 
@@ -406,7 +444,9 @@ public sealed class AdbClient : IAdbClient
         if (string.IsNullOrWhiteSpace(packageName))
             throw new ArgumentException("packageName is required", nameof(packageName));
         string pkg = packageName.Trim();
-        var (exit, stdout, stderr) = Shell(serial, $"monkey -p {pkg} -c android.intent.category.LAUNCHER 1", 15000);
+        if (!IsValidPackageName(pkg))
+            throw new ArgumentException($"invalid Android package name '{packageName}'", nameof(packageName));
+        var (exit, stdout, stderr) = Shell(serial, $"monkey -p {QuotePosixSingle(pkg)} -c android.intent.category.LAUNCHER 1", 15000);
         if (exit != 0)
             throw CliError.Failure("ERR_ADB_START_APP", $"failed to start '{pkg}' on {serial} (exit {exit}): {FirstNonEmpty(stderr, stdout)}");
     }
@@ -418,7 +458,9 @@ public sealed class AdbClient : IAdbClient
         if (string.IsNullOrWhiteSpace(packageName))
             throw new ArgumentException("packageName is required", nameof(packageName));
         string pkg = packageName.Trim();
-        var (exit, stdout, stderr) = Shell(serial, $"am force-stop {pkg}", 15000);
+        if (!IsValidPackageName(pkg))
+            throw new ArgumentException($"invalid Android package name '{packageName}'", nameof(packageName));
+        var (exit, stdout, stderr) = Shell(serial, $"am force-stop {QuotePosixSingle(pkg)}", 15000);
         if (exit != 0)
             throw CliError.Failure("ERR_ADB_STOP_APP", $"failed to force-stop '{pkg}' on {serial} (exit {exit}): {FirstNonEmpty(stderr, stdout)}");
     }
@@ -471,7 +513,7 @@ public sealed class AdbClient : IAdbClient
             "for p in /sdcard/Android/media/org.levimc.launcher/bedd_run.json " +
             "/data/local/tmp/bedd_run.json " +
             "/sdcard/Android/media/org.levimc.launcher/minecraft/*/mods/*/data/bedd_run.json; " +
-            "do [ -f \"$p\" ] && printf '===BEDD_RUN:%s===\\n' \"$p\" && cat \"$p\" 2>/dev/null && printf '\\n'; done";
+            "do if [ -f \"$p\" ]; then printf '===BEDD_RUN:%s===\\n' \"$p\" && cat \"$p\" 2>/dev/null && printf '\\n'; fi; done; true";
 
         try
         {

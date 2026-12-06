@@ -29,6 +29,7 @@ public static unsafe partial class WicImageDecoder
     private const uint WICDecodeMetadataCacheOnDemand = 0x0;
     private const int WICBitmapDitherTypeNone = 0;
     private const int WICBitmapPaletteTypeCustom = 0;
+    private const int WICBitmapInterpolationModeFant = 3;
 
     // Windows SDK wincodec.h GUIDs.
     private static readonly Guid ClsidWicImagingFactory = new("CACAF262-9370-4615-A13B-9F5539DA4C0A");
@@ -85,11 +86,24 @@ public static unsafe partial class WicImageDecoder
         byte[]? reuseBuffer,
         out byte[] bgra,
         out int width,
-        out int height)
+        out int height) =>
+        TryDecodeBgra(encodedBytes, reuseBuffer, out bgra, out width, out height, out _, out _, maxWidth: 0);
+
+    public static bool TryDecodeBgra(
+        ReadOnlySpan<byte> encodedBytes,
+        byte[]? reuseBuffer,
+        out byte[] bgra,
+        out int width,
+        out int height,
+        out int origWidth,
+        out int origHeight,
+        int maxWidth = 0)
     {
         bgra = [];
         width = 0;
         height = 0;
+        origWidth = 0;
+        origHeight = 0;
 
         if (!OperatingSystem.IsWindows())
             return false;
@@ -105,6 +119,7 @@ public static unsafe partial class WicImageDecoder
         void* decoder = null;
         void* frame = null;
         void* converter = null;
+        void* scaler = null;
 
         // Pin encodedBytes across the entire lifetime of IWICStream (including its Release in finally).
         fixed (byte* srcPtr = encodedBytes)
@@ -138,15 +153,21 @@ public static unsafe partial class WicImageDecoder
                 // IWICBitmapSource::GetSize (slot 3)
                 void** frameVtbl = *(void***)frame;
                 var getSize = (delegate* unmanaged[Stdcall]<void*, uint*, uint*, int>)frameVtbl[3];
-                uint w = 0, h = 0;
-                if (getSize(frame, &w, &h) < 0 || w == 0 || h == 0 || w > MaxDimension || h > MaxDimension)
+                uint srcW = 0, srcH = 0;
+                if (getSize(frame, &srcW, &srcH) < 0 || srcW == 0 || srcH == 0 || srcW > MaxDimension || srcH > MaxDimension)
                     return false;
 
-                long requiredLong = (long)w * h * 4L;
+                bool needScale = maxWidth > 0 && srcW > (uint)maxWidth;
+                uint dstW = needScale ? (uint)maxWidth : srcW;
+                uint dstH = needScale
+                    ? (uint)Math.Max(1, (int)Math.Round((double)srcH * maxWidth / srcW))
+                    : srcH;
+
+                long requiredLong = (long)dstW * dstH * 4L;
                 if (requiredLong <= 0 || requiredLong > int.MaxValue)
                     return false;
                 int requiredBytes = (int)requiredLong;
-                uint stride = w * 4u;
+                uint stride = dstW * 4u;
 
                 // IWICBitmapSource::GetPixelFormat (slot 4)
                 Guid srcFormat = default;
@@ -171,6 +192,22 @@ public static unsafe partial class WicImageDecoder
                     pixelSource = converter;
                 }
 
+                if (needScale)
+                {
+                    // IWICImagingFactory::CreateBitmapScaler (slot 11)
+                    var createScaler = (delegate* unmanaged[Stdcall]<void*, void**, int>)factoryVtbl[11];
+                    if (createScaler(factory, &scaler) < 0 || scaler is null)
+                        return false;
+
+                    // IWICBitmapScaler::Initialize (slot 8: IUnknown 0..2, IWICBitmapSource 3..7, Initialize 8)
+                    void** scalerVtbl = *(void***)scaler;
+                    var initScaler = (delegate* unmanaged[Stdcall]<void*, void*, uint, uint, int, int>)scalerVtbl[8];
+                    if (initScaler(scaler, pixelSource, dstW, dstH, WICBitmapInterpolationModeFant) < 0)
+                        return false;
+
+                    pixelSource = scaler;
+                }
+
                 byte[] dst = reuseBuffer is not null && reuseBuffer.Length >= requiredBytes
                     ? reuseBuffer
                     : new byte[requiredBytes];
@@ -185,12 +222,15 @@ public static unsafe partial class WicImageDecoder
                 }
 
                 bgra = dst;
-                width = (int)w;
-                height = (int)h;
+                width = (int)dstW;
+                height = (int)dstH;
+                origWidth = (int)srcW;
+                origHeight = (int)srcH;
                 return true;
             }
             finally
             {
+                ReleaseCom(scaler);
                 ReleaseCom(converter);
                 ReleaseCom(frame);
                 ReleaseCom(decoder);

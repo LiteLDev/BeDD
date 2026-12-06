@@ -6,6 +6,7 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using BeDD.Cli;
 
 namespace BeDD.Core;
@@ -186,6 +187,48 @@ public static class AndroidModDeploy
                 notice?.Invoke($"release asset {assetName} has no browser_download_url");
                 return null;
             }
+            AndroidSdkInstaller.ValidateDownloadUrl(downloadUrl);
+
+            string? expectedSha256 = null;
+            string? digestField = (string?)chosen["digest"];
+            if (!string.IsNullOrWhiteSpace(digestField))
+            {
+                if (!TryParseSha256Digest(digestField, out expectedSha256))
+                {
+                    notice?.Invoke($"invalid digest '{digestField}' for release asset {assetName}");
+                    return null;
+                }
+            }
+            else
+            {
+                string shaAssetName = assetName + ".sha256";
+                JsonObject? shaAsset = null;
+                foreach (var node in assets)
+                {
+                    if (node is JsonObject obj &&
+                        string.Equals(((string?)obj["name"])?.Trim(), shaAssetName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        shaAsset = obj;
+                        break;
+                    }
+                }
+                if (shaAsset is not null)
+                {
+                    string? shaUrl = (string?)shaAsset["browser_download_url"];
+                    if (string.IsNullOrWhiteSpace(shaUrl))
+                    {
+                        notice?.Invoke($"checksum asset {shaAssetName} has no browser_download_url");
+                        return null;
+                    }
+                    AndroidSdkInstaller.ValidateDownloadUrl(shaUrl);
+                    string? shaText = (fetchJson ?? DefaultFetchJson)(shaUrl);
+                    if (!TryParseSha256FileText(shaText, out expectedSha256))
+                    {
+                        notice?.Invoke($"invalid SHA-256 checksum content from {shaAssetName}");
+                        return null;
+                    }
+                }
+            }
 
             string root = cacheRoot ?? Paths.Root;
             string releasesDir = Path.Combine(root, "cache", "android-mod", "releases");
@@ -200,9 +243,22 @@ public static class AndroidModDeploy
                 return null;
             }
 
+            if (expectedSha256 is not null)
+            {
+                try
+                {
+                    VerifySha256(destPath, expectedSha256);
+                }
+                catch (InvalidDataException)
+                {
+                    try { File.Delete(destPath); } catch (IOException) { }
+                    throw;
+                }
+            }
+
             return ExtractLevipack(destPath, cacheRoot, sourceKind: "release");
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException or JsonException or InvalidOperationException or CliError)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException or InvalidDataException or JsonException or InvalidOperationException or CliError)
         {
             notice?.Invoke($"failed to download Android mod release from {resolvedRepo}: {ex.Message}");
             return null;
@@ -635,14 +691,76 @@ public static class AndroidModDeploy
             yield return baseModDir;
     }
 
-    private static string ResolveRepo(string? repo)
+    private static readonly Regex RepoRegex = new(@"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$", RegexOptions.CultureInvariant);
+
+    internal static string ResolveRepo(string? repo)
     {
+        string candidate;
         if (!string.IsNullOrWhiteSpace(repo))
-            return repo.Trim();
-        string? envRepo = Environment.GetEnvironmentVariable("BEDD_ANDROID_MOD_REPO");
-        if (!string.IsNullOrWhiteSpace(envRepo))
-            return envRepo.Trim();
-        return DefaultReleaseRepo;
+            candidate = repo.Trim();
+        else if (Environment.GetEnvironmentVariable("BEDD_ANDROID_MOD_REPO") is { } envRepo && !string.IsNullOrWhiteSpace(envRepo))
+            candidate = envRepo.Trim();
+        else
+            candidate = DefaultReleaseRepo;
+
+        if (!RepoRegex.IsMatch(candidate) ||
+            candidate.Contains("..", StringComparison.Ordinal) ||
+            candidate.Split('/').Any(s => s is "." or ".."))
+        {
+            throw CliError.Usage($"invalid GitHub repository '{candidate}'; expected 'owner/repo'");
+        }
+        return candidate;
+    }
+
+    internal static bool TryParseSha256Digest(string? digest, out string? hex)
+    {
+        hex = null;
+        if (string.IsNullOrWhiteSpace(digest))
+            return false;
+        string trimmed = digest.Trim();
+        if (!trimmed.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
+            return false;
+        string candidate = trimmed["sha256:".Length..].Trim();
+        if (!IsHex64(candidate))
+            return false;
+        hex = candidate.ToLowerInvariant();
+        return true;
+    }
+
+    internal static bool TryParseSha256FileText(string? content, out string? hex)
+    {
+        hex = null;
+        if (string.IsNullOrWhiteSpace(content))
+            return false;
+        foreach (string rawLine in content.Split('\n'))
+        {
+            string line = rawLine.Trim();
+            if (line.Length < 64)
+                continue;
+            int sep = line.IndexOfAny([' ', '\t']);
+            string token = sep >= 0 ? line[..sep] : line;
+            if (IsHex64(token))
+            {
+                hex = token.ToLowerInvariant();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    internal static void VerifySha256(string filePath, string expectedSha256Hex)
+    {
+        if (string.IsNullOrWhiteSpace(expectedSha256Hex) || !IsHex64(expectedSha256Hex.Trim()))
+            throw new InvalidDataException($"invalid expected SHA-256 digest '{expectedSha256Hex}'");
+        string expected = expectedSha256Hex.Trim();
+        using var fs = File.OpenRead(filePath);
+        byte[] hash = SHA256.HashData(fs);
+        string actual = Convert.ToHexString(hash).ToLowerInvariant();
+        if (!actual.Equals(expected, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidDataException(
+                $"SHA-256 mismatch for '{Path.GetFileName(filePath)}': expected {expected}, got {actual}");
+        }
     }
 
     private static HttpClient CreateHttpClient()
@@ -654,10 +772,14 @@ public static class AndroidModDeploy
     }
 
     private static string? DefaultFetchJson(string url)
-        => SharedHttp.Value.GetStringAsync(url).GetAwaiter().GetResult();
+    {
+        AndroidSdkInstaller.ValidateDownloadUrl(url);
+        return SharedHttp.Value.GetStringAsync(url).GetAwaiter().GetResult();
+    }
 
     private static void DefaultDownloadFile(string url, string destPath)
     {
+        AndroidSdkInstaller.ValidateDownloadUrl(url);
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(destPath))!);
         string tmp = destPath + ".download";
         try

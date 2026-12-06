@@ -96,7 +96,13 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     private const long FocusCacheTtlMs = 3000;
     private const int MaxInputQueueSize = 64;
     private const int MinTapHoldMs = 60;
-    private const long CharDedupWindowMs = 250;
+    internal int CharDedupWindowMs { get; set; } = 250;
+
+    private static readonly string[] BedbooModeOps =
+        ["world", "look", "input", "slot", "action", "button", "settings", "send", "stack", "timescale", "join", "tap"];
+    private static readonly string[] InputModeOps =
+        ["key", "text", "mouse", "raw", "release", "flush", "focus", "window", "screenshot"];
+    private static readonly string[] UiModeBaseOps = ["ui"];
 
     private enum ManagerInputKind
     {
@@ -124,9 +130,11 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     private int _mgrPointerY;
     private bool _mgrHasPointer;
     private bool _mgrPointerDown;
+    private bool _mgrMovedSinceDown;
     private int _mgrDownX;
     private int _mgrDownY;
     private long _mgrDownTimeMs;
+    private bool _mgrShiftDown;
     private int _mgrLastKeyDownVk = -1;
     private long _mgrLastKeyDownTickMs;
 
@@ -258,7 +266,9 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     public Task WaitForShutdownAsync(CancellationToken cancel = default) =>
         _shutdownTcs.Task.WaitAsync(cancel);
 
-    public async Task StopAsync()
+    public Task StopAsync() => StopInternalAsync(proxyOnly: false);
+
+    private async Task StopInternalAsync(bool proxyOnly)
     {
         if (Interlocked.Exchange(ref _stopped, 1) != 0)
             return;
@@ -432,7 +442,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
         RestoreCloakedWindow();
 
-        if (_started)
+        if (_started && !proxyOnly)
         {
             if (!string.IsNullOrWhiteSpace(_options.StopAppOnClose))
             {
@@ -629,8 +639,9 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 int currentRemote = Volatile.Read(ref _effectiveRemotePort);
                 int currentForward = Volatile.Read(ref _forwardedLocalPort);
                 string newToken = string.IsNullOrEmpty(discovered.Token) ? (_options.RemoteToken ?? "") : discovered.Token;
+                bool reusedForward = discovered.Port == currentRemote && currentForward > 0;
 
-                if (discovered.Port != currentRemote || currentForward <= 0)
+                if (!reusedForward)
                 {
                     int newForward = _adb.Forward(Serial, 0, discovered.Port);
                     int oldForward = Interlocked.Exchange(ref _forwardedLocalPort, newForward);
@@ -649,7 +660,43 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                     _discoverySource = discovered.Source;
                 }
 
-                await TryConnectUpstreamLockedAsync(cancel).ConfigureAwait(false);
+                var connected = await TryConnectUpstreamLockedAsync(cancel).ConfigureAwait(false);
+                if (connected is null && reusedForward)
+                {
+                    int staleForward = Interlocked.Exchange(ref _forwardedLocalPort, 0);
+                    if (staleForward > 0)
+                    {
+                        try
+                        {
+                            _adb.RemoveForward(Serial, staleForward);
+                        }
+                        catch (Exception)
+                        {
+                        }
+                        _options.Log?.Invoke(
+                            $"removed stale adb forward tcp:{staleForward} -> tcp:{discovered.Port}; re-establishing");
+                    }
+
+                    int freshForward = _adb.Forward(Serial, 0, discovered.Port);
+                    Volatile.Write(ref _forwardedLocalPort, freshForward);
+                    _options.Log?.Invoke(
+                        $"re-established adb forward tcp:{freshForward} -> tcp:{discovered.Port}");
+                    var retryConnected = await TryConnectUpstreamLockedAsync(cancel).ConfigureAwait(false);
+                    if (retryConnected is null)
+                    {
+                        int failedForward = Interlocked.Exchange(ref _forwardedLocalPort, 0);
+                        if (failedForward > 0)
+                        {
+                            try
+                            {
+                                _adb.RemoveForward(Serial, failedForward);
+                            }
+                            catch (Exception)
+                            {
+                            }
+                        }
+                    }
+                }
             }
             catch (OperationCanceledException)
             {
@@ -1188,7 +1235,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 {
                     try
                     {
-                        var (reply, triggerClose) = await DispatchOpAsync(req, ws, clientToken).ConfigureAwait(false);
+                        var (reply, triggerClose, closeProxyOnly) = await DispatchOpAsync(req, ws, clientToken).ConfigureAwait(false);
                         if (req["id"] is { } idNode)
                             reply["id"] = idNode.DeepClone();
 
@@ -1207,7 +1254,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                         if (triggerClose)
                         {
                             try { clientCts.Cancel(); } catch (ObjectDisposedException) { }
-                            _ = Task.Run(ShutdownAfterCloseAsync);
+                            _ = Task.Run(() => ShutdownAfterCloseAsync(closeProxyOnly));
                         }
                     }
                     catch (Exception e) when (e is WebSocketException or IOException or OperationCanceledException or ObjectDisposedException)
@@ -1268,6 +1315,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                     cancelX = _mgrPointerX;
                     cancelY = _mgrPointerY;
                     _mgrPointerDown = false;
+                    _mgrMovedSinceDown = false;
+                    _mgrShiftDown = false;
                     _heldKeys.Clear();
                     _mgrLastKeyDownVk = -1;
                     restoreManager = true;
@@ -1287,9 +1336,9 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         }
     }
 
-    private async Task ShutdownAfterCloseAsync()
+    private async Task ShutdownAfterCloseAsync(bool proxyOnly = false)
     {
-        if (IsHybrid && _upstream is { IsOpen: true } up)
+        if (!proxyOnly && IsHybrid && _upstream is { IsOpen: true } up)
         {
             try
             {
@@ -1299,7 +1348,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             {
             }
         }
-        await StopAsync().ConfigureAwait(false);
+        await StopInternalAsync(proxyOnly).ConfigureAwait(false);
     }
 
     private async Task<bool> HandshakeAsync(NetworkStream stream, CancellationToken cancel)
@@ -1485,45 +1534,51 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         return ba.Length == bb.Length && CryptographicOperations.FixedTimeEquals(ba, bb);
     }
 
-    private async Task<(JsonObject Reply, bool TriggerClose)> DispatchOpAsync(JsonObject req, WebSocket? callerWs, CancellationToken cancel)
+    private async Task<(JsonObject Reply, bool TriggerClose, bool CloseProxyOnly)> DispatchOpAsync(JsonObject req, WebSocket? callerWs, CancellationToken cancel)
     {
         string op = ((string?)req["op"] ?? "").Trim().ToLowerInvariant();
         try
         {
             if (op == "close")
-                return (new JsonObject { ["ok"] = true }, true);
+            {
+                bool proxyOnly = TryGetBool(req, "proxyOnly", out bool po) && po;
+                var closeReply = new JsonObject { ["ok"] = true };
+                if (proxyOnly)
+                    closeReply["proxyOnly"] = true;
+                return (closeReply, true, proxyOnly);
+            }
 
             // Local and hybrid-aware Bucket B PC-parity ops, plus explicit Bucket C Wave 1, Wave 2A & Wave 2B Hybrid-only ops.
             switch (op)
             {
                 case "ping":
-                    return (await HandlePingAsync(req, cancel).ConfigureAwait(false), false);
+                    return (await HandlePingAsync(req, cancel).ConfigureAwait(false), false, false);
                 case "state":
-                    return (await HandleStateAsync(req, cancel).ConfigureAwait(false), false);
+                    return (await HandleStateAsync(req, cancel).ConfigureAwait(false), false, false);
                 case "screenshot":
-                    return (await HandleScreenshotAsync(req, cancel).ConfigureAwait(false), false);
+                    return (await HandleScreenshotAsync(req, cancel).ConfigureAwait(false), false, false);
                 case "mouse":
-                    return (HandleMouse(req), false);
+                    return (HandleMouse(req), false, false);
                 case "key":
-                    return (HandleKey(req), false);
+                    return (HandleKey(req), false, false);
                 case "text":
-                    return (HandleText(req), false);
+                    return (HandleText(req), false, false);
                 case "raw":
-                    return (HandleRaw(req), false);
+                    return (HandleRaw(req), false, false);
                 case "release":
-                    return (await HandleReleaseAsync(req, cancel).ConfigureAwait(false), false);
+                    return (await HandleReleaseAsync(req, cancel).ConfigureAwait(false), false, false);
                 case "flush":
-                    return (await HandleFlushAsync(req, cancel).ConfigureAwait(false), false);
+                    return (await HandleFlushAsync(req, cancel).ConfigureAwait(false), false, false);
                 case "focus":
-                    return (HandleFocus(req), false);
+                    return (HandleFocus(req), false, false);
                 case "window":
-                    return (await HandleWindowAsync(req, cancel).ConfigureAwait(false), false);
+                    return (await HandleWindowAsync(req, cancel).ConfigureAwait(false), false, false);
                 case "manager":
-                    return (await HandleManagerAsync(req, callerWs, cancel).ConfigureAwait(false), false);
+                    return (await HandleManagerAsync(req, callerWs, cancel).ConfigureAwait(false), false, false);
                 case "oreui":
-                    return (await HandleOreUiAsync(req, cancel).ConfigureAwait(false), false);
+                    return (await HandleOreUiAsync(req, cancel).ConfigureAwait(false), false, false);
                 case "ui":
-                    return (await HandleUiAsync(req, cancel).ConfigureAwait(false), false);
+                    return (await HandleUiAsync(req, cancel).ConfigureAwait(false), false, false);
                 case "symbols":
                 case "world":
                 case "slot":
@@ -1536,11 +1591,11 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 case "button":
                 case "send":
                 case "stack":
-                    return (await HandleHybridOnlyOpAsync(op, req, cancel).ConfigureAwait(false), false);
+                    return (await HandleHybridOnlyOpAsync(op, req, cancel).ConfigureAwait(false), false, false);
                 case "tap":
-                    return (await HandleTapAsync(req, callerWs, cancel).ConfigureAwait(false), false);
+                    return (await HandleTapAsync(req, callerWs, cancel).ConfigureAwait(false), false, false);
                 case "stream":
-                    return (await HandleStreamAsync(req, callerWs, cancel).ConfigureAwait(false), false);
+                    return (await HandleStreamAsync(req, callerWs, cancel).ConfigureAwait(false), false, false);
             }
 
             // Hybrid mode: forward remaining non-ADB ops (e.g. custom mod ops) to Android native BeDD WS server.
@@ -1548,16 +1603,16 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             {
                 var forwarded = await TryForwardUpstreamAsync(req, cancel).ConfigureAwait(false);
                 if (forwarded is not null)
-                    return (forwarded, false);
+                    return (forwarded, false, false);
 
-                return (Error("upstream_unavailable", "Android upstream BeDD server is not connected"), false);
+                return (Error("upstream_unavailable", "Android upstream BeDD server is not connected"), false, false);
             }
 
-            return (Error("unknown_op", $"unknown op '{op}'"), false);
+            return (Error("unknown_op", $"unknown op '{op}'"), false, false);
         }
         catch (Exception e)
         {
-            return (Error("adb_error", e.Message), false);
+            return (Error("adb_error", e.Message), false, false);
         }
     }
 
@@ -1718,7 +1773,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             lock (_stateLock)
             {
                 if (_cachedScreenWidth > 0 && _cachedScreenHeight > 0 &&
-                    (_cachedScreenFromNative ||
+                    ((_cachedScreenFromNative && UpstreamConnected) ||
                      (_cachedScreenTickMs > 0 && (now - _cachedScreenTickMs) < NonNativeScreenCacheTtlMs)))
                 {
                     return (_cachedScreenWidth, _cachedScreenHeight);
@@ -1732,9 +1787,10 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             {
                 lock (_stateLock)
                 {
-                    // Never let a non-refresh ADB fallback overwrite a native-authoritative size.
+                    // Never let a non-refresh ADB fallback overwrite a native-authoritative size while upstream is connected.
                     bool keepNative = !refresh &&
                         _cachedScreenFromNative &&
+                        UpstreamConnected &&
                         _cachedScreenWidth > 0 &&
                         _cachedScreenHeight > 0;
                     if (!keepNative)
@@ -2156,6 +2212,79 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         return statusReply;
     }
 
+    private static JsonArray CreateStringArray(IEnumerable<string> items)
+    {
+        var arr = new JsonArray();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string item in items)
+        {
+            if (!string.IsNullOrWhiteSpace(item) && seen.Add(item))
+                arr.Add((JsonNode)JsonValue.Create(item));
+        }
+        return arr;
+    }
+
+    private static List<string> ReadStringArray(JsonNode? node)
+    {
+        var list = new List<string>();
+        if (node is not JsonArray arr)
+            return list;
+        foreach (var item in arr)
+        {
+            if (item is JsonValue v && v.TryGetValue(out string? s) && !string.IsNullOrWhiteSpace(s))
+                list.Add(s);
+        }
+        return list;
+    }
+
+    private static JsonObject NormalizePingModes(JsonObject? upstreamModes)
+    {
+        var bedbooOps = new List<string>();
+        if (upstreamModes?["bedboo"] is JsonArray upstreamBedboo)
+        {
+            bedbooOps.AddRange(ReadStringArray(upstreamBedboo));
+        }
+        else if (upstreamModes?["bedboo"] is JsonValue bv && bv.TryGetValue(out bool hasBedboo) && hasBedboo)
+        {
+            bedbooOps.AddRange(BedbooModeOps);
+        }
+
+        var inputOps = new List<string>();
+        if (upstreamModes?["input"] is JsonArray upstreamInput)
+            inputOps.AddRange(ReadStringArray(upstreamInput));
+        inputOps.AddRange(InputModeOps);
+
+        var uiOps = new List<string>();
+        bool hadUpstreamUiArray = upstreamModes?["ui"] is JsonArray;
+        if (upstreamModes?["ui"] is JsonArray upstreamUi)
+            uiOps.AddRange(ReadStringArray(upstreamUi));
+        uiOps.AddRange(UiModeBaseOps);
+
+        if (upstreamModes?["oreui"] is JsonArray upstreamOreUi)
+        {
+            var oreList = ReadStringArray(upstreamOreUi);
+            uiOps.AddRange(oreList);
+            if (oreList.Count > 0)
+                uiOps.Add("oreui");
+        }
+        else if (upstreamModes?["oreui"] is JsonValue ov && ov.TryGetValue(out bool hasOreUi) && hasOreUi)
+        {
+            uiOps.Add("oreui");
+        }
+        else if (!hadUpstreamUiArray && upstreamModes?["ui"] is JsonValue uiv && uiv.TryGetValue(out bool _) &&
+                 upstreamModes["oreui"] is null)
+        {
+            // Keep base ["ui"] unless upstream explicitly enabled oreui.
+        }
+
+        return new JsonObject
+        {
+            ["bedboo"] = CreateStringArray(bedbooOps),
+            ["input"] = CreateStringArray(inputOps),
+            ["ui"] = CreateStringArray(uiOps),
+        };
+    }
+
     private async Task<JsonObject> HandlePingAsync(JsonObject req, CancellationToken cancel)
     {
         if (IsHybrid)
@@ -2165,23 +2294,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             {
                 forwarded["platform"] ??= "android";
                 EnrichBridgeMetadata(forwarded, upstreamConnected: true);
-                if (forwarded["modes"] is JsonObject modes)
-                {
-                    modes["ui"] ??= true;
-                    modes["input"] ??= true;
-                    modes["bedboo"] ??= false;
-                    modes["oreui"] ??= false;
-                }
-                else
-                {
-                    forwarded["modes"] = new JsonObject
-                    {
-                        ["bedboo"] = false,
-                        ["oreui"] = false,
-                        ["ui"] = true,
-                        ["input"] = true,
-                    };
-                }
+                forwarded["modes"] = NormalizePingModes(forwarded["modes"] as JsonObject);
                 EnsureClientSize(forwarded);
                 return forwarded;
             }
@@ -2203,10 +2316,9 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             ["defaultMode"] = "input",
             ["modes"] = new JsonObject
             {
-                ["bedboo"] = false,
-                ["oreui"] = false,
-                ["ui"] = true,
-                ["input"] = true,
+                ["bedboo"] = new JsonArray(),
+                ["input"] = CreateStringArray(InputModeOps),
+                ["ui"] = CreateStringArray(UiModeBaseOps),
             },
             ["client"] = new JsonObject
             {
@@ -3129,10 +3241,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         int vpHInt = Math.Max(1, (int)Math.Round(vpH));
 
         if (screenW <= 0 || screenH <= 0)
-        {
-            CacheScreenSize(vpWInt, vpHInt, fromNative: true);
             return (1.0, 1.0, vpWInt, vpHInt);
-        }
 
         if (IsOrientationMismatch(vpW, vpH, screenW, screenH))
         {
@@ -3154,17 +3263,22 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
                 if (vpWInt == orientedW && vpHInt == orientedH)
                 {
-                    CacheScreenSize(orientedW, orientedH, fromNative: true);
+                    CacheScreenSize(orientedW, orientedH, fromNative: UpstreamConnected);
                     return (1.0, 1.0, orientedW, orientedH);
                 }
 
-                if (minScale >= 0.99 && maxScale / minScale <= 1.15)
+                if (minScale > 0 && maxScale / minScale <= 1.15)
                 {
-                    CacheScreenSize(orientedW, orientedH, fromNative: true);
+                    CacheScreenSize(orientedW, orientedH, fromNative: UpstreamConnected);
                     return (orientedSx, orientedSy, orientedW, orientedH);
                 }
 
-                CacheScreenSize(vpWInt, vpHInt, fromNative: true);
+                if (vpW > orientedW || vpH > orientedH)
+                {
+                    CacheScreenSize(orientedW, orientedH, fromNative: UpstreamConnected);
+                    return (orientedSx, orientedSy, orientedW, orientedH);
+                }
+
                 return (1.0, 1.0, vpWInt, vpHInt);
             }
         }
@@ -4533,13 +4647,28 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     private async Task<JsonObject> HandleReleaseAsync(JsonObject req, CancellationToken cancel)
     {
         string[] released;
+        bool wasPointerDown;
+        int cancelX;
+        int cancelY;
         lock (_stateLock)
         {
             released = [.. _heldKeys];
             _heldKeys.Clear();
             _hasDown = false;
+            wasPointerDown = _mgrPointerDown;
+            cancelX = _mgrPointerX;
+            cancelY = _mgrPointerY;
+            _mgrPointerDown = false;
+            _mgrMovedSinceDown = false;
+            _mgrShiftDown = false;
+            _mgrLastKeyDownVk = -1;
         }
         Array.Sort(released, StringComparer.Ordinal);
+        if (wasPointerDown && TryGetActiveMotionSession())
+        {
+            ClampToDisplay(ref cancelX, ref cancelY);
+            EnqueueInputAction(new ManagerInputAction(ManagerInputKind.TouchCancel, cancelX, cancelY));
+        }
 
         if (IsHybrid && UpstreamConnected)
         {
@@ -4713,6 +4842,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                         cancelX = _mgrPointerX;
                         cancelY = _mgrPointerY;
                         _mgrPointerDown = false;
+                        _mgrMovedSinceDown = false;
+                        _mgrShiftDown = false;
                         _heldKeys.Clear();
                         _mgrLastKeyDownVk = -1;
                     }
@@ -4772,6 +4903,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                     cancelX = _mgrPointerX;
                     cancelY = _mgrPointerY;
                     _mgrPointerDown = false;
+                    _mgrMovedSinceDown = false;
+                    _mgrShiftDown = false;
                     _heldKeys.Clear();
                     _mgrLastKeyDownVk = -1;
                 }
@@ -4824,7 +4957,14 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 {
                     try
                     {
-                        await TryForwardUpstreamAsync(req, cancel).ConfigureAwait(false);
+                        var normalizedReq = new JsonObject
+                        {
+                            ["op"] = "manager",
+                            ["action"] = "audio",
+                            ["on"] = !muted,
+                            ["muted"] = muted,
+                        };
+                        await TryForwardUpstreamAsync(normalizedReq, cancel).ConfigureAwait(false);
                     }
                     catch (Exception)
                     {
@@ -4845,6 +4985,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                     ["ok"] = true,
                     ["attached"] = IsManagerAttached(),
                     ["audioMuted"] = muted,
+                    ["muted"] = muted,
                     ["audio"] = !muted,
                 };
             }
@@ -4949,8 +5090,20 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             if (_inputSession is null)
                 return false;
 
-            if (action.Kind is ManagerInputKind.TouchUp or ManagerInputKind.TouchCancel)
+            if (action.Kind == ManagerInputKind.TouchUp)
+            {
+                if (_hasPendingTouchMove)
+                {
+                    _hasPendingTouchMove = false;
+                    while (_inputQueue.Count >= MaxInputQueueSize)
+                        _inputQueue.Dequeue();
+                    _inputQueue.Enqueue(new ManagerInputAction(ManagerInputKind.TouchMove, _pendingTouchMoveX, _pendingTouchMoveY));
+                }
+            }
+            else if (action.Kind == ManagerInputKind.TouchCancel)
+            {
                 _hasPendingTouchMove = false;
+            }
 
             while (_inputQueue.Count >= MaxInputQueueSize)
                 _inputQueue.Dequeue();
@@ -5172,7 +5325,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         lock (_stateLock)
         {
             if (_cachedScreenWidth > 0 && _cachedScreenHeight > 0 &&
-                (_cachedScreenFromNative ||
+                ((_cachedScreenFromNative && UpstreamConnected) ||
                  (_cachedScreenTickMs > 0 && (now - _cachedScreenTickMs) < NonNativeScreenCacheTtlMs)))
             {
                 return (_cachedScreenWidth, _cachedScreenHeight);
@@ -5228,7 +5381,14 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                         {
                             ClampToDisplay(ref x, ref y);
                             if (EnqueueTouchMove(x, y))
+                            {
+                                lock (_stateLock)
+                                {
+                                    if (_mgrPointerDown)
+                                        _mgrMovedSinceDown = true;
+                                }
                                 dispatched++;
+                            }
                         }
                     }
                     break;
@@ -5319,6 +5479,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                         px = _mgrPointerX;
                         py = _mgrPointerY;
                         _mgrPointerDown = false;
+                        _mgrMovedSinceDown = false;
+                        _mgrShiftDown = false;
                         _heldKeys.Clear();
                         _mgrLastKeyDownVk = -1;
                     }
@@ -5376,6 +5538,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             _mgrDownY = downY;
             _mgrDownTimeMs = Environment.TickCount64;
             _mgrPointerDown = true;
+            _mgrMovedSinceDown = false;
         }
 
         if (session is { SupportsMotionEvent: true })
@@ -5392,6 +5555,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         bool hasY = TryGetCoord(ev, "y", out int y);
         int downX, downY, upX, upY;
         long downTimeMs;
+        bool movedSinceDown;
         lock (_stateLock)
         {
             if (hasX && hasY)
@@ -5403,6 +5567,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             if (!_mgrPointerDown)
                 return false;
             _mgrPointerDown = false;
+            movedSinceDown = _mgrMovedSinceDown;
+            _mgrMovedSinceDown = false;
             downX = _mgrDownX;
             downY = _mgrDownY;
             upX = _mgrPointerX;
@@ -5414,7 +5580,11 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         ClampToDisplay(ref upX, ref upY);
 
         if (session is { SupportsMotionEvent: true })
+        {
+            if (!movedSinceDown && (upX != downX || upY != downY))
+                EnqueueInputAction(new ManagerInputAction(ManagerInputKind.TouchMove, upX, upY));
             return EnqueueInputAction(new ManagerInputAction(ManagerInputKind.TouchUp, upX, upY));
+        }
 
         double dist = double.Hypot(upX - downX, upY - downY);
         if (dist <= 12.0)
@@ -5526,8 +5696,22 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         int matchedVk = -1;
         if (ev["vk"] is JsonValue vkv && TryIntValue(vkv, out int vk))
         {
-            if (vk is 0x10 or 0x11 or 0x12 or 0xA0 or 0xA1 or 0xA2 or 0xA3 or 0xA4 or 0xA5)
+            if (vk is 0x10 or 0xA0 or 0xA1)
+            {
+                lock (_stateLock)
+                    _mgrShiftDown = true;
                 return false;
+            }
+            if (vk is 0x11 or 0x12 or 0xA2 or 0xA3 or 0xA4 or 0xA5)
+                return false;
+            if (vk is (>= 0x30 and <= 0x39) or (>= 0x41 and <= 0x5A))
+            {
+                bool shiftDown;
+                lock (_stateLock)
+                    shiftDown = _mgrShiftDown;
+                if (shiftDown)
+                    return false;
+            }
             if (isRepeat && !IsRepeatableNavigationOrEditVk(vk))
             {
                 if (TryMapVkToAndroidKeyCode(vk, out _))
@@ -5578,6 +5762,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         string? label = hasKeycode ? ResolveKeyLabel(ev, keycode) : null;
         lock (_stateLock)
         {
+            if (vk is 0x10 or 0xA0 or 0xA1)
+                _mgrShiftDown = false;
             if (label is not null)
                 _heldKeys.Remove(label);
             if (vk >= 0 && vk == _mgrLastKeyDownVk)

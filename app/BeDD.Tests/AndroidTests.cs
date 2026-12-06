@@ -1719,10 +1719,16 @@ public sealed class AndroidTests : IDisposable
 
         var ping = await client.CallAsync("ping", Wait, ct);
         Assert.True(GameClient.IsOk(ping));
-        Assert.False((bool?)ping["modes"]?["bedboo"]);
-        Assert.False((bool?)ping["modes"]?["oreui"]);
-        Assert.True((bool?)ping["modes"]?["ui"]);
-        Assert.True((bool?)ping["modes"]?["input"]);
+        var modes = Assert.IsType<JsonObject>(ping["modes"]);
+        var bedbooModes = Assert.IsType<JsonArray>(modes["bedboo"]);
+        var inputModes = Assert.IsType<JsonArray>(modes["input"]);
+        var uiModes = Assert.IsType<JsonArray>(modes["ui"]);
+        Assert.Empty(bedbooModes);
+        Assert.Contains(inputModes, n => (string?)n == "key");
+        Assert.Contains(inputModes, n => (string?)n == "mouse");
+        Assert.Contains(uiModes, n => (string?)n == "ui");
+        Assert.DoesNotContain(uiModes, n => (string?)n == "oreui");
+        Assert.Null(modes["oreui"]);
 
         foreach (string op in new[] { "world", "slot", "look", "timescale", "join" })
         {
@@ -1807,13 +1813,21 @@ public sealed class AndroidTests : IDisposable
         await server.StartAsync(ct);
         await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
 
-        // ping propagates upstream modes (bedboo, oreui) and ops cleanly.
+        // ping propagates upstream modes (normalized to op-name string arrays) and ops cleanly.
         var ping = await client.CallAsync("ping", Wait, ct);
         Assert.True(GameClient.IsOk(ping));
-        Assert.True((bool?)ping["modes"]?["bedboo"]);
-        Assert.True((bool?)ping["modes"]?["oreui"]);
-        Assert.True((bool?)ping["modes"]?["ui"]);
-        Assert.True((bool?)ping["modes"]?["input"]);
+        var modes = Assert.IsType<JsonObject>(ping["modes"]);
+        var bedbooModes = Assert.IsType<JsonArray>(modes["bedboo"]);
+        var inputModes = Assert.IsType<JsonArray>(modes["input"]);
+        var uiModes = Assert.IsType<JsonArray>(modes["ui"]);
+        Assert.Contains(bedbooModes, n => (string?)n == "world");
+        Assert.Contains(bedbooModes, n => (string?)n == "timescale");
+        Assert.Contains(bedbooModes, n => (string?)n == "join");
+        Assert.Contains(inputModes, n => (string?)n == "key");
+        Assert.Contains(inputModes, n => (string?)n == "mouse");
+        Assert.Contains(uiModes, n => (string?)n == "ui");
+        Assert.Contains(uiModes, n => (string?)n == "oreui");
+        Assert.Null(modes["oreui"]);
         var ops = Assert.IsType<JsonArray>(ping["ops"]);
         Assert.Contains(ops, n => (string?)n == "world");
         Assert.Contains(ops, n => (string?)n == "timescale");
@@ -4953,6 +4967,7 @@ public sealed class AndroidTests : IDisposable
             RunDir = _dir,
             Adb = adb,
         });
+        server.CharDedupWindowMs = 2000;
         await server.StartAsync(ct);
         await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
 
@@ -4993,14 +5008,22 @@ public sealed class AndroidTests : IDisposable
     [Fact]
     public void AndroidCommandsIsAndroidProxyForSerialMatchesDeviceAndVmOnly()
     {
-        Assert.True(AndroidCommands.IsAndroidProxyForSerial("android-device:3B6F4DE910B8JMPA", "3B6F4DE910B8JMPA"));
+        Assert.True(AndroidCommands.IsAndroidProxyForSerial("android-device:TESTDEV000123456", "TESTDEV000123456"));
+        Assert.True(AndroidCommands.IsAndroidProxyForSerial("android-device:myphone@TESTDEV000123456", "TESTDEV000123456"));
         Assert.True(AndroidCommands.IsAndroidProxyForSerial("android-vm:emulator-5554", "emulator-5554"));
-        Assert.True(AndroidCommands.IsAndroidProxyForSerial("ANDROID-DEVICE:3B6F4DE910B8JMPA", "3b6f4de910b8jmpa"));
+        Assert.True(AndroidCommands.IsAndroidProxyForSerial("android-vm:bedd-api35@emulator-5554", "emulator-5554"));
+        Assert.True(AndroidCommands.IsAndroidProxyForSerial("ANDROID-DEVICE:TESTDEV000123456", "testdev000123456"));
+        Assert.True(AndroidCommands.IsAndroidProxyForSerial("ANDROID-VM:bedd-api35@EMULATOR-5554", "emulator-5554"));
 
-        Assert.False(AndroidCommands.IsAndroidProxyForSerial("android-device:OTHER", "3B6F4DE910B8JMPA"));
+        Assert.False(AndroidCommands.IsAndroidProxyForSerial("android-device:OTHER", "TESTDEV000123456"));
+        Assert.False(AndroidCommands.IsAndroidProxyForSerial("android-device:myphone@OTHER", "TESTDEV000123456"));
         Assert.False(AndroidCommands.IsAndroidProxyForSerial("android-vm:emulator-5556", "emulator-5554"));
+        Assert.False(AndroidCommands.IsAndroidProxyForSerial("android-vm:bedd-api35@emulator-5556", "emulator-5554"));
+        Assert.False(AndroidCommands.IsAndroidProxyForSerial("android-vm:@emulator-5554", "emulator-5554"));
+        Assert.False(AndroidCommands.IsAndroidProxyForSerial("android-device:   @TESTDEV000123456", "TESTDEV000123456"));
         Assert.False(AndroidCommands.IsAndroidProxyForSerial("base-1", "emulator-5554"));
-        Assert.False(AndroidCommands.IsAndroidProxyForSerial("1.26.20", "3B6F4DE910B8JMPA"));
+        Assert.False(AndroidCommands.IsAndroidProxyForSerial("1.26.20", "TESTDEV000123456"));
+        Assert.False(AndroidCommands.IsAndroidProxyForSerial("pc:emulator-5554", "emulator-5554"));
         Assert.False(AndroidCommands.IsAndroidProxyForSerial(null, "emulator-5554"));
         Assert.False(AndroidCommands.IsAndroidProxyForSerial("", "emulator-5554"));
         Assert.False(AndroidCommands.IsAndroidProxyForSerial("   ", "emulator-5554"));
@@ -5345,8 +5368,11 @@ public sealed class AndroidTests : IDisposable
         Assert.Equal(2780, (int?)earlyPing["client"]?["height"]);
 
         // Activity rotates to landscape 2780x1264; after TTL expires, relative mouse refreshes automatically.
+        long afterPingTick = Environment.TickCount64;
         currentDisplay = (2780, 1264);
-        await Task.Delay(40, ct);
+        await Task.Delay(100, ct);
+        while (Environment.TickCount64 - afterPingTick <= server.NonNativeScreenCacheTtlMs + 20)
+            await Task.Delay(25, ct);
 
         var relClick = await client.CallAsync(new JsonObject
         {
@@ -5359,5 +5385,522 @@ public sealed class AndroidTests : IDisposable
         Assert.Equal(1390, (int?)relClick["x"]);
         Assert.Equal(632, (int?)relClick["y"]);
         Assert.Contains("input swipe 1390 632 1390 632 120", adb.ShellCommands);
+    }
+
+    [Fact]
+    public async Task ProxyServerCloseProxyOnlyDoesNotForwardCloseToUpstream()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        int upstreamCloseCalls = 0;
+
+        await using var upstream = new FakeGameServer(req =>
+        {
+            string op = (string?)req["op"] ?? "";
+            if (op == "close")
+            {
+                Interlocked.Increment(ref upstreamCloseCalls);
+                return new JsonObject { ["ok"] = true };
+            }
+            if (op == "ping")
+            {
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["protocol"] = 2,
+                    ["kind"] = "client",
+                    ["client"] = new JsonObject { ["width"] = 1280, ["height"] = 720 },
+                };
+            }
+            return new JsonObject { ["ok"] = true };
+        });
+
+        // 1) proxyOnly: true shuts down the proxy WITHOUT forwarding close to upstream.
+        {
+            var adb = new MockAdbClient { ForwardReturnPort = upstream.Port };
+            await using var server = new AndroidProxyServer(new AndroidProxyOptions
+            {
+                Serial = "emulator-5554",
+                RemotePort = 19135,
+                RemoteToken = upstream.Token,
+                RunDir = _dir,
+                Adb = adb,
+            });
+            await server.StartAsync(ct);
+            await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+
+            var ping = await client.CallAsync("ping", Wait, ct);
+            Assert.True(GameClient.IsOk(ping));
+            Assert.True(server.UpstreamConnected);
+
+            var closeReply = await client.CallAsync(new JsonObject
+            {
+                ["op"] = "close",
+                ["proxyOnly"] = true,
+            }, Wait, ct);
+            Assert.True(GameClient.IsOk(closeReply));
+            Assert.True((bool?)closeReply["proxyOnly"]);
+
+            await server.WaitForShutdownAsync(ct);
+            Assert.Equal(0, Volatile.Read(ref upstreamCloseCalls));
+        }
+
+        // 2) Standard op: "close" (without proxyOnly) still forwards close to upstream.
+        {
+            var adb = new MockAdbClient { ForwardReturnPort = upstream.Port };
+            await using var server = new AndroidProxyServer(new AndroidProxyOptions
+            {
+                Serial = "emulator-5554",
+                RemotePort = 19135,
+                RemoteToken = upstream.Token,
+                RunDir = _dir,
+                Adb = adb,
+            });
+            await server.StartAsync(ct);
+            await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+
+            var ping = await client.CallAsync("ping", Wait, ct);
+            Assert.True(GameClient.IsOk(ping));
+            Assert.True(server.UpstreamConnected);
+
+            var closeReply = await client.CallAsync(new JsonObject { ["op"] = "close" }, Wait, ct);
+            Assert.True(GameClient.IsOk(closeReply));
+
+            await server.WaitForShutdownAsync(ct);
+            Assert.Equal(1, Volatile.Read(ref upstreamCloseCalls));
+        }
+    }
+
+    [Fact]
+    public async Task ProxyServerManagerAudioForwardsBothOnAndMutedToUpstream()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var audioReqs = new List<JsonObject>();
+        var gate = new object();
+
+        await using var upstream = new FakeGameServer(req =>
+        {
+            string op = (string?)req["op"] ?? "";
+            if (op == "manager" && (string?)req["action"] == "audio")
+            {
+                lock (gate)
+                    audioReqs.Add((JsonObject)req.DeepClone());
+                return new JsonObject { ["ok"] = true };
+            }
+            if (op == "ping")
+            {
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["protocol"] = 2,
+                    ["kind"] = "client",
+                    ["client"] = new JsonObject { ["width"] = 1280, ["height"] = 720 },
+                };
+            }
+            return new JsonObject { ["ok"] = true };
+        });
+
+        var adb = new MockAdbClient { ForwardReturnPort = upstream.Port };
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554",
+            RemotePort = 19135,
+            RemoteToken = upstream.Token,
+            RunDir = _dir,
+            Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+
+        var ping = await client.CallAsync("ping", Wait, ct);
+        Assert.True(GameClient.IsOk(ping));
+        Assert.True(server.UpstreamConnected);
+
+        var unmuteReply = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "manager",
+            ["action"] = "audio",
+            ["on"] = true,
+        }, Wait, ct);
+        Assert.True(GameClient.IsOk(unmuteReply));
+        Assert.True((bool?)unmuteReply["audio"]);
+        Assert.False((bool?)unmuteReply["muted"]);
+        Assert.False((bool?)unmuteReply["audioMuted"]);
+
+        var muteReply = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "manager",
+            ["action"] = "audio",
+            ["on"] = false,
+        }, Wait, ct);
+        Assert.True(GameClient.IsOk(muteReply));
+        Assert.False((bool?)muteReply["audio"]);
+        Assert.True((bool?)muteReply["muted"]);
+        Assert.True((bool?)muteReply["audioMuted"]);
+
+        JsonObject[] forwarded;
+        lock (gate)
+            forwarded = [.. audioReqs];
+
+        Assert.Equal(2, forwarded.Length);
+        Assert.True((bool?)forwarded[0]["on"]);
+        Assert.False((bool?)forwarded[0]["muted"]);
+        Assert.False((bool?)forwarded[1]["on"]);
+        Assert.True((bool?)forwarded[1]["muted"]);
+    }
+
+    [Fact]
+    public async Task ProxyServerManagerInputFastSingleBatchDragPreservesDownMoveUpOrder()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var session = new FakeAndroidInputSession { SupportsMotionEvent = true };
+        var adb = new MockAdbClient
+        {
+            DiscoveredEndpoint = null,
+            PhysicalScreenSize = (1080, 2400),
+            InputSessionFactory = _ => session,
+        };
+
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554",
+            AutoDiscover = true,
+            RunDir = _dir,
+            Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+
+        // Single batch: down -> move -> up must deliver DOWN, MOVE, UP in order (never dropping MOVE).
+        var dragReply = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "manager",
+            ["action"] = "input",
+            ["events"] = new JsonArray(
+                new JsonObject { ["t"] = "down", ["button"] = "left", ["x"] = 200, ["y"] = 400 },
+                new JsonObject { ["t"] = "move", ["x"] = 500, ["y"] = 420 },
+                new JsonObject { ["t"] = "up", ["button"] = "left", ["x"] = 600, ["y"] = 450 }),
+        }, Wait, ct);
+        Assert.True(GameClient.IsOk(dragReply));
+
+        string[] cmds = await session.WaitForCommandsAsync(3, Wait, ct);
+        Assert.Equal(new[]
+        {
+            "cmd input touchscreen motionevent DOWN 200 400",
+            "cmd input touchscreen motionevent MOVE 500 420",
+            "cmd input touchscreen motionevent UP 600 450",
+        }, cmds);
+
+        // Single batch: down -> up at different coordinates synthesizes MOVE before UP.
+        var synthDragReply = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "manager",
+            ["action"] = "input",
+            ["events"] = new JsonArray(
+                new JsonObject { ["t"] = "down", ["button"] = "left", ["x"] = 100, ["y"] = 200 },
+                new JsonObject { ["t"] = "up", ["button"] = "left", ["x"] = 400, ["y"] = 500 }),
+        }, Wait, ct);
+        Assert.True(GameClient.IsOk(synthDragReply));
+
+        cmds = await session.WaitForCommandsAsync(6, Wait, ct);
+        Assert.Equal(new[]
+        {
+            "cmd input touchscreen motionevent DOWN 100 200",
+            "cmd input touchscreen motionevent MOVE 400 500",
+            "cmd input touchscreen motionevent UP 400 500",
+        }, cmds[3..6]);
+    }
+
+    [Fact]
+    public async Task ProxyServerManagerInputShiftKeyInjectsShiftedCharOnly()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var session = new FakeAndroidInputSession();
+        var adb = new MockAdbClient
+        {
+            DiscoveredEndpoint = null,
+            PhysicalScreenSize = (1080, 2400),
+            InputSessionFactory = _ => session,
+        };
+
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554",
+            AutoDiscover = true,
+            RunDir = _dir,
+            Adb = adb,
+        });
+        server.CharDedupWindowMs = 2000;
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+
+        async Task<JsonObject> SendEventsAsync(params JsonObject[] events)
+        {
+            var reply = await client.CallAsync(new JsonObject
+            {
+                ["op"] = "manager",
+                ["action"] = "input",
+                ["events"] = new JsonArray([.. events]),
+            }, Wait, ct);
+            Assert.True(GameClient.IsOk(reply));
+            return reply;
+        }
+
+        // Hold Shift + vk=0x32 ('2') + char='@' -> injects ONLY '@' (never '2@').
+        var shiftAtReply = await SendEventsAsync(
+            new JsonObject { ["t"] = "key", ["vk"] = 0x10, ["down"] = true },
+            new JsonObject { ["t"] = "key", ["vk"] = 0x32, ["down"] = true },
+            new JsonObject { ["t"] = "char", ["c"] = (int)'@' },
+            new JsonObject { ["t"] = "key", ["vk"] = 0x32, ["down"] = false });
+        Assert.Equal(1, (int?)shiftAtReply["dispatched"]);
+
+        // Still holding Shift + vk=0x41 ('A') + char='A' -> injects 'A' (never lowercase 'a' keyevent).
+        var shiftUpperAReply = await SendEventsAsync(
+            new JsonObject { ["t"] = "key", ["vk"] = 0x41, ["down"] = true },
+            new JsonObject { ["t"] = "char", ["c"] = (int)'A' },
+            new JsonObject { ["t"] = "key", ["vk"] = 0x41, ["down"] = false });
+        Assert.Equal(1, (int?)shiftUpperAReply["dispatched"]);
+
+        // Release Shift -> unshifted 'A' dispatches normal Android keyevent 29.
+        var releaseAndNormalReply = await SendEventsAsync(
+            new JsonObject { ["t"] = "key", ["vk"] = 0x10, ["down"] = false },
+            new JsonObject { ["t"] = "key", ["vk"] = 0x41, ["down"] = true },
+            new JsonObject { ["t"] = "char", ["c"] = (int)'a' });
+        Assert.Equal(1, (int?)releaseAndNormalReply["dispatched"]);
+
+        string[] cmds = await session.WaitForCommandsAsync(3, Wait, ct);
+        Assert.Equal(new[]
+        {
+            "cmd input text @",
+            "cmd input text A",
+            "cmd input keyevent --async 29",
+        }, cmds);
+    }
+
+    [Fact]
+    public void AdbClientValidationHelpersRejectShellInjectionAndQuotePosixSingle()
+    {
+        Assert.True(AdbClient.IsValidPackageName("com.mojang.minecraftpe"));
+        Assert.True(AdbClient.IsValidPackageName("org.levimc.launcher"));
+        Assert.False(AdbClient.IsValidPackageName("com.foo;id"));
+        Assert.False(AdbClient.IsValidPackageName("com.foo$(id)"));
+        Assert.False(AdbClient.IsValidPackageName("com.foo`id`"));
+        Assert.False(AdbClient.IsValidPackageName("com.foo bar"));
+        Assert.False(AdbClient.IsValidPackageName("singleword"));
+        Assert.False(AdbClient.IsValidPackageName(""));
+        Assert.False(AdbClient.IsValidPackageName(null));
+
+        Assert.True(AdbClient.IsValidPropKey("ro.build.version.release"));
+        Assert.True(AdbClient.IsValidPropKey("ro.product.cpu.abi"));
+        Assert.True(AdbClient.IsValidPropKey("persist.sys.my-prop_1"));
+        Assert.False(AdbClient.IsValidPropKey("ro.a;id"));
+        Assert.False(AdbClient.IsValidPropKey("ro.a$(id)"));
+        Assert.False(AdbClient.IsValidPropKey("ro.a`id`"));
+        Assert.False(AdbClient.IsValidPropKey("ro.a b"));
+        Assert.False(AdbClient.IsValidPropKey("ro.a'b"));
+        Assert.False(AdbClient.IsValidPropKey(""));
+        Assert.False(AdbClient.IsValidPropKey(null));
+
+        Assert.Equal("'hello'", AdbClient.QuotePosixSingle("hello"));
+        Assert.Equal("'a'\\''b'", AdbClient.QuotePosixSingle("a'b"));
+        Assert.Equal("'; rm -rf /'", AdbClient.QuotePosixSingle("; rm -rf /"));
+        Assert.Equal("'$(id)'", AdbClient.QuotePosixSingle("$(id)"));
+
+        var adb = new AdbClient("adb");
+        Assert.Throws<ArgumentException>(() => adb.GetProp("emulator-5554", "ro.a;id"));
+        Assert.Throws<ArgumentException>(() => adb.HasPackage("emulator-5554", "com.foo$(id)"));
+    }
+
+    [Fact]
+    public void AndroidSdkInstallerValidateDownloadUrlEnforcesHttpsExceptLoopback()
+    {
+        string? prev = Environment.GetEnvironmentVariable("BEDD_ALLOW_INSECURE_HTTP");
+        try
+        {
+            Environment.SetEnvironmentVariable("BEDD_ALLOW_INSECURE_HTTP", null);
+
+            AndroidSdkInstaller.ValidateDownloadUrl("https://dl.google.com/android/repository/platform-tools.zip");
+            AndroidSdkInstaller.ValidateDownloadUrl("http://127.0.0.1:18080/repo.xml");
+            AndroidSdkInstaller.ValidateDownloadUrl("http://localhost:18080/repo.xml");
+            AndroidSdkInstaller.ValidateDownloadUrl("http://[::1]:18080/repo.xml");
+
+            Assert.Throws<InvalidOperationException>(() =>
+                AndroidSdkInstaller.ValidateDownloadUrl("http://example.com/platform-tools.zip"));
+            Assert.Throws<InvalidOperationException>(() =>
+                AndroidSdkInstaller.ValidateDownloadUrl("file:///C:/temp/platform-tools.zip"));
+            Assert.Throws<InvalidOperationException>(() =>
+                AndroidSdkInstaller.ValidateDownloadUrl("ftp://example.com/platform-tools.zip"));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("BEDD_ALLOW_INSECURE_HTTP", prev);
+        }
+    }
+
+    [Fact]
+    public void AndroidModDeployResolveRepoRejectsInvalidFormats()
+    {
+        Assert.Equal("Bedrock-OSS/BeDD", AndroidModDeploy.ResolveRepo("Bedrock-OSS/BeDD"));
+        Assert.Equal("my.org/my_repo-1", AndroidModDeploy.ResolveRepo("my.org/my_repo-1"));
+
+        Assert.Throws<CliError>(() => AndroidModDeploy.ResolveRepo("../evil"));
+        Assert.Throws<CliError>(() => AndroidModDeploy.ResolveRepo("a/b/c"));
+        Assert.Throws<CliError>(() => AndroidModDeploy.ResolveRepo("owner/repo?x=1"));
+        Assert.Throws<CliError>(() => AndroidModDeploy.ResolveRepo("owner/.."));
+        Assert.Throws<CliError>(() => AndroidModDeploy.ResolveRepo("./repo"));
+        Assert.Throws<CliError>(() => AndroidModDeploy.ResolveRepo("owner/repo#frag"));
+        Assert.Throws<CliError>(() => AndroidModDeploy.ResolveRepo("onlyone"));
+    }
+
+    [Fact]
+    public void WicImageDecoderTryDecodeBgraWithMaxWidthDownscalesRealPng()
+    {
+        const int srcW = 160;
+        const int srcH = 80;
+        byte[] rgba = new byte[srcW * srcH * 4];
+        for (int i = 0; i < rgba.Length; i += 4)
+        {
+            rgba[i] = 240;     // R
+            rgba[i + 1] = 120; // G
+            rgba[i + 2] = 30;  // B
+            rgba[i + 3] = 255; // A
+        }
+        byte[] png = EncodeTestRgbaPng(srcW, srcH, rgba);
+
+        // Downscale 160x80 -> maxWidth 80 exercises live Windows COM IWICBitmapScaler vtable.
+        Assert.True(WicImageDecoder.TryDecodeBgra(
+            png,
+            reuseBuffer: null,
+            out byte[] bgra,
+            out int width,
+            out int height,
+            out int origWidth,
+            out int origHeight,
+            maxWidth: 80));
+
+        Assert.Equal(80, width);
+        Assert.Equal(40, height);
+        Assert.Equal(160, origWidth);
+        Assert.Equal(80, origHeight);
+        Assert.Equal(80 * 40 * 4, bgra.Length);
+
+        int center = ((20 * 80) + 40) * 4;
+        Assert.InRange(bgra[center], 26, 34);       // B
+        Assert.InRange(bgra[center + 1], 116, 124); // G
+        Assert.InRange(bgra[center + 2], 236, 244); // R
+        Assert.Equal(255, bgra[center + 3]);        // A
+
+        // Buffer reuse path with scaler still active.
+        Assert.True(WicImageDecoder.TryDecodeBgra(
+            png,
+            reuseBuffer: bgra,
+            out byte[] bgraReused,
+            out int rw,
+            out int rh,
+            out int row,
+            out int roh,
+            maxWidth: 80));
+        Assert.True(ReferenceEquals(bgra, bgraReused));
+        Assert.Equal(80, rw);
+        Assert.Equal(40, rh);
+        Assert.Equal(160, row);
+        Assert.Equal(80, roh);
+
+        // maxWidth larger than source width does not upscale.
+        Assert.True(WicImageDecoder.TryDecodeBgra(
+            png,
+            reuseBuffer: null,
+            out byte[] fullBgra,
+            out int fw,
+            out int fh,
+            out int fow,
+            out int foh,
+            maxWidth: 320));
+        Assert.Equal(160, fw);
+        Assert.Equal(80, fh);
+        Assert.Equal(160, fow);
+        Assert.Equal(80, foh);
+        Assert.Equal(160 * 80 * 4, fullBgra.Length);
+    }
+
+    [Fact]
+    public async Task ProxyServerPingModesReturnsOpNameArraysNotBooleans()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        static void AssertModesAreOpNameArrays(JsonObject ping)
+        {
+            var modes = Assert.IsType<JsonObject>(ping["modes"]);
+            Assert.NotEmpty(modes);
+            foreach (var kv in modes)
+            {
+                var arr = Assert.IsType<JsonArray>(kv.Value);
+                foreach (var item in arr)
+                {
+                    var val = Assert.IsAssignableFrom<JsonValue>(item);
+                    Assert.True(val.TryGetValue(out string? opName));
+                    Assert.False(string.IsNullOrWhiteSpace(opName));
+                }
+            }
+        }
+
+        // 1) ADB-only mode returns JsonArray op lists (never booleans).
+        {
+            var adb = new MockAdbClient();
+            await using var server = new AndroidProxyServer(new AndroidProxyOptions
+            {
+                Serial = "emulator-5554",
+                RunDir = _dir,
+                Adb = adb,
+            });
+            await server.StartAsync(ct);
+            await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+
+            var ping = await client.CallAsync("ping", Wait, ct);
+            Assert.True(GameClient.IsOk(ping));
+            AssertModesAreOpNameArrays(ping);
+            Assert.Empty(Assert.IsType<JsonArray>(ping["modes"]!["bedboo"]));
+            Assert.Contains(Assert.IsType<JsonArray>(ping["modes"]!["input"]), n => (string?)n == "screenshot");
+            Assert.Contains(Assert.IsType<JsonArray>(ping["modes"]!["ui"]), n => (string?)n == "ui");
+        }
+
+        // 2) Hybrid mode with native array-based modes returns JsonArray op lists (never booleans).
+        {
+            await using var upstream = new FakeGameServer(req => (string?)req["op"] switch
+            {
+                "ping" => new JsonObject
+                {
+                    ["ok"] = true,
+                    ["protocol"] = 2,
+                    ["kind"] = "client",
+                    ["modes"] = new JsonObject
+                    {
+                        ["bedboo"] = new JsonArray("world", "slot", "look"),
+                        ["input"] = new JsonArray("release", "flush", "window", "screenshot"),
+                        ["ui"] = new JsonArray("ui", "oreui"),
+                    },
+                    ["client"] = new JsonObject { ["width"] = 1280, ["height"] = 720 },
+                },
+                _ => new JsonObject { ["ok"] = true },
+            });
+
+            var adb = new MockAdbClient { ForwardReturnPort = upstream.Port };
+            await using var server = new AndroidProxyServer(new AndroidProxyOptions
+            {
+                Serial = "emulator-5554",
+                RemotePort = 19135,
+                RemoteToken = upstream.Token,
+                RunDir = _dir,
+                Adb = adb,
+            });
+            await server.StartAsync(ct);
+            await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+
+            var ping = await client.CallAsync("ping", Wait, ct);
+            Assert.True(GameClient.IsOk(ping));
+            AssertModesAreOpNameArrays(ping);
+            Assert.Contains(Assert.IsType<JsonArray>(ping["modes"]!["bedboo"]), n => (string?)n == "world");
+            Assert.Contains(Assert.IsType<JsonArray>(ping["modes"]!["input"]), n => (string?)n == "key");
+            Assert.Contains(Assert.IsType<JsonArray>(ping["modes"]!["ui"]), n => (string?)n == "oreui");
+        }
     }
 }

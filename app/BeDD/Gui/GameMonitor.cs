@@ -293,7 +293,18 @@ internal sealed class GameMonitor : IDisposable
         Changed?.Invoke();
 
         using var gameCts = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-        _ = Task.Run(() => PollFramesAsync(g, client, gameCts.Token));
+        Task? frameTask = null;
+        void EnsureFrameLoopStarted()
+        {
+            if (frameTask is not null && !frameTask.IsCompleted)
+                return;
+            bool usesFrames;
+            lock (Sync)
+                usesFrames = g.UsesFrameStream;
+            if (usesFrames)
+                frameTask = Task.Run(() => PollFramesAsync(g, client, gameCts.Token));
+        }
+        EnsureFrameLoopStarted();
 
         try
         {
@@ -350,6 +361,7 @@ internal sealed class GameMonitor : IDisposable
                 {
                     break;
                 }
+                EnsureFrameLoopStarted();
                 // The window repaints every second anyway (the status line); a layout is needed only
                 // when something it depends on changed.
                 if (before != after)
@@ -465,6 +477,7 @@ internal sealed class GameMonitor : IDisposable
             while (!ct.IsCancellationRequested && client.IsOpen)
             {
                 bool shouldPoll;
+                bool usesFrameStream;
                 bool clearSpare = false;
                 bool isAndroid;
                 lock (Sync)
@@ -489,7 +502,8 @@ internal sealed class GameMonitor : IDisposable
                         nextStreamAttemptAt = 0;
                     }
                     sawUpstreamConnected = upstreamNow;
-                    shouldPoll = g.Connected && g.UsesFrameStream && g.TileVisible;
+                    usesFrameStream = g.UsesFrameStream;
+                    shouldPoll = g.Connected && usesFrameStream && g.TileVisible;
                 }
                 if (clearSpare)
                     Array.Clear(bgraPool);
@@ -506,6 +520,8 @@ internal sealed class GameMonitor : IDisposable
                         }
                         await StopStreamBestEffortAsync(client, TimeSpan.FromSeconds(1)).ConfigureAwait(false);
                     }
+                    if (!usesFrameStream)
+                        return;
                     try
                     {
                         await Task.Delay(400, ct).ConfigureAwait(false);
@@ -618,7 +634,10 @@ internal sealed class GameMonitor : IDisposable
                                     destBuf,
                                     out bgra,
                                     out fw,
-                                    out fh);
+                                    out fh,
+                                    out _,
+                                    out _,
+                                    maxPreviewWidth);
                             }
                             else if (header.Format == WicImageDecoder.BdfrFormatPng)
                             {
@@ -627,13 +646,16 @@ internal sealed class GameMonitor : IDisposable
                                     destBuf,
                                     out bgra,
                                     out fw,
-                                    out fh))
+                                    out fh,
+                                    out int decOrigW,
+                                    out int decOrigH,
+                                    maxPreviewWidth))
                                 {
                                     decodedOk = true;
                                     if (origW <= 0)
-                                        origW = fw;
+                                        origW = decOrigW;
                                     if (origH <= 0)
-                                        origH = fh;
+                                        origH = decOrigH;
                                 }
                                 else
                                 {
@@ -701,7 +723,7 @@ internal sealed class GameMonitor : IDisposable
                             bool decodedOk = false;
                             byte[]? destBuf = PickDecodeBuffer();
                             byte[] bgra = [];
-                            int fw = 0, fh = 0, origW = 0, origH = 0;
+                            int fw = 0, fh = 0, decodedOrigW = 0, decodedOrigH = 0;
                             try
                             {
                                 if (Convert.TryFromBase64String(b64, imgBuf, out int imgLen))
@@ -712,11 +734,12 @@ internal sealed class GameMonitor : IDisposable
                                         destBuf,
                                         out bgra,
                                         out fw,
-                                        out fh))
+                                        out fh,
+                                        out decodedOrigW,
+                                        out decodedOrigH,
+                                        maxPreviewWidth))
                                     {
                                         decodedOk = true;
-                                        origW = fw;
-                                        origH = fh;
                                     }
                                     else
                                     {
@@ -727,8 +750,8 @@ internal sealed class GameMonitor : IDisposable
                                             out bgra,
                                             out fw,
                                             out fh,
-                                            out origW,
-                                            out origH);
+                                            out decodedOrigW,
+                                            out decodedOrigH);
                                     }
                                 }
                             }
@@ -739,6 +762,21 @@ internal sealed class GameMonitor : IDisposable
 
                             if (decodedOk)
                             {
+                                int origW = 0, origH = 0;
+                                if (reply["origWidth"] is JsonValue ow && ow.TryGetValue(out int replyOrigW) &&
+                                    reply["origHeight"] is JsonValue oh && oh.TryGetValue(out int replyOrigH) &&
+                                    replyOrigW > 0 && replyOrigH > 0)
+                                {
+                                    origW = replyOrigW;
+                                    origH = replyOrigH;
+                                }
+                                else if (reply["source"] is JsonValue srcVal &&
+                                    srcVal.TryGetValue(out string? source) &&
+                                    string.Equals(source, "adb", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    origW = decodedOrigW;
+                                    origH = decodedOrigH;
+                                }
                                 CommitFrame(g, bgra, fw, fh, origW, origH);
                                 RetainBuffer(destBuf, bgra);
                                 ok = true;

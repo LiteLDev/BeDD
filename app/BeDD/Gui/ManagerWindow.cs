@@ -62,6 +62,9 @@ internal sealed unsafe class ManagerWindow
 
     private readonly GameMonitor _monitor;
     private readonly HashSet<Game> _thumbed = [];
+    private readonly object _dirtyFrameLock = new();
+    private readonly HashSet<Game> _dirtyFrameTiles = [];
+    private readonly HashSet<Game> _pendingFramePaint = [];
     private HWND _hwnd;
     private uint _dpi = 96;
     private HFONT _font, _bold, _small;
@@ -73,6 +76,7 @@ internal sealed unsafe class ManagerWindow
     private int _focusPid;
     private int _changePosted;
     private int _framePosted;
+    private bool _chromeDirty = true;
     private bool _closing;
 
     // The game the user controls, and what goes with it (UI thread only).
@@ -98,12 +102,28 @@ internal sealed unsafe class ManagerWindow
             PInvoke.PostMessage(_hwnd, WM_APP_CHANGED, 0, 0);
     }
 
-    private void OnFrameUpdated(Game _)
+    private void OnFrameUpdated(Game g)
     {
         if (_closing || _hwnd.IsNull)
             return;
+        lock (_dirtyFrameLock)
+            _dirtyFrameTiles.Add(g);
         if (Interlocked.Exchange(ref _framePosted, 1) == 0)
             PInvoke.PostMessage(_hwnd, WM_APP_FRAME, 0, 0);
+    }
+
+    private void ClearDirtyFrameTiles()
+    {
+        lock (_dirtyFrameLock)
+            _dirtyFrameTiles.Clear();
+        _pendingFramePaint.Clear();
+    }
+
+    private void InvalidateAll()
+    {
+        _chromeDirty = true;
+        if (!_hwnd.IsNull)
+            PInvoke.InvalidateRect(_hwnd, (RECT*)null, false);
     }
 
     public static string SettingsFile => Path.Combine(Paths.Root, "manager.json");
@@ -275,6 +295,7 @@ internal sealed unsafe class ManagerWindow
         }
         _backW = 0;
         _backH = 0;
+        _chromeDirty = true;
     }
 
     private static LRESULT WndProc(HWND hwnd, uint msg, WPARAM wParam, LPARAM lParam)
@@ -312,7 +333,7 @@ internal sealed unsafe class ManagerWindow
                 Relayout();
                 return true;
             case WM_TIMER:
-                PInvoke.InvalidateRect(hwnd, (RECT*)null, false);
+                InvalidateAll();
                 return true;
             case WM_GETMINMAXINFO:
                 var mmi = (MINMAXINFO*)(nint)lParam;
@@ -371,6 +392,7 @@ internal sealed unsafe class ManagerWindow
                 if (wParam != 0 && !_closing)
                 {
                     _closing = true;
+                    ClearDirtyFrameTiles();
                     // ENDSESSION_CLOSEAPP: the Restart Manager (an installer replacing BeDD.exe) closes
                     // this app alone and waits for it to exit; at a real shutdown the process just ends.
                     bool closeApp = ((nint)lParam & ENDSESSION_CLOSEAPP) != 0;
@@ -384,6 +406,7 @@ internal sealed unsafe class ManagerWindow
             case WM_DESTROY:
                 _monitor.Changed -= OnMonitorChanged;
                 _monitor.FrameUpdated -= OnFrameUpdated;
+                ClearDirtyFrameTiles();
                 Release("the window closed");
                 PInvoke.KillTimer(hwnd, 1);
                 DropAllThumbs();
@@ -415,6 +438,7 @@ internal sealed unsafe class ManagerWindow
     {
         Release("shutting down");
         _closing = true;
+        ClearDirtyFrameTiles();
         ManagerLog.Write("shutting down: " + why);
         SavePlacement();
         DropAllThumbs();
@@ -653,7 +677,7 @@ internal sealed unsafe class ManagerWindow
                 fwd.Move(target.X, target.Y);
         }
         ManagerLog.Write($"the user controls game {g.Pid}");
-        PInvoke.InvalidateRect(_hwnd, (RECT*)null, false);
+        InvalidateAll();
     }
 
     // Gives the keyboard and mouse back to the window (and lets go of what the game holds).
@@ -674,8 +698,7 @@ internal sealed unsafe class ManagerWindow
         _hookKeys.Clear();
         PInvoke.ImmAssociateContextEx(_hwnd, default(HIMC), IACE_DEFAULT);
         ManagerLog.Write($"the user released game {g.Pid}: {why}");
-        if (!_hwnd.IsNull)
-            PInvoke.InvalidateRect(_hwnd, (RECT*)null, false);
+        InvalidateAll();
     }
 
     // Keeps the pointer inside the controlled game's picture.
@@ -798,7 +821,8 @@ internal sealed unsafe class ManagerWindow
             else
                 Clip();
         }
-        PInvoke.InvalidateRect(_hwnd, (RECT*)null, false);
+        ClearDirtyFrameTiles();
+        InvalidateAll();
     }
 
     private void UpdateThumb(Game g, bool visible)
@@ -869,22 +893,46 @@ internal sealed unsafe class ManagerWindow
     private void InvalidateFrameTiles()
     {
         if (_closing || _hwnd.IsNull)
+        {
+            ClearDirtyFrameTiles();
             return;
+        }
+        List<Game>? dirty = null;
+        lock (_dirtyFrameLock)
+        {
+            if (_dirtyFrameTiles.Count > 0)
+            {
+                dirty = [.. _dirtyFrameTiles];
+                _dirtyFrameTiles.Clear();
+            }
+        }
+        if (dirty is null)
+            return;
+
         List<RECT> rects = [];
         lock (_monitor.Sync)
         {
-            foreach (var g in Visible())
+            var shown = Visible();
+            for (int i = 0; i < dirty.Count; i++)
             {
-                if (g.Thumb != 0 || !g.TileVisible || !g.HasFrame)
+                var g = dirty[i];
+                if (!shown.Contains(g) || g.Thumb != 0 || !g.TileVisible || !g.HasFrame)
                     continue;
-                var rect = !g.Dest.IsEmpty ? g.Dest : g.Body;
-                if (rect.Width > 0 && rect.Height > 0)
-                    rects.Add(new RECT(rect.Left, rect.Top, rect.Right, rect.Bottom));
+                if (!g.Dest.IsEmpty)
+                {
+                    _pendingFramePaint.Add(g);
+                    rects.Add(new RECT(g.Dest.Left, g.Dest.Top, g.Dest.Right, g.Dest.Bottom));
+                }
+                else if (g.Body.Width > 0 && g.Body.Height > 0)
+                {
+                    _chromeDirty = true;
+                    rects.Add(new RECT(g.Body.Left, g.Body.Top, g.Body.Right, g.Body.Bottom));
+                }
             }
         }
-        foreach (var rc in rects)
+        for (int i = 0; i < rects.Count; i++)
         {
-            var r = rc;
+            var r = rects[i];
             PInvoke.InvalidateRect(_hwnd, &r, false);
         }
     }
@@ -906,38 +954,50 @@ internal sealed unsafe class ManagerWindow
             if (!EnsureBackbuffer(hdc, client.Width, client.Height))
                 return;
 
+            bool needChrome = backRecreated || _chromeDirty;
+            _chromeDirty = false;
+
             var framesToDraw = new List<FramePaintItem>();
             try
             {
                 lock (_monitor.Sync)
                 {
                     var shown = Visible();
-                    Game? singleFrameTile = null;
-                    if (!backRecreated && shown.Count > 0)
+                    if (needChrome)
                     {
-                        foreach (var g in shown)
+                        _pendingFramePaint.Clear();
+                        DrawChromeLocked(_backDc, client, shown, framesToDraw);
+                    }
+                    else if (_pendingFramePaint.Count > 0)
+                    {
+                        for (int i = 0; i < shown.Count; i++)
                         {
-                            if (g.Thumb == 0 && g.HasFrame && !g.Dest.IsEmpty && g.Dest.Contains(dirty))
+                            var g = shown[i];
+                            if (_pendingFramePaint.Contains(g) &&
+                                g.Thumb == 0 &&
+                                g.HasFrame &&
+                                !g.Dest.IsEmpty &&
+                                g.Dest.IntersectsWith(dirty) &&
+                                g.FrameBgra is { } bgra)
                             {
-                                singleFrameTile = g;
+                                g.PaintedFrameBgra = bgra;
+                                framesToDraw.Add(new FramePaintItem(g, bgra, g.FrameW, g.FrameH, g.Dest));
+                            }
+                        }
+                        _pendingFramePaint.Clear();
+                    }
+                    else if (shown.Count > 0)
+                    {
+                        for (int i = 0; i < shown.Count; i++)
+                        {
+                            var g = shown[i];
+                            if (g.Thumb == 0 && g.HasFrame && !g.Dest.IsEmpty && g.Dest.Contains(dirty) && g.FrameBgra is { } singleBgra)
+                            {
+                                g.PaintedFrameBgra = singleBgra;
+                                framesToDraw.Add(new FramePaintItem(g, singleBgra, g.FrameW, g.FrameH, g.Dest));
                                 break;
                             }
                         }
-                    }
-
-                    if (singleFrameTile is not null && singleFrameTile.FrameBgra is { } singleBgra)
-                    {
-                        singleFrameTile.PaintedFrameBgra = singleBgra;
-                        framesToDraw.Add(new FramePaintItem(
-                            singleFrameTile,
-                            singleBgra,
-                            singleFrameTile.FrameW,
-                            singleFrameTile.FrameH,
-                            singleFrameTile.Dest));
-                    }
-                    else
-                    {
-                        DrawChromeLocked(_backDc, client, shown, framesToDraw);
                     }
                 }
 

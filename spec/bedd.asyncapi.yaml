@@ -12,7 +12,8 @@ info:
     message that echoes `id`: `{id, ok:true, ...}` or `{id, ok:false, error, code?, key?}`. One
     connection is served in order, one request at a time; open several connections to run requests
     side by side. The tap (`{op:"tap", action:"subscribe"}`) turns a connection into a binary stream
-    of game packets.
+    of game packets, and Android hybrid `stream` (`{op:"stream", action:"start"}`) pushes binary
+    `BDFR` preview frames.
 
     The operations are written from the client's point of view: a client `send`s requests and
     receives replies (and tap frames).
@@ -34,7 +35,7 @@ info:
        Screenshots and pixel coordinates cost an agent far more tokens than a `ui` view and break
        when the layout changes: use them only when the other two modes cannot do the job.
 
-    `ping`, `state`, `manager` and `close` belong to no mode (tag `system`).
+    `ping`, `state`, `manager`, `close` and `symbols` belong to no mode (tag `system`).
 
     ## Finding a game
 
@@ -93,9 +94,10 @@ channels:
     title: /v1
     summary: The one WebSocket of a game.
     description: |
-      Every request, reply and tap frame goes over this connection (the server's pathname `/v1`).
-      Requests are text messages; replies are text messages that echo the request's `id`; tap frames
-      are binary messages, only on a connection that subscribed to the tap.
+      Every request, reply, tap frame and preview stream frame goes over this connection (the
+      server's pathname `/v1`). Requests are text messages; replies are text messages that echo the
+      request's `id`; tap frames (`tap` subscribe) and `BDFR` preview frames (`stream` start) are
+      binary messages.
     messages:
       pingRequest: { $ref: '#/components/messages/pingRequest' }
       pingReply: { $ref: '#/components/messages/pingReply' }
@@ -105,6 +107,8 @@ channels:
       managerReply: { $ref: '#/components/messages/managerReply' }
       closeRequest: { $ref: '#/components/messages/closeRequest' }
       closeReply: { $ref: '#/components/messages/closeReply' }
+      symbolsRequest: { $ref: '#/components/messages/symbolsRequest' }
+      symbolsReply: { $ref: '#/components/messages/symbolsReply' }
       worldRequest: { $ref: '#/components/messages/worldRequest' }
       worldReply: { $ref: '#/components/messages/worldReply' }
       lookRequest: { $ref: '#/components/messages/lookRequest' }
@@ -145,6 +149,9 @@ channels:
       windowReply: { $ref: '#/components/messages/windowReply' }
       screenshotRequest: { $ref: '#/components/messages/screenshotRequest' }
       screenshotReply: { $ref: '#/components/messages/screenshotReply' }
+      streamRequest: { $ref: '#/components/messages/streamRequest' }
+      streamReply: { $ref: '#/components/messages/streamReply' }
+      streamFrame: { $ref: '#/components/messages/streamFrame' }
       inputDoneReply: { $ref: '#/components/messages/inputDoneReply' }
       serverPingReply: { $ref: '#/components/messages/serverPingReply' }
       serverStateReply: { $ref: '#/components/messages/serverStateReply' }
@@ -199,13 +206,25 @@ operations:
     action: send
     channel: { $ref: '#/channels/v1' }
     title: close
-    summary: Closes the game.
+    summary: Closes the game (or stops only the Android proxy when `proxyOnly` is true).
     tags: [{ $ref: '#/components/tags/system' }]
     messages: [{ $ref: '#/channels/v1/messages/closeRequest' }]
     reply:
       channel: { $ref: '#/channels/v1' }
       messages:
         - { $ref: '#/channels/v1/messages/closeReply' }
+        - { $ref: '#/channels/v1/messages/errorReply' }
+  symbols:
+    action: send
+    channel: { $ref: '#/channels/v1' }
+    title: symbols
+    summary: Android hybrid diagnostic query of loaded libraries, dynamic symbols and game anchors.
+    tags: [{ $ref: '#/components/tags/system' }]
+    messages: [{ $ref: '#/channels/v1/messages/symbolsRequest' }]
+    reply:
+      channel: { $ref: '#/channels/v1' }
+      messages:
+        - { $ref: '#/channels/v1/messages/symbolsReply' }
         - { $ref: '#/channels/v1/messages/errorReply' }
 
   # ---- bedboo --------------------------------------------------------------------------------
@@ -497,6 +516,25 @@ operations:
       messages:
         - { $ref: '#/channels/v1/messages/screenshotReply' }
         - { $ref: '#/channels/v1/messages/errorReply' }
+  stream:
+    action: send
+    channel: { $ref: '#/channels/v1' }
+    title: stream
+    summary: Android hybrid live preview frame stream control (start, stop, status).
+    tags: [{ $ref: '#/components/tags/input' }]
+    messages: [{ $ref: '#/channels/v1/messages/streamRequest' }]
+    reply:
+      channel: { $ref: '#/channels/v1' }
+      messages:
+        - { $ref: '#/channels/v1/messages/streamReply' }
+        - { $ref: '#/channels/v1/messages/errorReply' }
+  streamFrames:
+    action: receive
+    channel: { $ref: '#/channels/v1' }
+    title: stream frames
+    summary: Binary `BDFR` image frames pushed on a connection that started `stream`.
+    tags: [{ $ref: '#/components/tags/input' }]
+    messages: [{ $ref: '#/channels/v1/messages/streamFrame' }]
 
   # ---- server build --------------------------------------------------------------------------
   server:
@@ -580,6 +618,8 @@ components:
       properties:
         w: { type: integer }
         h: { type: integer }
+        width: { type: integer, description: 'Android alias for `w`.' }
+        height: { type: integer, description: 'Android alias for `h`.' }
     Vec3:
       type: object
       properties:
@@ -623,6 +663,7 @@ components:
         - `occluded`: the control is hidden, outside the window, or covered at the point an action would hit (`occludedBy`).
         - `not_ready`: no UI to read yet (the game is loading, no scene), or the Ore UI page did not answer in time.
         - `unsupported`: the target cannot do that (a whole Ore UI page), or this game version's UI could not be read.
+        - `upstream_unavailable`: the Android hybrid proxy is not currently connected to the in-game native mod WebSocket.
       enum:
         - disabled
         - not_in_level
@@ -643,6 +684,7 @@ components:
         - occluded
         - not_ready
         - unsupported
+        - upstream_unavailable
     FeatureKey:
       type: string
       description: The config key that turns the op off when `false` (all default to `true`).
@@ -688,11 +730,15 @@ components:
         grabbed: { type: boolean, description: 'The game holds the mouse (in a world: it confines and re-centres the cursor and turns the camera with relative movement).' }
     Modes:
       type: object
-      description: The ops of each mode.
+      description: 'The ops of each mode (on Windows: arrays of op names; on Android: boolean capability flags).'
       properties:
-        bedboo: { type: array, items: { type: string } }
-        input: { type: array, items: { type: string } }
-        ui: { type: array, items: { type: string } }
+        bedboo:
+          oneOf: [{ type: array, items: { type: string } }, { type: boolean }]
+        input:
+          oneOf: [{ type: array, items: { type: string } }, { type: boolean }]
+        ui:
+          oneOf: [{ type: array, items: { type: string } }, { type: boolean }]
+        oreui: { type: boolean, description: 'Android: Ore UI hook availability.' }
 
     StackSlot:
       type: object
@@ -766,8 +812,17 @@ components:
               protocol: { type: integer, const: 2 }
               kind: { type: string, enum: [client, server] }
               pid: { type: integer }
-              defaultMode: { const: bedboo }
+              defaultMode:
+                allOf: [{ $ref: '#/components/schemas/Mode' }]
+                description: 'Recommended mode for this target (`bedboo` on Windows; `input` on Android).'
               modes: { $ref: '#/components/schemas/Modes' }
+              platform: { type: string, enum: [windows, android], description: 'Target platform (omitted on legacy Windows builds; `android` on Android).' }
+              androidMode: { type: string, enum: [vm, device], description: 'Android target mode: `vm` (emulator AVD) or `device` (physical ADB device).' }
+              previewMode: { type: string, enum: [thumbnail, frame], description: 'Manager preview transport: `thumbnail` (DWM window thumbnail) or `frame` (WebSocket `BDFR` / screenshot frames).' }
+              bridgeMode: { type: string, enum: [adb, hybrid], description: 'Android proxy bridge mode: `adb` (ADB-only) or `hybrid` (in-game `libbedd_android.so` attached).' }
+              upstreamConnected: { type: boolean, description: 'Android hybrid bridge is currently connected to the in-game native mod WebSocket.' }
+              serial: { type: string, description: 'ADB device or emulator serial (e.g. `emulator-5554`).' }
+              avd: { type: string, description: 'Android Virtual Device (AVD) name when `androidMode` is `vm`.' }
       examples:
         - name: ping
           payload:
@@ -850,6 +905,13 @@ components:
                   inLevel: { type: boolean }
                   host: { type: string }
                   port: { type: integer }
+              platform: { type: string, enum: [windows, android], description: 'Target platform (omitted on legacy Windows builds; `android` on Android).' }
+              androidMode: { type: string, enum: [vm, device], description: 'Android target mode: `vm` (emulator AVD) or `device` (physical ADB device).' }
+              previewMode: { type: string, enum: [thumbnail, frame], description: 'Manager preview transport: `thumbnail` (DWM window thumbnail) or `frame` (WebSocket `BDFR` / screenshot frames).' }
+              bridgeMode: { type: string, enum: [adb, hybrid], description: 'Android proxy bridge mode: `adb` (ADB-only) or `hybrid` (in-game `libbedd_android.so` attached).' }
+              upstreamConnected: { type: boolean, description: 'Android hybrid bridge is currently connected to the in-game native mod WebSocket.' }
+              serial: { type: string, description: 'ADB device or emulator serial (e.g. `emulator-5554`).' }
+              avd: { type: string, description: 'Android Virtual Device (AVD) name when `androidMode` is `vm`.' }
       examples:
         - name: state
           payload:
@@ -890,12 +952,19 @@ components:
         30 s of its window existing, or whose attached connection drops, closes itself. With
         `manager:false` the window stays hidden and the game never closes on its own.
 
-        Only the attached manager connection (otherwise `bad_request`):
-        - `audio`: plays the game's sound on this PC (`on: true`) or silences it (`on: false`, the
-          default; also when the manager's connection drops).
-        - `input`: the user's keyboard and mouse while they control the game in the manager window,
-          as `events` in order. Nothing waits (no flush, no hold); keys and buttons stay down until
-          their up event, a `release` event, or the connection dropping. Replies `{ok, grabbed, audio}`.
+        Actions:
+        - `attach`: attaches the manager connection (on Android VM, also cloaks the emulator window
+          off screen for DWM thumbnail capture).
+        - `detach`: detaches the manager connection, releases any held pointer/keys, and restores a
+          cloaked Android emulator window.
+        - `status`: queries current manager attachment, audio, and Android bridge/preview status.
+        - `audio` (attached manager connection on Windows): plays the game's sound (`on: true`) or
+          silences it (`on: false`, default; also when the manager's connection drops). Android also
+          accepts the inverse compatibility flag `muted` (`true` = silent).
+        - `input` (attached manager connection on Windows): the user's keyboard and mouse while they
+          control the game in the manager window, as `events` in order. Nothing waits (no flush, no
+          hold); keys and buttons stay down until their up event, a `release` event, or the
+          connection dropping. Replies `{ok, grabbed, audio}`.
       tags: [{ $ref: '#/components/tags/system' }]
       payload:
         type: object
@@ -903,8 +972,9 @@ components:
         properties:
           id: { $ref: '#/components/schemas/Id' }
           op: { const: manager }
-          action: { type: string, enum: [attach, audio, input] }
+          action: { type: string, enum: [attach, detach, audio, input, status] }
           on: { type: boolean, description: 'audio: the sound on (true) or off (false).' }
+          muted: { type: boolean, description: 'audio: Android compatibility alias, inverse of `on` (`true` silences audio, `false` enables audio).' }
           events:
             type: array
             description: 'input: the events, in order.'
@@ -916,15 +986,18 @@ components:
                   type: string
                   enum: [key, char, move, raw, button, wheel, release]
                   description: |
-                    key: `vk` (left/right-specific for Shift, Ctrl, Alt), `down`. char: `c`, a UTF-16
-                    code unit (WM_CHAR). move: `x`, `y` in client pixels. raw: `dx`, `dy` relative
-                    movement. button: `button` left|right|middle|x1|x2, `down`. wheel: `notches`
-                    (positive = away from the user). release: let go of everything this connection holds.
+                    key: `vk` (left/right-specific for Shift, Ctrl, Alt), `down`, optional `repeat`.
+                    char: `c`, a UTF-16 code unit (WM_CHAR). move: `x`, `y` in client pixels.
+                    raw: `dx`, `dy` relative movement. button: `button` left|right|middle|x1|x2,
+                    `down`, optional `x`/`y` client coordinates. wheel: `notches` (positive = away
+                    from the user), optional `x`/`y` client coordinates. release: let go of
+                    everything this connection holds.
                 vk: { type: integer, minimum: 1, maximum: 254 }
                 down: { type: boolean, default: true }
+                repeat: { type: boolean, default: false, description: 'key: true for OS auto-repeat keydown events.' }
                 c: { type: integer, minimum: 1, maximum: 65535 }
-                x: { type: integer }
-                y: { type: integer }
+                x: { type: integer, description: 'Client-area X coordinate (for `move`, and optionally `button`/`wheel`).' }
+                y: { type: integer, description: 'Client-area Y coordinate (for `move`, and optionally `button`/`wheel`).' }
                 dx: { type: integer }
                 dy: { type: integer }
                 button: { type: string, enum: [left, right, middle, x1, x2] }
@@ -932,10 +1005,14 @@ components:
       examples:
         - name: attach
           payload: { id: 1, op: manager, action: attach }
+        - name: detach
+          payload: { id: 2, op: manager, action: detach }
+        - name: status
+          payload: { id: 3, op: manager, action: status }
         - name: audio
-          payload: { id: 2, op: manager, action: audio, on: true }
+          payload: { id: 4, op: manager, action: audio, on: true }
         - name: input
-          payload: { id: 3, op: manager, action: input, events: [{ t: move, x: 640, y: 360 }, { t: key, vk: 87, down: true }, { t: raw, dx: 12, dy: -3 }] }
+          payload: { id: 5, op: manager, action: input, events: [{ t: move, x: 640, y: 360 }, { t: key, vk: 87, down: true, repeat: false }, { t: button, button: left, down: true, x: 640, y: 360 }, { t: raw, dx: 12, dy: -3 }] }
     managerReply:
       name: manager
       title: manager reply
@@ -948,11 +1025,23 @@ components:
               attached: { type: boolean }
               label: { type: string, description: 'From the env `BEDD_LABEL` of the game.' }
               audio: { type: boolean, description: 'The game''s sound plays on this PC.' }
+              audioMuted: { type: boolean, description: 'Android: inverse of `audio` (`true` when muted).' }
+              muted: { type: boolean, description: 'Android native mod `audio` reply: whether audio is muted.' }
               grabbed: { type: boolean, description: '`input` only: the game holds the mouse.' }
+              platform: { type: string, enum: [windows, android] }
+              androidMode: { type: string, enum: [vm, device] }
+              hwnd: { type: integer, description: 'Game or emulator window handle (0 when headless or frame-streamed).' }
+              previewMode: { type: string, enum: [thumbnail, frame] }
+              bridgeMode: { type: string, enum: [adb, hybrid] }
+              upstreamConnected: { type: boolean }
             additionalProperties: true
     closeRequest:
       name: close
       title: close request
+      description: |
+        Closes the game. On an Android proxy connection, setting `proxyOnly: true` stops only the
+        local WebSocket proxy without forwarding `close` to the in-game native mod or stopping the
+        Android app/VM.
       tags: [{ $ref: '#/components/tags/system' }]
       payload:
         type: object
@@ -960,15 +1049,83 @@ components:
         properties:
           id: { $ref: '#/components/schemas/Id' }
           op: { const: close }
+          proxyOnly:
+            type: boolean
+            default: false
+            description: 'Android proxy only: stop the local proxy without forwarding `close` to the in-game native mod or stopping the app/VM.'
       examples:
         - name: close
           payload: { id: 9, op: close }
+        - name: close proxy only
+          payload: { id: 10, op: close, proxyOnly: true }
     closeReply:
       name: close
       title: close reply
-      description: Sent before the game starts closing; the connection then closes with it.
+      description: Sent before the game (or Android proxy) starts closing; the connection then closes with it.
       tags: [{ $ref: '#/components/tags/system' }]
       payload: { $ref: '#/components/schemas/Reply' }
+    symbolsRequest:
+      name: symbols
+      title: symbols request
+      description: |
+        Android hybrid diagnostic op (`libbedd_android.so`). Probes loaded native libraries via
+        `dl_iterate_phdr`, inspects `libminecraftpe.so`'s dynamic symbol table (`DT_HASH` /
+        `DT_GNU_HASH`), and reports runtime game-hook anchor resolution details.
+      tags: [{ $ref: '#/components/tags/system' }]
+      payload:
+        type: object
+        required: [op]
+        properties:
+          id: { $ref: '#/components/schemas/Id' }
+          op: { const: symbols }
+      examples:
+        - name: symbols
+          payload: { id: 11, op: symbols }
+    symbolsReply:
+      name: symbols
+      title: symbols reply
+      tags: [{ $ref: '#/components/tags/system' }]
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Reply'
+          - type: object
+            properties:
+              libraries:
+                type: array
+                description: Target native libraries probed (`libminecraftpe.so`, `libv8.so`, `libcohtml.so`, `libfmod.so`, `libpreloader.so`).
+                items:
+                  type: object
+                  properties:
+                    name: { type: string }
+                    found: { type: boolean }
+                    baseAddr: { type: string, description: 'Hexadecimal load base address (empty if not loaded).' }
+                    path: { type: string }
+                    segmentCount: { type: integer }
+                    loadSegmentCount: { type: integer }
+              minecraftpe:
+                type: object
+                description: Dynamic symbol table inspection of `libminecraftpe.so`.
+                properties:
+                  found: { type: boolean }
+                  path: { type: string }
+                  baseAddr: { type: string }
+                  hashTable: { type: string, description: '`DT_HASH`, `DT_GNU_HASH`, or `none`.' }
+                  totalDynamicSymbols: { type: integer }
+                  exportedSymbols: { type: integer }
+                  importedSymbols: { type: integer }
+                  matchCounts:
+                    type: object
+                    description: Per-subsystem exported symbol match counts.
+                    additionalProperties: { type: integer }
+                  samples:
+                    type: array
+                    items: { type: string }
+                  note: { type: string }
+              anchors:
+                type: object
+                description: Runtime anchor resolution status for Android game hooks.
+                additionalProperties: true
+            additionalProperties: true
 
     # ---- bedboo ------------------------------------------------------------------------------
     worldRequest:
@@ -1875,8 +2032,10 @@ components:
       name: screenshot
       title: screenshot request
       description: |
-        PrintWindow (PW_RENDERFULLCONTENT) of the game window, encoded with WIC; works while the window
-        is covered or off screen. Costly for an agent: prefer `world` or `ui`.
+        Windows: PrintWindow (`PW_RENDERFULLCONTENT`) of the game window, encoded with WIC; works
+        while the window is covered or off screen. Android: ADB `screencap` by default, or in-game
+        native EGL framebuffer capture when `preferNative: true` or `source: "egl"` in hybrid mode.
+        Costly for an agent: prefer `world` or `ui`.
       tags: [{ $ref: '#/components/tags/input' }]
       payload:
         type: object
@@ -1888,9 +2047,13 @@ components:
           quality: { type: integer, minimum: 1, maximum: 100, description: 'JPEG quality.' }
           maxWidth: { type: integer, minimum: 1, default: 960, description: 'Scaled down to at most this width.' }
           region: { $ref: '#/components/schemas/Rect' }
+          preferNative: { type: boolean, default: false, description: 'Android hybrid only: prefer native EGL capture over ADB `screencap`.' }
+          source: { type: string, enum: [auto, egl, adb], description: 'Android only: capture backend (`auto`, `egl` native hook, or `adb` screencap).' }
       examples:
         - name: small jpeg
           payload: { id: 36, op: screenshot, format: jpeg, quality: 70, maxWidth: 640 }
+        - name: android native egl
+          payload: { id: 37, op: screenshot, preferNative: true, maxWidth: 640 }
     screenshotReply:
       name: screenshot
       title: screenshot reply
@@ -1903,8 +2066,84 @@ components:
             properties:
               width: { type: integer }
               height: { type: integer }
+              origWidth: { type: integer, description: 'Original unscaled width in pixels when downscaled via `maxWidth`.' }
+              origHeight: { type: integer, description: 'Original unscaled height in pixels when downscaled via `maxWidth`.' }
               format: { type: string, enum: [png, jpeg] }
+              bytes: { type: integer, description: 'Encoded image size in bytes.' }
+              source: { type: string, enum: [win32, egl, adb], description: 'Capture backend that produced the image (e.g. `egl` or `adb` on Android).' }
               data: { type: string, contentEncoding: base64 }
+    streamRequest:
+      name: stream
+      title: stream request
+      description: |
+        Android hybrid live preview frame stream (`libbedd_android.so` GLES 3.0 double-PBO async
+        readback). `action: "start"` (alias `subscribe`) subscribes this WebSocket connection to
+        binary `BDFR` image frames; `action: "stop"` (alias `unsubscribe`) ends the subscription;
+        `action: "status"` (default when `action` is omitted) returns current stream status and
+        counters.
+      tags: [{ $ref: '#/components/tags/input' }]
+      payload:
+        type: object
+        required: [op]
+        properties:
+          id: { $ref: '#/components/schemas/Id' }
+          op: { const: stream }
+          action:
+            type: string
+            enum: [start, stop, status]
+            default: status
+            description: 'Stream control action (`start` / `stop` / `status`; `subscribe` and `unsubscribe` are also accepted as aliases).'
+          fps: { type: integer, minimum: 1, maximum: 60, default: 30, description: '`start`: target frames per second.' }
+          maxWidth: { type: integer, minimum: 160, maximum: 1920, default: 640, description: '`start`: maximum encoded frame width in pixels.' }
+          quality: { type: integer, minimum: 20, maximum: 95, default: 75, description: '`start`: JPEG quality (20-95).' }
+          format: { type: string, enum: [jpeg, png], default: jpeg, description: '`start`: encoded frame format (`jpeg` by default).' }
+      examples:
+        - name: start
+          payload: { id: 38, op: stream, action: start, fps: 30, maxWidth: 640, quality: 75, format: jpeg }
+        - name: status
+          payload: { id: 39, op: stream, action: status }
+        - name: stop
+          payload: { id: 40, op: stream, action: stop }
+    streamReply:
+      name: stream
+      title: stream reply
+      tags: [{ $ref: '#/components/tags/input' }]
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Reply'
+          - type: object
+            properties:
+              streaming: { type: boolean, description: 'Whether frame streaming is active for this connection (`start`/`stop`) or overall (`status`).' }
+              fps: { type: integer }
+              maxWidth: { type: integer }
+              quality: { type: integer }
+              format: { type: string, enum: [jpeg, png] }
+              magic: { type: string, const: BDFR, description: '4-byte binary frame magic prefix.' }
+              subscribers: { type: integer, description: 'Active stream subscribers.' }
+              pboActive: { type: boolean, description: '`status`: GLES 3.0 PBO async readback pipeline is active.' }
+              framesSent: { type: integer, description: '`status`: total `BDFR` frames sent.' }
+            additionalProperties: true
+    streamFrame:
+      name: streamFrame
+      title: stream frame (BDFR)
+      summary: One binary WebSocket message per preview frame.
+      description: |
+        Binary `BDFR` frame wire format (16-byte little-endian header followed immediately by the
+        encoded image payload):
+        - bytes `0..3`: 4-byte ASCII magic `"BDFR"` (`0x42 0x44 0x46 0x52`)
+        - byte `4`: `u8 version` (currently `1`)
+        - byte `5`: `u8 format` (`1` = JPEG, `2` = PNG)
+        - bytes `6..7`: `u16 width` (encoded frame width in pixels, LE)
+        - bytes `8..9`: `u16 height` (encoded frame height in pixels, LE)
+        - bytes `10..11`: `u16 origWidth` (original framebuffer width in pixels, LE)
+        - bytes `12..13`: `u16 origHeight` (original framebuffer height in pixels, LE)
+        - bytes `14..15`: `u16 flags` (reserved bitmask, currently `0`, LE)
+        - bytes `16..`: raw JPEG (`format == 1`) or PNG (`format == 2`) payload bytes
+      contentType: application/octet-stream
+      tags: [{ $ref: '#/components/tags/input' }]
+      payload:
+        type: string
+        format: binary
     inputDoneReply:
       name: inputDone
       title: input op reply

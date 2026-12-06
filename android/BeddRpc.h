@@ -19,8 +19,12 @@
 
 namespace bedd::android {
 
+#ifndef BEDD_ANDROID_MOD_VERSION
+#define BEDD_ANDROID_MOD_VERSION "0.1.0"
+#endif
+
 inline constexpr int              kProtocolVersion = 2;
-inline constexpr std::string_view kModVersion      = "0.1.0-android";
+inline constexpr std::string_view kModVersion      = BEDD_ANDROID_MOD_VERSION;
 
 struct ClientSize {
     int width  = 0;

@@ -72,7 +72,8 @@ public static class AndroidSdkInstaller
     public static string EnsureAdb(
         Action<string>? notice = null,
         string? sdkRoot = null,
-        Action<string, string>? downloadFile = null)
+        Action<string, string>? downloadFile = null,
+        Func<string, string>? fetchText = null)
     {
         string root = string.IsNullOrWhiteSpace(sdkRoot)
             ? ManagedSdkRoot
@@ -82,7 +83,49 @@ public static class AndroidSdkInstaller
             return target;
 
         string? envUrl = Environment.GetEnvironmentVariable("BEDD_ADB_URL");
-        string url = !string.IsNullOrWhiteSpace(envUrl) ? envUrl.Trim() : DefaultPlatformToolsUrl;
+        string url;
+        string? expectedSha1 = null;
+        bool requireChecksum = false;
+
+        if (!string.IsNullOrWhiteSpace(envUrl))
+        {
+            url = envUrl.Trim();
+            ValidateDownloadUrl(url);
+        }
+        else if (downloadFile is null || fetchText is not null)
+        {
+            string repoBase = ResolveRepoBaseUrl();
+            ValidateDownloadUrl(repoBase);
+            bool isDefaultRepo = IsDefaultGoogleRepo(repoBase);
+            Func<string, string> fetch = fetchText ?? FetchString;
+            string repoXmlUrl = $"{repoBase}repository2-3.xml";
+            ValidateDownloadUrl(repoXmlUrl);
+            string xml = fetch(repoXmlUrl);
+            SdkPackageArchive? pkg = ParseToolPackageXml(xml, "platform-tools", repoBase);
+            if (pkg is not null)
+            {
+                url = pkg.DownloadUrl;
+                expectedSha1 = pkg.Sha1Hex;
+                requireChecksum = isDefaultRepo;
+            }
+            else if (isDefaultRepo)
+            {
+                throw CliError.NotFound(
+                    "ERR_ANDROID_PACKAGE_NOT_FOUND",
+                    "Android platform-tools (windows) package not found in repository XML");
+            }
+            else
+            {
+                url = DefaultPlatformToolsUrl;
+            }
+            ValidateDownloadUrl(url);
+        }
+        else
+        {
+            // Offline unit-test stub injecting downloadFile without fetchText.
+            url = DefaultPlatformToolsUrl;
+            ValidateDownloadUrl(url);
+        }
 
         string downloadsDir = Path.Combine(root, ".downloads");
         Directory.CreateDirectory(downloadsDir);
@@ -93,6 +136,7 @@ public static class AndroidSdkInstaller
         try
         {
             downloader(url, zipPath);
+            VerifySha1(zipPath, expectedSha1, requireChecksum);
             ExtractZipWithOptionalPrefix(zipPath, root, "platform-tools");
         }
         finally
@@ -313,6 +357,8 @@ public static class AndroidSdkInstaller
         Directory.CreateDirectory(root);
 
         string repoBase = ResolveRepoBaseUrl();
+        ValidateDownloadUrl(repoBase);
+        bool isDefaultRepo = IsDefaultGoogleRepo(repoBase);
         Func<string, string> fetch = fetchText ?? FetchString;
         Action<string, string> download = downloadFile ?? ((url, dest) => DownloadFile(url, dest, notice));
 
@@ -320,19 +366,31 @@ public static class AndroidSdkInstaller
         var installed = new List<string>();
         var skipped = new List<string>();
         string? repoXml = null;
-        string GetRepoXml() => repoXml ??= fetch($"{repoBase}repository2-3.xml");
+        string GetRepoXml()
+        {
+            if (repoXml is null)
+            {
+                string repoXmlUrl = $"{repoBase}repository2-3.xml";
+                ValidateDownloadUrl(repoXmlUrl);
+                repoXml = fetch(repoXmlUrl);
+            }
+            return repoXml;
+        }
 
         // Step 1: platform-tools (adb.exe)
         string adbPath = Path.Combine(root, "platform-tools", "adb.exe");
         if (options.Force || !File.Exists(adbPath))
         {
             string xml = GetRepoXml();
-            SdkPackageArchive pkg = ParseToolPackageXml(xml, "platform-tools", repoBase)
-                ?? new SdkPackageArchive(
-                    "platform-tools",
-                    ResolveFallbackPlatformToolsUrl(),
-                    0,
-                    null);
+            SdkPackageArchive? parsedPt = ParseToolPackageXml(xml, "platform-tools", repoBase);
+            bool usingCustomAdbUrl = !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("BEDD_ADB_URL"));
+            SdkPackageArchive pkg = parsedPt
+                ?? (usingCustomAdbUrl || !isDefaultRepo
+                    ? new SdkPackageArchive("platform-tools", ResolveFallbackPlatformToolsUrl(), 0, null)
+                    : throw CliError.NotFound(
+                        "ERR_ANDROID_PACKAGE_NOT_FOUND",
+                        "Android platform-tools (windows) package not found in repository XML"));
+            ValidateDownloadUrl(pkg.DownloadUrl);
 
             notice?.Invoke($"installing {pkg.PackagePath} from {pkg.DownloadUrl}");
             Directory.CreateDirectory(downloadsDir);
@@ -340,7 +398,7 @@ public static class AndroidSdkInstaller
             try
             {
                 download(pkg.DownloadUrl, zipPath);
-                VerifySha1(zipPath, pkg.Sha1Hex);
+                VerifySha1(zipPath, pkg.Sha1Hex, requireChecksum: isDefaultRepo && parsedPt is not null);
                 ExtractZipWithOptionalPrefix(zipPath, root, "platform-tools");
             }
             finally
@@ -366,6 +424,7 @@ public static class AndroidSdkInstaller
                 ?? throw CliError.NotFound(
                     "ERR_ANDROID_PACKAGE_NOT_FOUND",
                     "Android emulator (windows x64) package not found in repository XML");
+            ValidateDownloadUrl(pkg.DownloadUrl);
 
             notice?.Invoke($"installing {pkg.PackagePath} from {pkg.DownloadUrl}");
             Directory.CreateDirectory(downloadsDir);
@@ -373,7 +432,7 @@ public static class AndroidSdkInstaller
             try
             {
                 download(pkg.DownloadUrl, zipPath);
-                VerifySha1(zipPath, pkg.Sha1Hex);
+                VerifySha1(zipPath, pkg.Sha1Hex, requireChecksum: isDefaultRepo);
                 ExtractZipWithOptionalPrefix(zipPath, root, "emulator");
             }
             finally
@@ -415,13 +474,16 @@ public static class AndroidSdkInstaller
             else
             {
                 string sysImgRepoBase = $"{repoBase}sys-img/{tag}/";
-                string sysImgXml = fetch($"{sysImgRepoBase}sys-img2-3.xml");
+                string sysImgXmlUrl = $"{sysImgRepoBase}sys-img2-3.xml";
+                ValidateDownloadUrl(sysImgXmlUrl);
+                string sysImgXml = fetch(sysImgXmlUrl);
                 SdkPackageArchive pkg = ParseSystemImageXml(sysImgXml, tag, options.ApiLevel, sysImgRepoBase)
                     ?? throw CliError.NotFound(
                         "ERR_ANDROID_IMAGE_NOT_FOUND",
                         options.ApiLevel > 0
                             ? $"no x86_64 '{tag}' system image found for API {options.ApiLevel} in repository XML"
                             : $"no x86_64 '{tag}' system image found in repository XML");
+                ValidateDownloadUrl(pkg.DownloadUrl);
 
                 notice?.Invoke($"installing {pkg.PackagePath} from {pkg.DownloadUrl}");
                 Directory.CreateDirectory(downloadsDir);
@@ -430,7 +492,7 @@ public static class AndroidSdkInstaller
                 try
                 {
                     download(pkg.DownloadUrl, zipPath);
-                    VerifySha1(zipPath, pkg.Sha1Hex);
+                    VerifySha1(zipPath, pkg.Sha1Hex, requireChecksum: isDefaultRepo);
                     ExtractZipWithOptionalPrefix(zipPath, tagDir, "x86_64");
                 }
                 finally
@@ -570,10 +632,57 @@ public static class AndroidSdkInstaller
         return baseUrl + trimmed.TrimStart('/');
     }
 
-    private static void VerifySha1(string filePath, string? expectedSha1Hex)
+    internal static void ValidateDownloadUrl(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url.Trim(), UriKind.Absolute, out Uri? uri))
+            throw new InvalidOperationException($"invalid download URL '{url}'");
+
+        if (uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+            return;
+
+        if (uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
+        {
+            string host = uri.DnsSafeHost;
+            bool isLoopback = uri.IsLoopback ||
+                              host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                              host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+                              host.Equals("::1", StringComparison.OrdinalIgnoreCase);
+            if (isLoopback || IsInsecureHttpAllowed())
+                return;
+
+            throw new InvalidOperationException(
+                $"refusing insecure HTTP download URL '{url}'; use https:// (or set BEDD_ALLOW_INSECURE_HTTP=1 to override)");
+        }
+
+        throw new InvalidOperationException(
+            $"unsupported download URL scheme '{uri.Scheme}' in '{url}'; expected https://");
+    }
+
+    private static bool IsInsecureHttpAllowed()
+    {
+        string? val = Environment.GetEnvironmentVariable("BEDD_ALLOW_INSECURE_HTTP");
+        if (string.IsNullOrWhiteSpace(val))
+            return false;
+        string trimmed = val.Trim();
+        return trimmed.Equals("1", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("true", StringComparison.OrdinalIgnoreCase) ||
+               trimmed.Equals("yes", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsDefaultGoogleRepo(string repoBaseUrl) =>
+        string.Equals(repoBaseUrl.Trim(), DefaultRepoBaseUrl, StringComparison.OrdinalIgnoreCase);
+
+    internal static void VerifySha1(string filePath, string? expectedSha1Hex, bool requireChecksum = false)
     {
         if (string.IsNullOrWhiteSpace(expectedSha1Hex))
+        {
+            if (requireChecksum)
+            {
+                throw new InvalidDataException(
+                    $"missing SHA-1 checksum for '{Path.GetFileName(filePath)}'; refusing unverified download");
+            }
             return;
+        }
         string expected = expectedSha1Hex.Trim();
         using FileStream fs = File.OpenRead(filePath);
         byte[] hash = SHA1.HashData(fs);
@@ -641,11 +750,15 @@ public static class AndroidSdkInstaller
         }
     }
 
-    private static string FetchString(string url) =>
-        Http.GetStringAsync(url).GetAwaiter().GetResult();
+    private static string FetchString(string url)
+    {
+        ValidateDownloadUrl(url);
+        return Http.GetStringAsync(url).GetAwaiter().GetResult();
+    }
 
     private static void DownloadFile(string url, string destPath, Action<string>? notice)
     {
+        ValidateDownloadUrl(url);
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(destPath))!);
         string tmp = destPath + ".part";
         try

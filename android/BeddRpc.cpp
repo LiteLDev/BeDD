@@ -2,6 +2,7 @@
 #include "MiniPng.h"
 #include "SymbolProbe.h"
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #ifdef __ANDROID__
@@ -123,6 +124,7 @@ bool writeRunFile(
                 return false;
             }
         }
+        (void)::chmod(tmpPath.c_str(), 0600);
 
         std::filesystem::rename(tmpPath, path, ec);
         if (ec) {
@@ -130,6 +132,7 @@ bool writeRunFile(
             if (errorOut) *errorOut = "failed to rename run file: " + ec.message();
             return false;
         }
+        (void)::chmod(path.c_str(), 0600);
         return true;
     } catch (std::exception const& e) {
         if (errorOut) *errorOut = e.what();
@@ -235,9 +238,7 @@ ws::Handlers makeRpcHandlers(std::shared_ptr<RuntimeState> state) {
         std::string const op = req["op"].get<std::string>();
 
         if (op == "ping") {
-            ClientSize const    sz            = getSize();
-            OreUiStatus const   oreStatus     = getOreUiStatus();
-            GameOpsStatus const gameOpsStatus = getGameOpsStatus();
+            ClientSize const sz = getSize();
             resp["ok"]          = true;
             resp["protocol"]    = kProtocolVersion;
             resp["kind"]        = "client";
@@ -248,14 +249,18 @@ ws::Handlers makeRpcHandlers(std::shared_ptr<RuntimeState> state) {
             resp["port"]        = state->getPort ? state->getPort() : 0;
             resp["defaultMode"] = "input";
             resp["client"]      = {
+                {"w",      sz.width },
+                {"h",      sz.height},
                 {"width",  sz.width },
                 {"height", sz.height},
             };
             resp["modes"] = {
-                {"bedboo", gameOpsStatus.updateHooked    },
-                {"ui",     gameOpsStatus.canJsonUi       },
-                {"oreui",  oreStatus.available           },
-                {"input",  gameOpsStatus.canInput || true},
+                {"bedboo",
+                 nlohmann::json::array(
+                     {"world", "look", "input", "slot", "action", "button", "settings", "send", "stack", "timescale", "join", "tap"}
+                 )                                                                     },
+                {"input",  nlohmann::json::array({"release", "flush", "window", "screenshot"})},
+                {"ui",     nlohmann::json::array({"ui", "oreui"})                      },
             };
             resp["ops"] = nlohmann::json::array({
                 "ping",
@@ -433,6 +438,9 @@ ws::Handlers makeRpcHandlers(std::shared_ptr<RuntimeState> state) {
                 return;
             }
 
+            int const origW = w;
+            int const origH = h;
+
             if (hasRegion) {
                 std::vector<uint8_t> cropped;
                 int                  cw = 0;
@@ -470,14 +478,16 @@ ws::Handlers makeRpcHandlers(std::shared_ptr<RuntimeState> state) {
                 return;
             }
 
-            std::string b64 = encodeBase64(png.data(), png.size());
-            resp["ok"]      = true;
-            resp["format"]  = "png";
-            resp["width"]   = w;
-            resp["height"]  = h;
-            resp["bytes"]   = static_cast<uint64_t>(png.size());
-            resp["data"]    = std::move(b64);
-            resp["source"]  = "egl";
+            std::string b64    = encodeBase64(png.data(), png.size());
+            resp["ok"]         = true;
+            resp["format"]     = "png";
+            resp["width"]      = w;
+            resp["height"]     = h;
+            resp["origWidth"]  = origW;
+            resp["origHeight"] = origH;
+            resp["bytes"]      = static_cast<uint64_t>(png.size());
+            resp["data"]       = std::move(b64);
+            resp["source"]     = "egl";
             conn->sendText(resp.dump());
             return;
         }
@@ -595,7 +605,16 @@ ws::Handlers makeRpcHandlers(std::shared_ptr<RuntimeState> state) {
 
             if (action == "audio") {
                 bool muted = true;
-                if (req.contains("muted")) {
+                if (req.contains("on")) {
+                    if (!req["on"].is_boolean()) {
+                        resp["ok"]    = false;
+                        resp["error"] = "manager audio on must be a boolean";
+                        resp["code"]  = "bad_request";
+                        conn->sendText(resp.dump());
+                        return;
+                    }
+                    muted = !req["on"].get<bool>();
+                } else if (req.contains("muted")) {
                     if (!req["muted"].is_boolean()) {
                         resp["ok"]    = false;
                         resp["error"] = "manager audio muted must be a boolean";
@@ -621,6 +640,7 @@ ws::Handlers makeRpcHandlers(std::shared_ptr<RuntimeState> state) {
 
                 resp["ok"]              = true;
                 resp["action"]          = "audio";
+                resp["audio"]           = !muteRes.muted;
                 resp["muted"]           = muteRes.muted;
                 resp["mode"]            = muteRes.mode;
                 resp["fmodLoaded"]      = muteRes.fmodLoaded;

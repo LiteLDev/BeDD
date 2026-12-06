@@ -16,12 +16,14 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -39,6 +41,7 @@ using EglQuerySurfaceFn          = unsigned int (*)(void*, void*, int, int*);
 using EglGetCurrentContextFn     = void* (*)();
 using GlReadPixelsFn             = void (*)(int, int, int, int, unsigned int, unsigned int, void*);
 using GlGetIntegervFn            = void (*)(unsigned int, int*);
+using GlGetStringFn              = unsigned char const* (*)(unsigned int);
 using GlPixelStoreiFn            = void (*)(unsigned int, int);
 using GlGenFramebuffersFn        = void (*)(int, unsigned int*);
 using GlDeleteFramebuffersFn     = void (*)(int, unsigned int const*);
@@ -69,6 +72,7 @@ constexpr int          kEglHeight                 = 0x3056;
 constexpr unsigned int kGlRgba                    = 0x1908u;
 constexpr unsigned int kGlRgba8                   = 0x8058u;
 constexpr unsigned int kGlUnsignedByte            = 0x1401u;
+constexpr unsigned int kGlVersion                 = 0x1F02u;
 constexpr unsigned int kGlPackRowLength           = 0x0D02u;
 constexpr unsigned int kGlPackSkipRows            = 0x0D03u;
 constexpr unsigned int kGlPackSkipPixels          = 0x0D04u;
@@ -78,6 +82,7 @@ constexpr unsigned int kGlColorBufferBit          = 0x00004000u;
 constexpr unsigned int kGlNearest                 = 0x2600u;
 constexpr unsigned int kGlLinear                  = 0x2601u;
 constexpr unsigned int kGlFramebuffer             = 0x8D40u;
+constexpr unsigned int kGlFramebufferBinding      = 0x8CA6u;
 constexpr unsigned int kGlRenderbuffer            = 0x8D41u;
 constexpr unsigned int kGlRenderbufferBinding     = 0x8CA7u;
 constexpr unsigned int kGlColorAttachment0        = 0x8CE0u;
@@ -115,6 +120,7 @@ std::atomic<void*> gEglQuerySurface{nullptr};
 std::atomic<void*> gEglGetCurrentContext{nullptr};
 std::atomic<void*> gGlReadPixels{nullptr};
 std::atomic<void*> gGlGetIntegerv{nullptr};
+std::atomic<void*> gGlGetString{nullptr};
 std::atomic<void*> gGlPixelStorei{nullptr};
 std::atomic<void*> gGlGenFramebuffers{nullptr};
 std::atomic<void*> gGlDeleteFramebuffers{nullptr};
@@ -184,6 +190,7 @@ struct StreamGlFuncs {
     bool                        hasGles3       = false;
     GlReadPixelsFn              readPixels     = nullptr;
     GlGetIntegervFn             getInt         = nullptr;
+    GlGetStringFn               getString      = nullptr;
     GlPixelStoreiFn             pixelStore     = nullptr;
     GlGenFramebuffersFn         genFbo         = nullptr;
     GlDeleteFramebuffersFn      delFbo         = nullptr;
@@ -211,26 +218,30 @@ struct StreamGlFuncs {
 };
 
 struct StreamGlState {
-    void*                                     context       = nullptr;
-    int                                       width         = 0;
-    int                                       height        = 0;
-    unsigned int                              fbo           = 0;
-    unsigned int                              rbo           = 0;
-    std::array<unsigned int, kStreamPboCount> pbos          = {0u, 0u, 0u};
-    std::array<void*, kStreamPboCount>        pboSyncs      = {nullptr, nullptr, nullptr};
-    std::array<bool, kStreamPboCount>         pboPending    = {false, false, false};
-    std::array<int, kStreamPboCount>          pboWidth      = {0, 0, 0};
-    std::array<int, kStreamPboCount>          pboHeight     = {0, 0, 0};
-    std::array<int, kStreamPboCount>          pboOrigWidth  = {0, 0, 0};
-    std::array<int, kStreamPboCount>          pboOrigHeight = {0, 0, 0};
-    int                                       writeIdx      = 0;
-    int                                       readIdx       = 0;
-    int                                       pendingCount  = 0;
-    unsigned int                              blitFilter    = kGlLinear;
-    bool                                      blitVerified  = false;
-    bool                                      pboReady      = false;
-    bool                                      pboFailed     = false;
-    int64_t                                   nextCaptureUs = 0;
+    void*                                     context           = nullptr;
+    bool                                      isGles3Context    = false;
+    bool                                      glesVersionProbed = false;
+    int                                       width             = 0;
+    int                                       height            = 0;
+    int                                       lastSrcW          = 0;
+    int                                       lastSrcH          = 0;
+    unsigned int                              fbo               = 0;
+    unsigned int                              rbo               = 0;
+    std::array<unsigned int, kStreamPboCount> pbos              = {0u, 0u, 0u};
+    std::array<void*, kStreamPboCount>        pboSyncs          = {nullptr, nullptr, nullptr};
+    std::array<bool, kStreamPboCount>         pboPending        = {false, false, false};
+    std::array<int, kStreamPboCount>          pboWidth          = {0, 0, 0};
+    std::array<int, kStreamPboCount>          pboHeight         = {0, 0, 0};
+    std::array<int, kStreamPboCount>          pboOrigWidth      = {0, 0, 0};
+    std::array<int, kStreamPboCount>          pboOrigHeight     = {0, 0, 0};
+    int                                       writeIdx          = 0;
+    int                                       readIdx           = 0;
+    int                                       pendingCount      = 0;
+    unsigned int                              blitFilter        = kGlLinear;
+    bool                                      blitVerified      = false;
+    bool                                      pboReady          = false;
+    bool                                      pboFailed         = false;
+    int64_t                                   nextCaptureUs     = 0;
     StreamGlFuncs                             gl;
 };
 
@@ -287,6 +298,7 @@ void resolveEglAndGlSymbols() {
     auto const glLibs = {"libGLESv3.so", "libGLESv2.so", "libEGL.so"};
     resolveOneSymbol(gGlReadPixels, "glReadPixels", glLibs);
     resolveOneSymbol(gGlGetIntegerv, "glGetIntegerv", glLibs);
+    resolveOneSymbol(gGlGetString, "glGetString", glLibs);
     resolveOneSymbol(gGlPixelStorei, "glPixelStorei", glLibs);
     resolveOneSymbol(gGlGenFramebuffers, "glGenFramebuffers", glLibs);
     resolveOneSymbol(gGlDeleteFramebuffers, "glDeleteFramebuffers", glLibs);
@@ -496,12 +508,41 @@ void computeStreamTargetSize(int srcW, int srcH, int maxWidth, int& dstW, int& d
     }
 }
 
+bool probeIsGles3Context(GlGetStringFn getStringFn) {
+    if (!getStringFn) {
+        return false;
+    }
+    unsigned char const* raw = getStringFn(kGlVersion);
+    if (!raw) {
+        return false;
+    }
+    std::string_view const     ver(reinterpret_cast<char const*>(raw));
+    constexpr std::string_view kPrefix = "OpenGL ES ";
+    size_t const               pos     = ver.find(kPrefix);
+    if (pos == std::string_view::npos) {
+        return false;
+    }
+    size_t i = pos + kPrefix.size();
+    if (i >= ver.size() || ver[i] < '0' || ver[i] > '9') {
+        return false;
+    }
+    int major = 0;
+    while (i < ver.size() && ver[i] >= '0' && ver[i] <= '9') {
+        if (major < 100) {
+            major = major * 10 + (ver[i] - '0');
+        }
+        ++i;
+    }
+    return major >= 3;
+}
+
 void populateStreamGlFuncs(StreamGlFuncs& gl) {
     if (gl.loaded) {
         return;
     }
     gl.readPixels     = reinterpret_cast<GlReadPixelsFn>(gGlReadPixels.load(std::memory_order_acquire));
     gl.getInt         = reinterpret_cast<GlGetIntegervFn>(gGlGetIntegerv.load(std::memory_order_acquire));
+    gl.getString      = reinterpret_cast<GlGetStringFn>(gGlGetString.load(std::memory_order_acquire));
     gl.pixelStore     = reinterpret_cast<GlPixelStoreiFn>(gGlPixelStorei.load(std::memory_order_acquire));
     gl.genFbo         = reinterpret_cast<GlGenFramebuffersFn>(gGlGenFramebuffers.load(std::memory_order_acquire));
     gl.delFbo         = reinterpret_cast<GlDeleteFramebuffersFn>(gGlDeleteFramebuffers.load(std::memory_order_acquire));
@@ -597,6 +638,8 @@ void destroyStreamGlResources(StreamGlState& st, bool deleteOnGl) {
     st.pendingCount = 0;
     st.width        = 0;
     st.height       = 0;
+    st.lastSrcW     = 0;
+    st.lastSrcH     = 0;
     st.blitFilter   = kGlLinear;
     st.blitVerified = false;
     st.pboReady     = false;
@@ -744,8 +787,8 @@ void stopStreamEncoderThread() {
         gStreamStaging.ready = false;
         gStreamStagingReady.store(false, std::memory_order_release);
         gStreamStaging.rgba.clear();
+        gStreamThreadStop.store(true, std::memory_order_release);
     }
-    gStreamThreadStop.store(true, std::memory_order_release);
     gStreamFrameCv.notify_all();
 
     std::lock_guard lock(gStreamThreadMutex);
@@ -779,12 +822,21 @@ void handleStreamCaptureOnEglThread(int surfaceW, int surfaceH) {
 
     if (curCtx != st.context) {
         destroyStreamGlResources(st, false);
-        st.context       = curCtx;
-        st.pboFailed     = false;
-        st.nextCaptureUs = 0;
+        st.context           = curCtx;
+        st.isGles3Context    = false;
+        st.glesVersionProbed = false;
+        st.pboFailed         = false;
+        st.nextCaptureUs     = 0;
+    }
+    if (eglGetCtxFn != nullptr && curCtx == nullptr) {
+        return;
     }
 
     populateStreamGlFuncs(st.gl);
+    if (!st.glesVersionProbed && st.gl.getString) {
+        st.isGles3Context    = probeIsGles3Context(st.gl.getString);
+        st.glesVersionProbed = true;
+    }
 
     int64_t const nowUs      = steadyNowUs();
     int const     targetFps  = std::clamp(gStreamTargetFps.load(std::memory_order_relaxed), 1, 60);
@@ -808,12 +860,14 @@ void handleStreamCaptureOnEglThread(int surfaceW, int surfaceH) {
     }
 
     auto const& gl         = st.gl;
-    bool const  hasGles3   = gl.hasGles3;
+    bool const  hasGles3   = gl.hasGles3 && st.isGles3Context;
     bool const  savedGles3 = hasGles3;
 
     // Save GL state and restore unconditionally on scope exit
     int           prevReadFbo       = 0;
     int           prevDrawFbo       = 0;
+    int           prevFbo           = 0;
+    bool          savedGles2Fbo     = false;
     int           prevPbo           = 0;
     int           prevPackAlign     = 4;
     int           prevPackRowLength = 0;
@@ -827,6 +881,9 @@ void handleStreamCaptureOnEglThread(int surfaceW, int surfaceH) {
         gl.getInt(kGlPackRowLength, &prevPackRowLength);
         gl.getInt(kGlPackSkipRows, &prevPackSkipRows);
         gl.getInt(kGlPackSkipPixels, &prevPackSkipPix);
+    } else if (gl.getInt && gl.bindFbo) {
+        gl.getInt(kGlFramebufferBinding, &prevFbo);
+        savedGles2Fbo = true;
     }
     if (gl.getInt) {
         gl.getInt(kGlPackAlignment, &prevPackAlign);
@@ -837,9 +894,11 @@ void handleStreamCaptureOnEglThread(int surfaceW, int surfaceH) {
 
     struct GlStateGuard {
         bool                savedGles3;
+        bool                savedGles2Fbo;
         unsigned char       prevScissor;
         int                 prevReadFbo;
         int                 prevDrawFbo;
+        int                 prevFbo;
         int                 prevPbo;
         int                 prevPackAlign;
         int                 prevPackRowLength;
@@ -867,15 +926,19 @@ void handleStreamCaptureOnEglThread(int surfaceW, int surfaceH) {
                     pixelStoreFn(kGlPackSkipRows, prevPackSkipRows);
                     pixelStoreFn(kGlPackSkipPixels, prevPackSkipPix);
                 }
+            } else if (savedGles2Fbo && bindFboFn) {
+                bindFboFn(kGlFramebuffer, static_cast<unsigned int>(prevFbo));
             }
             if (pixelStoreFn) {
                 pixelStoreFn(kGlPackAlignment, prevPackAlign);
             }
         }
     } guard{savedGles3,
+            savedGles2Fbo,
             prevScissor,
             prevReadFbo,
             prevDrawFbo,
+            prevFbo,
             prevPbo,
             prevPackAlign,
             prevPackRowLength,
@@ -921,6 +984,8 @@ void handleStreamCaptureOnEglThread(int surfaceW, int surfaceH) {
             if (fboStatus == kGlFramebufferComplete && glErr == 0u && st.fbo != 0u && st.rbo != 0u && allPbosOk) {
                 st.width        = dstW;
                 st.height       = dstH;
+                st.lastSrcW     = srcW;
+                st.lastSrcH     = srcH;
                 st.writeIdx     = 0;
                 st.readIdx      = 0;
                 st.pendingCount = 0;
@@ -1038,6 +1103,13 @@ void handleStreamCaptureOnEglThread(int surfaceW, int surfaceH) {
         gl.bindFbo(kGlReadFramebuffer, 0u);
         gl.bindFbo(kGlDrawFramebuffer, st.fbo);
 
+        if (srcW != st.lastSrcW || srcH != st.lastSrcH) {
+            st.lastSrcW     = srcW;
+            st.lastSrcH     = srcH;
+            st.blitFilter   = kGlLinear;
+            st.blitVerified = false;
+        }
+
         if (!st.blitVerified) {
             for (int i = 0; i < 16 && gl.getErr() != 0u; ++i) {
             }
@@ -1105,6 +1177,8 @@ void handleStreamCaptureOnEglThread(int surfaceW, int surfaceH) {
         gl.pixelStore(kGlPackRowLength, 0);
         gl.pixelStore(kGlPackSkipRows, 0);
         gl.pixelStore(kGlPackSkipPixels, 0);
+    } else if (savedGles2Fbo && gl.bindFbo) {
+        gl.bindFbo(kGlFramebuffer, 0u);
     }
     if (gl.pixelStore) {
         gl.pixelStore(kGlPackAlignment, 1);
@@ -1517,16 +1591,25 @@ public:
         mBoundPort.store(boundPort, std::memory_order_release);
         bedd::android::announceEndpointLogcat(boundPort, token, startedAtIso, state->runtime);
 
-        mRunFilePath       = ctx.dataDir() / "bedd_run.json";
-        mSharedRunFilePath = "/sdcard/Android/media/org.levimc.launcher/bedd_run.json";
+        mRunFilePath = ctx.dataDir() / "bedd_run.json";
+        mSharedRunFilePath.clear();
 
         std::string err;
         if (!bedd::android::writeRunFile(mRunFilePath, boundPort, token, startedAtIso, &err)) {
             log.warn("BeDD failed to write {}: {}", mRunFilePath.string(), err);
         }
-        if (mSharedRunFilePath != mRunFilePath) {
-            std::string sharedErr;
-            (void)bedd::android::writeRunFile(mSharedRunFilePath, boundPort, token, startedAtIso, &sharedErr);
+
+        char const* const pub         = std::getenv("BEDD_ANDROID_SHARED_RUNFILE");
+        bool const        writeShared = (pub != nullptr && std::string_view(pub) == "1");
+        if (writeShared) {
+            std::filesystem::path sharedPath = "/sdcard/Android/media/org.levimc.launcher/bedd_run.json";
+            if (sharedPath != mRunFilePath) {
+                mSharedRunFilePath = std::move(sharedPath);
+                std::string sharedErr;
+                if (!bedd::android::writeRunFile(mSharedRunFilePath, boundPort, token, startedAtIso, &sharedErr)) {
+                    log.warn("BeDD failed to write {}: {}", mSharedRunFilePath.string(), sharedErr);
+                }
+            }
         }
 
         log.info(

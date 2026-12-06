@@ -484,6 +484,7 @@ bool Connection::send(uint8_t opcode, std::initializer_list<std::string_view> pa
     std::lock_guard lock(mSendMutex);
     if (mClosed.load(std::memory_order_acquire) || mCloseSent) return false;
     if (sendFrame(opcode, parts)) return true;
+    mCloseSent = true;
     mClosed.store(true, std::memory_order_release);
     return false;
 }
@@ -521,6 +522,7 @@ bool Connection::sendBinaryStream(std::string_view data, int maxStallMs, bool* d
         if (droppedOut) *droppedOut = true;
         return true;
     }
+    mCloseSent = true;
     mClosed.store(true, std::memory_order_release);
     return false;
 }
