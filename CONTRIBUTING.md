@@ -61,10 +61,18 @@ a Bedrock Dedicated Server) and the app `BeDD.exe` (C# in `app/`), which sets up
 App: `app/BeDD.slnx` = `app/BeDD/BeDD.csproj` (.NET 10, `WinExe`, NativeAOT, Win32 via CsWin32 and
 `app/BeDD/NativeMethods.txt`) + `app/BeDD.Tests` (xunit v3). `Program.cs` opens the manager window without
 arguments, else runs the command line attached to the parent console. `app/BeDD/Cli/`: `Dispatcher`, `Registry`,
-`Help`, `Ctx` (output), one file per command or small group. `app/BeDD/Core/`: shared by commands and window
-(`Paths`, `Discovery`, `Instances`, the WebSocket client, launching, mod install, servers, `BuildInfo`).
+`Help`, `Ctx` (output), one file per command or small group (including `AndroidCommands.cs` for `BeDD.exe android`).
+`app/BeDD/Core/`: shared by commands and window (`Paths`, `Discovery`, `Instances`, the WebSocket client, launching,
+mod install, servers, `BuildInfo`), plus the Android subsystem (`AdbClient`, `AndroidSdkInstaller`, `AndroidVmManager`,
+`AndroidGoogleAuth`, `AndroidModDeploy`, `AndroidProxyServer`, `AndroidEmulatorWindow`).
 `app/BeDD/Gui/`: the manager window (`ManagerApp`, DWM thumbnails, attached over each game's WebSocket; `InputForwarder`
-sends the user's input to the game they control).
+sends the user's input to the game they control; `WicImageDecoder` decodes JPEG/PNG and parses `BDFR` binary stream
+frames for headless/device Android previews).
+
+Android native mod (`android/`): C++20 ARM64 PreLoader mod (`libbedd_android.so` + `manifest.json`), built with CMake
+and the Android NDK (`BeddAndroidMod.cpp`, `BeddRpc.cpp`, `PosixWsServer.cpp`, `GameAnchors.cpp`, `SymbolProbe.cpp`,
+`OreUiAndroid.cpp`, `UiJsonAndroid.cpp`, `BeddGameOps.cpp`, `BeddNetOps.cpp`, `MiniPng.cpp`, `MiniJpeg.cpp`,
+`BeddSelftestMain.cpp`).
 
 Other: `spec/bedd.asyncapi.yaml` (protocol), `tests/ws/`, `tests/installer/`, `packaging/wix/` (`Package/` MSI,
 `Bundle/` setup.exe), `tools/showcase/`, `.github/workflows/` (`build.yml`, `release.yml`),
@@ -76,6 +84,7 @@ Other: `spec/bedd.asyncapi.yaml` (protocol), `tests/ws/`, `tests/installer/`, `p
 |---|---|---|
 | mod, client | Windows x64, xmake, VS Build Tools with MSVC 14.4x+, LLVM `clang-cl` on `PATH` (`xmake.lua` sets toolchain `clang-cl`) | `xmake f -P . -y -m release -p windows --target_type=client` then `xmake -P . -y` → `bin\BeDD\` (DLL, manifest) |
 | mod, server | same | `--target_type=server` → `bin\BeDD-server\` (platform `server`); `BeDD.exe server init` installs it into the server's `mods\BeDD-server\` |
+| mod, android | Android NDK (r26+), CMake 3.22+, Ninja | `cmake -S android -B build-android -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26` then `cmake --build build-android --target bedd_android bedd_android_selftest bedd_android_levipack` → `build-android/bedd_android-<version>-arm64-v8a.levipack` |
 | app | .NET 10 SDK | `dotnet build app/BeDD.slnx` |
 | app, NativeAOT | + VS C++ tools, `vswhere.exe` on `PATH` (`%ProgramFiles(x86)%\Microsoft Visual Studio\Installer`) | `dotnet publish app/BeDD/BeDD.csproj -c Release -o bin\app` |
 | installers | WiX from NuGet; release layout in `bin\release\BeDD` (`.github/actions/stage`) | `dotnet build packaging/wix/Bundle/BeDD.Bundle.wixproj -c Release -p:Platform=x64` |
@@ -125,6 +134,28 @@ dotnet build packaging/wix/Bundle/BeDD.Bundle.wixproj -c Release -p:Platform=x64
   `setup.exe` with an English/Chinese UI from `bin\release\BeDD`, which `.github/actions/stage` makes from `bin\app`,
   `bin\BeDD`, `bin\BeDD-server` and the spec. The version comes from `app/BeDD/BeDD.csproj`, or `-p:ProductVersion=`.
 
+#### Android native mod (`android/`, ARM64)
+
+Cross-compile `libbedd_android.so`, the standalone `bedd_android_selftest` binary, and the `.levipack` archive with
+CMake, Ninja, and the Android NDK (`ANDROID_NDK_HOME`):
+
+```bash
+cmake -S android -B build-android -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=arm64-v8a \
+  -DANDROID_PLATFORM=android-26
+cmake --build build-android --target bedd_android bedd_android_selftest bedd_android_levipack
+```
+
+- Targets: `bedd_android` (`libbedd_android.so`), `bedd_android_selftest` (standalone ARM64 self-test without
+  `libpreloader.so`), and `bedd_android_levipack` (`bedd_android-<version>-arm64-v8a.levipack` packaging
+  `bedd_android/manifest.json` + `bedd_android/libbedd_android.so`).
+- `android/manifest.json` carries its own semver version independently of `app/BeDD/BeDD.csproj`.
+- Android C# code lives in `app/BeDD/Cli/AndroidCommands.cs`, `app/BeDD/Core/AdbClient.cs`,
+  `AndroidSdkInstaller.cs`, `AndroidVmManager.cs`, `AndroidGoogleAuth.cs`, `AndroidModDeploy.cs`,
+  `AndroidProxyServer.cs`, `AndroidEmulatorWindow.cs`, and `app/BeDD/Gui/WicImageDecoder.cs`.
+
 ### Testing
 
 - `dotnet test app/BeDD.slnx`.
@@ -142,8 +173,9 @@ dotnet build packaging/wix/Bundle/BeDD.Bundle.wixproj -c Release -p:Platform=x64
   (leave the game running on exit), `--watch-only` (only watch). `dev.stop` and `dev.restart` go in the watch log's
   folder. It closes only its own clone's games, holds `%LOCALAPPDATA%\BeDD\locks\dev-<slot>.lock` and blocks the
   shell.
-- CI (`build.yml`) builds both targets, checks `BuildInfo`, runs `dotnet test`, publishes, builds and tests the
-  installers and validates the AsyncAPI spec. It must pass before merge.
+- CI (`build.yml`) builds both Windows mod targets, checks `BuildInfo`, runs `dotnet test`, publishes, builds and tests
+  the installers, validates the AsyncAPI spec, and runs a parallel `build-android` job on Ubuntu to build and checksum
+  the ARM64 `.levipack`. It must pass before merge.
 
 ### Code rules
 
@@ -219,10 +251,12 @@ dotnet build packaging/wix/Bundle/BeDD.Bundle.wixproj -c Release -p:Platform=x64
    entries of `CHANGELOG.md` to `## [<version>]` with the date, and add its compare link at the bottom.
 2. Check `BuildInfo` against `xmake.lua` (above) and that `ping`.`protocol` and the spec's version agree.
 3. Tag the commit `v<version>` and push the tag. `release.yml` checks that the csproj and both mod manifests carry
-   the tag's version and that CHANGELOG has its section (the release notes), builds both mod targets and
-   `BeDD.exe`, and attaches `bedd-windows-x64-setup.exe`, `bedd-windows-x64.msi` (per user,
-   `%LOCALAPPDATA%\Programs\BeDD`) and `bedd-windows-x64.zip`, all with the layout `BeDD/BeDD.exe`,
-   `BeDD/mod/BeDD/`, `BeDD/mod/BeDD-server/`, `BeDD/spec/`. Keep it: `BeDD.exe` installs the modules from the
+   the tag's version and that CHANGELOG has its section (the release notes), builds both Windows mod targets,
+   `BeDD.exe`, and the Android ARM64 `.levipack` (verifying `android/manifest.json` semver independently), and attaches
+   `bedd-windows-x64-setup.exe`, `bedd-windows-x64.msi` (per user, `%LOCALAPPDATA%\Programs\BeDD`),
+   `bedd-windows-x64.zip` (all with the layout `BeDD/BeDD.exe`, `BeDD/mod/BeDD/`, `BeDD/mod/BeDD-server/`,
+   `BeDD/spec/`), and `bedd_android-<androidVersion>-arm64-v8a.levipack` + `.sha256` (for
+   `BeDD.exe android mod install --download`). Keep the Windows layout: `BeDD.exe` installs the modules from the
    `mod\` folder next to it.
 
 ## License

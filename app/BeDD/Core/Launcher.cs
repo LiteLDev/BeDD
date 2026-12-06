@@ -399,13 +399,23 @@ public static class Launcher
     }
 
     // The process of a discovery file still is that game (and not an unrelated process that got the
-    // pid of a game that died without deleting its file): its exe lies under the file's instanceDir.
+    // pid of a game that died without deleting its file): its exe lies under the file's instanceDir,
+    // or for an Android ADB bridge proxy (instanceDir == "") it is BeDD.exe itself.
     public static bool IsBeDDProcess(GameEndpoint ep)
     {
-        if (ep.InstanceDir.Length == 0)
-            return false;
         string? exe = ImagePath(ep.Pid);
-        return exe is not null && IsUnder(exe, ep.InstanceDir);
+        if (exe is null)
+            return false;
+        if (ep.InstanceDir.Length == 0)
+        {
+            if (!ep.Instance.StartsWith("android:", StringComparison.OrdinalIgnoreCase) &&
+                !ep.Instance.StartsWith("android-vm:", StringComparison.OrdinalIgnoreCase) &&
+                !ep.Instance.StartsWith("android-device:", StringComparison.OrdinalIgnoreCase))
+                return false;
+            return string.Equals(Path.GetFileName(exe), "BeDD.exe", StringComparison.OrdinalIgnoreCase) ||
+                   (Environment.ProcessPath is { Length: > 0 } self && SamePath(exe, self));
+        }
+        return IsUnder(exe, ep.InstanceDir);
     }
 
     public static string? ImagePath(int pid)

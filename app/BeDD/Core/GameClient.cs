@@ -1,5 +1,7 @@
 using System.Buffers;
 using System.Collections.Concurrent;
+using System.Net.Http;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
@@ -34,6 +36,15 @@ public sealed class GameClient : IAsyncDisposable, IDisposable
     public const int MaxMessageBytes = 16 << 20;
 
     public static readonly TimeSpan DefaultCallTimeout = TimeSpan.FromSeconds(10);
+
+    private static readonly SocketsHttpHandler s_httpHandler = new()
+    {
+        UseProxy = false, // loopback; never a system proxy
+        Proxy = null,
+        ConnectCallback = ConnectNoDelayAsync,
+    };
+
+    private static readonly HttpMessageInvoker s_httpInvoker = new(s_httpHandler);
 
     private readonly ClientWebSocket _ws;
     private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonObject>> _pending = new();
@@ -76,7 +87,6 @@ public sealed class GameClient : IAsyncDisposable, IDisposable
         if (!Uri.TryCreate(endpoint.Url, UriKind.Absolute, out var uri) || (uri.Scheme != "ws" && uri.Scheme != "wss"))
             throw new GameClientException("connect", $"'{endpoint.Url}' is not a WebSocket url");
         var ws = new ClientWebSocket();
-        ws.Options.Proxy = null; // loopback; never a system proxy
         ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(15);
         if (endpoint.Token.Length > 0)
             ws.Options.SetRequestHeader("Authorization", "Bearer " + endpoint.Token);
@@ -84,7 +94,7 @@ public sealed class GameClient : IAsyncDisposable, IDisposable
         cts.CancelAfter(timeout);
         try
         {
-            await ws.ConnectAsync(uri, cts.Token).ConfigureAwait(false);
+            await ws.ConnectAsync(uri, s_httpInvoker, cts.Token).ConfigureAwait(false);
         }
         catch (Exception e) when (e is WebSocketException or OperationCanceledException or IOException
                                       or System.Net.Http.HttpRequestException)
@@ -97,6 +107,22 @@ public sealed class GameClient : IAsyncDisposable, IDisposable
         var client = new GameClient(endpoint, ws);
         client._receiveLoop = Task.Run(client.ReceiveLoop);
         return client;
+    }
+
+    private static async ValueTask<Stream> ConnectNoDelayAsync(SocketsHttpConnectionContext context, CancellationToken cancel)
+    {
+        var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
+        try
+        {
+            await socket.ConnectAsync(context.DnsEndPoint, cancel).ConfigureAwait(false);
+            socket.NoDelay = true;
+            return new NetworkStream(socket, ownsSocket: true);
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
     }
 
     public static bool IsOk(JsonObject? reply) =>

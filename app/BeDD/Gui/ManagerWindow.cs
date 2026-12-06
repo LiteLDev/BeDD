@@ -44,7 +44,7 @@ internal sealed unsafe class ManagerWindow
     private const int HTCLIENT = 1, WheelDelta = 120;
     private const uint IACE_DEFAULT = 0x10;
     private const uint LLKHF_EXTENDED = 0x01, LLKHF_UP = 0x80;
-    private const uint WM_APP_CHANGED = WM_APP + 1, WM_APP_STOP = WM_APP + 2, WM_APP_EXIT = WM_APP + 3;
+    private const uint WM_APP_CHANGED = WM_APP + 1, WM_APP_STOP = WM_APP + 2, WM_APP_EXIT = WM_APP + 3, WM_APP_FRAME = WM_APP + 4;
     private const uint DWM_TNP_RECTDESTINATION = 0x1, DWM_TNP_OPACITY = 0x4, DWM_TNP_VISIBLE = 0x8, DWM_TNP_SOURCECLIENTAREAONLY = 0x10;
     private const int IdcArrow = 32512, AppIconId = 32512, CfUnicodeText = 13;
     private const nint ENDSESSION_CLOSEAPP = 0x1;
@@ -62,11 +62,21 @@ internal sealed unsafe class ManagerWindow
 
     private readonly GameMonitor _monitor;
     private readonly HashSet<Game> _thumbed = [];
+    private readonly object _dirtyFrameLock = new();
+    private readonly HashSet<Game> _dirtyFrameTiles = [];
+    private readonly HashSet<Game> _pendingFramePaint = [];
     private HWND _hwnd;
     private uint _dpi = 96;
     private HFONT _font, _bold, _small;
+    private HBRUSH _brushBack, _brushCaptionBack, _brushBodyBack, _brushControlledCaption, _brushActiveDot, _brushIdleDot, _brushBadDot;
+    private HDC _backDc;
+    private HBITMAP _backBmp;
+    private HGDIOBJ _backOldBmp;
+    private int _backW, _backH;
     private int _focusPid;
     private int _changePosted;
+    private int _framePosted;
+    private bool _chromeDirty = true;
     private bool _closing;
 
     // The game the user controls, and what goes with it (UI thread only).
@@ -80,11 +90,40 @@ internal sealed unsafe class ManagerWindow
     public ManagerWindow(GameMonitor monitor)
     {
         _monitor = monitor;
-        _monitor.Changed += () =>
-        {
-            if (Interlocked.Exchange(ref _changePosted, 1) == 0)
-                PInvoke.PostMessage(_hwnd, WM_APP_CHANGED, 0, 0);
-        };
+        _monitor.Changed += OnMonitorChanged;
+        _monitor.FrameUpdated += OnFrameUpdated;
+    }
+
+    private void OnMonitorChanged()
+    {
+        if (_closing || _hwnd.IsNull)
+            return;
+        if (Interlocked.Exchange(ref _changePosted, 1) == 0)
+            PInvoke.PostMessage(_hwnd, WM_APP_CHANGED, 0, 0);
+    }
+
+    private void OnFrameUpdated(Game g)
+    {
+        if (_closing || _hwnd.IsNull)
+            return;
+        lock (_dirtyFrameLock)
+            _dirtyFrameTiles.Add(g);
+        if (Interlocked.Exchange(ref _framePosted, 1) == 0)
+            PInvoke.PostMessage(_hwnd, WM_APP_FRAME, 0, 0);
+    }
+
+    private void ClearDirtyFrameTiles()
+    {
+        lock (_dirtyFrameLock)
+            _dirtyFrameTiles.Clear();
+        _pendingFramePaint.Clear();
+    }
+
+    private void InvalidateAll()
+    {
+        _chromeDirty = true;
+        if (!_hwnd.IsNull)
+            PInvoke.InvalidateRect(_hwnd, (RECT*)null, false);
     }
 
     public static string SettingsFile => Path.Combine(Paths.Root, "manager.json");
@@ -129,6 +168,7 @@ internal sealed unsafe class ManagerWindow
         }
         _dpi = Math.Max(96u, PInvoke.GetDpiForWindow(_hwnd));
         MakeFonts();
+        MakeBrushes();
         int dark = 1;
         PInvoke.DwmSetWindowAttribute(_hwnd, DWMWINDOWATTRIBUTE.DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(int));
         RestorePlacement();
@@ -193,6 +233,71 @@ internal sealed unsafe class ManagerWindow
         _font = _bold = _small = default;
     }
 
+    private void MakeBrushes()
+    {
+        DeleteBrushes();
+        _brushBack = PInvoke.CreateSolidBrush(Back);
+        _brushCaptionBack = PInvoke.CreateSolidBrush(CaptionBack);
+        _brushBodyBack = PInvoke.CreateSolidBrush(BodyBack);
+        _brushControlledCaption = PInvoke.CreateSolidBrush(ControlledCaption);
+        _brushActiveDot = PInvoke.CreateSolidBrush(ActiveDot);
+        _brushIdleDot = PInvoke.CreateSolidBrush(IdleDot);
+        _brushBadDot = PInvoke.CreateSolidBrush(BadDot);
+    }
+
+    private void DeleteBrushes()
+    {
+        foreach (var b in new[] { _brushBack, _brushCaptionBack, _brushBodyBack, _brushControlledCaption, _brushActiveDot, _brushIdleDot, _brushBadDot })
+            if (!b.IsNull)
+                PInvoke.DeleteObject(b);
+        _brushBack = _brushCaptionBack = _brushBodyBack = _brushControlledCaption = _brushActiveDot = _brushIdleDot = _brushBadDot = default;
+    }
+
+    private bool EnsureBackbuffer(HDC hdc, int w, int h)
+    {
+        if (!_backDc.IsNull && _backW == w && _backH == h)
+            return true;
+        DisposeBackbuffer();
+        var dc = PInvoke.CreateCompatibleDC(hdc);
+        if (dc.IsNull)
+            return false;
+        var bmp = PInvoke.CreateCompatibleBitmap(hdc, w, h);
+        if (bmp.IsNull)
+        {
+            PInvoke.DeleteDC(dc);
+            return false;
+        }
+        _backOldBmp = PInvoke.SelectObject(dc, bmp);
+        _backDc = dc;
+        _backBmp = bmp;
+        _backW = w;
+        _backH = h;
+        return true;
+    }
+
+    private void DisposeBackbuffer()
+    {
+        if (!_backDc.IsNull)
+        {
+            if (!_backOldBmp.IsNull)
+                PInvoke.SelectObject(_backDc, _backOldBmp);
+            _backOldBmp = default;
+        }
+        if (!_backBmp.IsNull)
+        {
+            PInvoke.DeleteObject(_backBmp);
+            _backBmp = default;
+        }
+        if (!_backDc.IsNull)
+        {
+            PInvoke.DeleteDC(_backDc);
+            _backDc = default;
+        }
+        _backW = 0;
+        _backH = 0;
+        _chromeDirty = true;
+    }
+
     private static LRESULT WndProc(HWND hwnd, uint msg, WPARAM wParam, LPARAM lParam)
     {
         var self = s_current;
@@ -228,7 +333,7 @@ internal sealed unsafe class ManagerWindow
                 Relayout();
                 return true;
             case WM_TIMER:
-                PInvoke.InvalidateRect(hwnd, (RECT*)null, false);
+                InvalidateAll();
                 return true;
             case WM_GETMINMAXINFO:
                 var mmi = (MINMAXINFO*)(nint)lParam;
@@ -245,6 +350,10 @@ internal sealed unsafe class ManagerWindow
             case WM_APP_CHANGED:
                 Volatile.Write(ref _changePosted, 0);
                 Relayout();
+                return true;
+            case WM_APP_FRAME:
+                Volatile.Write(ref _framePosted, 0);
+                InvalidateFrameTiles();
                 return true;
             case WM_LBUTTONDOWN:
                 if (GameAt(lParam) is { } picked && picked.Dest.Contains(PointOf(lParam)))
@@ -283,6 +392,7 @@ internal sealed unsafe class ManagerWindow
                 if (wParam != 0 && !_closing)
                 {
                     _closing = true;
+                    ClearDirtyFrameTiles();
                     // ENDSESSION_CLOSEAPP: the Restart Manager (an installer replacing BeDD.exe) closes
                     // this app alone and waits for it to exit; at a real shutdown the process just ends.
                     bool closeApp = ((nint)lParam & ENDSESSION_CLOSEAPP) != 0;
@@ -294,9 +404,14 @@ internal sealed unsafe class ManagerWindow
                 }
                 return true;
             case WM_DESTROY:
+                _monitor.Changed -= OnMonitorChanged;
+                _monitor.FrameUpdated -= OnFrameUpdated;
+                ClearDirtyFrameTiles();
                 Release("the window closed");
                 PInvoke.KillTimer(hwnd, 1);
                 DropAllThumbs();
+                DisposeBackbuffer();
+                DeleteBrushes();
                 DeleteFonts();
                 PInvoke.PostQuitMessage(0);
                 return true;
@@ -323,6 +438,7 @@ internal sealed unsafe class ManagerWindow
     {
         Release("shutting down");
         _closing = true;
+        ClearDirtyFrameTiles();
         ManagerLog.Write("shutting down: " + why);
         SavePlacement();
         DropAllThumbs();
@@ -369,47 +485,69 @@ internal sealed unsafe class ManagerWindow
             case WM_SYSDEADCHAR:
                 return true;
             case WM_MOUSEMOVE:
-                bool grabbed;
-                lock (_monitor.Sync)
-                    grabbed = g.Grabbed;
                 // While the game holds the mouse it turns the camera with relative movement (WM_INPUT).
-                if (!grabbed && g.ToGame(PointOf(lParam)) is { } p)
+                if (GamePointOfClient(g, lParam) is { } p)
                     fwd.Move(p.X, p.Y);
                 return true;
             case WM_LBUTTONDOWN:
             case WM_LBUTTONDBLCLK:
-                fwd.Button("left", true);
+            {
+                var pt = GamePointOfClient(g, lParam);
+                fwd.Button("left", true, pt?.X, pt?.Y);
                 return true;
+            }
             case WM_LBUTTONUP:
                 if (!_eatLeftUp)
-                    fwd.Button("left", false);
+                {
+                    var pt = GamePointOfClient(g, lParam, clampToDest: true);
+                    fwd.Button("left", false, pt?.X, pt?.Y);
+                }
                 _eatLeftUp = false;
                 return true;
             case WM_RBUTTONDOWN:
             case WM_RBUTTONDBLCLK:
-                fwd.Button("right", true);
+            {
+                var pt = GamePointOfClient(g, lParam);
+                fwd.Button("right", true, pt?.X, pt?.Y);
                 return true;
+            }
             case WM_RBUTTONUP:
-                fwd.Button("right", false);
+            {
+                var pt = GamePointOfClient(g, lParam, clampToDest: true);
+                fwd.Button("right", false, pt?.X, pt?.Y);
                 return true;
+            }
             case WM_MBUTTONDOWN:
             case WM_MBUTTONDBLCLK:
-                fwd.Button("middle", true);
+            {
+                var pt = GamePointOfClient(g, lParam);
+                fwd.Button("middle", true, pt?.X, pt?.Y);
                 return true;
+            }
             case WM_MBUTTONUP:
-                fwd.Button("middle", false);
+            {
+                var pt = GamePointOfClient(g, lParam, clampToDest: true);
+                fwd.Button("middle", false, pt?.X, pt?.Y);
                 return true;
+            }
             case WM_XBUTTONDOWN:
             case WM_XBUTTONDBLCLK:
             case WM_XBUTTONUP:
-                fwd.Button((((nuint)wParam >> 16) & 0xFFFF) == 1 ? "x1" : "x2", msg != WM_XBUTTONUP);
+            {
+                var pt = GamePointOfClient(g, lParam, clampToDest: msg == WM_XBUTTONUP);
+                fwd.Button((((nuint)wParam >> 16) & 0xFFFF) == 1 ? "x1" : "x2", msg != WM_XBUTTONUP, pt?.X, pt?.Y);
                 result = (LRESULT)1;
                 return true;
+            }
             case WM_MOUSEWHEEL:
                 _wheel += (short)(((nuint)wParam >> 16) & 0xFFFF);
                 int notches = _wheel / WheelDelta;
                 _wheel -= notches * WheelDelta;
-                fwd.Wheel(notches);
+                if (notches != 0)
+                {
+                    var pt = GamePointOfScreen(g, lParam);
+                    fwd.Wheel(notches, pt?.X, pt?.Y);
+                }
                 return true;
             case WM_INPUT:
                 OnRawInput(fwd, lParam);
@@ -437,6 +575,27 @@ internal sealed unsafe class ManagerWindow
         return false;
     }
 
+    private Point? GamePointOfClient(Game g, LPARAM lParam, bool clampToDest = false)
+    {
+        var pt = PointOf(lParam);
+        lock (_monitor.Sync)
+        {
+            if (g.Grabbed)
+                return null;
+            return clampToDest ? g.ToGameClamped(pt) : g.ToGame(pt);
+        }
+    }
+
+    private Point? GamePointOfScreen(Game g, LPARAM lParam)
+    {
+        var origin = new Point(0, 0);
+        PInvoke.ClientToScreen(_hwnd, &origin);
+        var screen = PointOf(lParam);
+        var client = new Point(screen.X - origin.X, screen.Y - origin.Y);
+        lock (_monitor.Sync)
+            return g.Grabbed ? null : g.ToGame(client);
+    }
+
     private void OnKey(InputForwarder fwd, bool down, WPARAM wParam, LPARAM lParam)
     {
         int vk = (int)(nuint)wParam;
@@ -448,6 +607,7 @@ internal sealed unsafe class ManagerWindow
             return;
         }
         bool extended = ((lp >> 24) & 1) != 0;
+        bool repeat = down && (((lp >> 30) & 1) != 0);
         vk = vk switch
         {
             VK_SHIFT => ShiftOf((uint)((lp >> 16) & 0xFF)),
@@ -460,7 +620,7 @@ internal sealed unsafe class ManagerWindow
         // Alt+F4 closes neither this window nor the game (whose window procedure would close it).
         if (vk == VK_F4 && down && PInvoke.GetKeyState(VK_MENU) < 0)
             return;
-        fwd.Key(vk, down);
+        fwd.Key(vk, down, repeat);
     }
 
     private static int ShiftOf(uint scanCode)
@@ -508,10 +668,16 @@ internal sealed unsafe class ManagerWindow
         // No IME while the keys are the game's: W, A, S and D must not start a composition.
         PInvoke.ImmAssociateContextEx(_hwnd, default(HIMC), 0);
         Clip();
-        if (at is { } p && g.ToGame(p) is { } gp)
-            fwd.Move(gp.X, gp.Y);
+        if (at is { } p)
+        {
+            Point? gp;
+            lock (_monitor.Sync)
+                gp = g.ToGame(p);
+            if (gp is { } target)
+                fwd.Move(target.X, target.Y);
+        }
         ManagerLog.Write($"the user controls game {g.Pid}");
-        PInvoke.InvalidateRect(_hwnd, (RECT*)null, false);
+        InvalidateAll();
     }
 
     // Gives the keyboard and mouse back to the window (and lets go of what the game holds).
@@ -532,8 +698,7 @@ internal sealed unsafe class ManagerWindow
         _hookKeys.Clear();
         PInvoke.ImmAssociateContextEx(_hwnd, default(HIMC), IACE_DEFAULT);
         ManagerLog.Write($"the user released game {g.Pid}: {why}");
-        if (!_hwnd.IsNull)
-            PInvoke.InvalidateRect(_hwnd, (RECT*)null, false);
+        InvalidateAll();
     }
 
     // Keeps the pointer inside the controlled game's picture.
@@ -631,9 +796,11 @@ internal sealed unsafe class ManagerWindow
                 shown[i].Caption = tiles[i].Caption;
                 shown[i].Body = tiles[i].Body;
             }
+            bool minimized = PInvoke.IsIconic(_hwnd);
             foreach (var g in _monitor.Games)
             {
-                bool visible = shown.Contains(g);
+                bool visible = !minimized && shown.Contains(g);
+                g.TileVisible = visible;
                 if (!visible)
                     g.Tile = g.Caption = g.Body = Rectangle.Empty;
                 UpdateThumb(g, visible);
@@ -654,7 +821,8 @@ internal sealed unsafe class ManagerWindow
             else
                 Clip();
         }
-        PInvoke.InvalidateRect(_hwnd, (RECT*)null, false);
+        ClearDirtyFrameTiles();
+        InvalidateAll();
     }
 
     private void UpdateThumb(Game g, bool visible)
@@ -663,6 +831,15 @@ internal sealed unsafe class ManagerWindow
         if (g.Hwnd == 0 || !PInvoke.IsWindow(source))
         {
             DropThumb(g);
+            if (visible && g.UsesFrameStream)
+            {
+                var src = g.HasFrame ? new Size(g.FrameW, g.FrameH) : g.ClientSize;
+                if (src.Width > 0 && src.Height > 0)
+                {
+                    g.Source = src;
+                    g.Dest = TileLayout.Fit(g.Body, src);
+                }
+            }
             return;
         }
         if (g.Thumb == 0 || g.ThumbSource != g.Hwnd)
@@ -711,6 +888,55 @@ internal sealed unsafe class ManagerWindow
 
     // --- painting ----------------------------------------------------------------------------------
 
+    private readonly record struct FramePaintItem(Game Game, byte[] Bgra, int SrcW, int SrcH, Rectangle Dest);
+
+    private void InvalidateFrameTiles()
+    {
+        if (_closing || _hwnd.IsNull)
+        {
+            ClearDirtyFrameTiles();
+            return;
+        }
+        List<Game>? dirty = null;
+        lock (_dirtyFrameLock)
+        {
+            if (_dirtyFrameTiles.Count > 0)
+            {
+                dirty = [.. _dirtyFrameTiles];
+                _dirtyFrameTiles.Clear();
+            }
+        }
+        if (dirty is null)
+            return;
+
+        List<RECT> rects = [];
+        lock (_monitor.Sync)
+        {
+            var shown = Visible();
+            for (int i = 0; i < dirty.Count; i++)
+            {
+                var g = dirty[i];
+                if (!shown.Contains(g) || g.Thumb != 0 || !g.TileVisible || !g.HasFrame)
+                    continue;
+                if (!g.Dest.IsEmpty)
+                {
+                    _pendingFramePaint.Add(g);
+                    rects.Add(new RECT(g.Dest.Left, g.Dest.Top, g.Dest.Right, g.Dest.Bottom));
+                }
+                else if (g.Body.Width > 0 && g.Body.Height > 0)
+                {
+                    _chromeDirty = true;
+                    rects.Add(new RECT(g.Body.Left, g.Body.Top, g.Body.Right, g.Body.Bottom));
+                }
+            }
+        }
+        for (int i = 0; i < rects.Count; i++)
+        {
+            var r = rects[i];
+            PInvoke.InvalidateRect(_hwnd, &r, false);
+        }
+    }
+
     private void Paint(HWND hwnd)
     {
         var hdc = PInvoke.BeginPaint(hwnd, out var ps);
@@ -719,20 +945,81 @@ internal sealed unsafe class ManagerWindow
             var client = ClientRect();
             if (client.Width <= 0 || client.Height <= 0)
                 return;
-            // Into a bitmap first: no flicker.
-            var mem = PInvoke.CreateCompatibleDC(hdc);
-            var bmp = PInvoke.CreateCompatibleBitmap(hdc, client.Width, client.Height);
-            var oldBmp = PInvoke.SelectObject(mem, bmp);
+            var dirty = Rectangle.FromLTRB(ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right, ps.rcPaint.bottom);
+            dirty.Intersect(client);
+            if (dirty.Width <= 0 || dirty.Height <= 0)
+                return;
+
+            bool backRecreated = _backDc.IsNull || _backW != client.Width || _backH != client.Height;
+            if (!EnsureBackbuffer(hdc, client.Width, client.Height))
+                return;
+
+            bool needChrome = backRecreated || _chromeDirty;
+            _chromeDirty = false;
+
+            var framesToDraw = new List<FramePaintItem>();
             try
             {
-                Draw(mem, client);
-                PInvoke.BitBlt(hdc, 0, 0, client.Width, client.Height, mem, 0, 0, ROP_CODE.SRCCOPY);
+                lock (_monitor.Sync)
+                {
+                    var shown = Visible();
+                    if (needChrome)
+                    {
+                        _pendingFramePaint.Clear();
+                        DrawChromeLocked(_backDc, client, shown, framesToDraw);
+                    }
+                    else if (_pendingFramePaint.Count > 0)
+                    {
+                        for (int i = 0; i < shown.Count; i++)
+                        {
+                            var g = shown[i];
+                            if (_pendingFramePaint.Contains(g) &&
+                                g.Thumb == 0 &&
+                                g.HasFrame &&
+                                !g.Dest.IsEmpty &&
+                                g.Dest.IntersectsWith(dirty) &&
+                                g.FrameBgra is { } bgra)
+                            {
+                                g.PaintedFrameBgra = bgra;
+                                framesToDraw.Add(new FramePaintItem(g, bgra, g.FrameW, g.FrameH, g.Dest));
+                            }
+                        }
+                        _pendingFramePaint.Clear();
+                    }
+                    else if (shown.Count > 0)
+                    {
+                        for (int i = 0; i < shown.Count; i++)
+                        {
+                            var g = shown[i];
+                            if (g.Thumb == 0 && g.HasFrame && !g.Dest.IsEmpty && g.Dest.Contains(dirty) && g.FrameBgra is { } singleBgra)
+                            {
+                                g.PaintedFrameBgra = singleBgra;
+                                framesToDraw.Add(new FramePaintItem(g, singleBgra, g.FrameW, g.FrameH, g.Dest));
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                for (int i = 0; i < framesToDraw.Count; i++)
+                {
+                    var item = framesToDraw[i];
+                    DrawFrame(_backDc, item.Bgra, item.SrcW, item.SrcH, item.Dest);
+                }
+
+                PInvoke.BitBlt(hdc, dirty.Left, dirty.Top, dirty.Width, dirty.Height,
+                    _backDc, dirty.Left, dirty.Top, ROP_CODE.SRCCOPY);
             }
             finally
             {
-                PInvoke.SelectObject(mem, oldBmp);
-                PInvoke.DeleteObject(bmp);
-                PInvoke.DeleteDC(mem);
+                if (framesToDraw.Count > 0)
+                {
+                    lock (_monitor.Sync)
+                    {
+                        for (int i = 0; i < framesToDraw.Count; i++)
+                            framesToDraw[i].Game.PaintedFrameBgra = null;
+                    }
+                }
             }
         }
         finally
@@ -741,88 +1028,129 @@ internal sealed unsafe class ManagerWindow
         }
     }
 
-    private void Draw(HDC dc, Rectangle client)
+    private void DrawChromeLocked(HDC dc, Rectangle client, List<Game> shown, List<FramePaintItem> framesToDraw)
     {
-        Fill(dc, client, Back);
+        Fill(dc, client, _brushBack);
         PInvoke.SetBkMode(dc, BACKGROUND_MODE.TRANSPARENT);
         var now = DateTime.Now;
-        lock (_monitor.Sync)
+        int n = _monitor.Games.Count;
+        var header = new Rectangle(0, 0, client.Width, HeaderHeight);
+        string count = n == 0 ? "No headless games" : n == 1 ? "1 headless game" : n.ToString(CultureInfo.InvariantCulture) + " headless games";
+        if (_focusPid != 0 && n > 1)
+            count += " (showing one: double-click its title to show all)";
+        if (_input is { } controlled)
         {
-            int n = _monitor.Games.Count;
-            var header = new Rectangle(0, 0, client.Width, HeaderHeight);
-            string count = n == 0 ? "No headless games" : n == 1 ? "1 headless game" : n.ToString(CultureInfo.InvariantCulture) + " headless games";
-            if (_focusPid != 0 && n > 1)
-                count += " (showing one: double-click its title to show all)";
-            if (_input is { } controlled)
+            Text(dc, "Controlling " + controlled.Title, _bold, Text1, new Rectangle(S(12), 0, header.Width / 2 - S(12), header.Height),
+                DRAW_TEXT_FORMAT.DT_LEFT);
+            Text(dc, "Press Ctrl+Left Alt to release the keyboard and mouse", _small, Accent,
+                new Rectangle(header.Width / 2, 0, header.Width / 2 - S(12), header.Height), DRAW_TEXT_FORMAT.DT_RIGHT);
+        }
+        else
+        {
+            Text(dc, count, _bold, Text1, new Rectangle(S(12), 0, header.Width / 2 - S(12), header.Height), DRAW_TEXT_FORMAT.DT_LEFT);
+            Text(dc, n == 0 ? "Closing this window closes every game in it" : "Click a game to control it  ·  closing this window closes every game",
+                _small, Text2, new Rectangle(header.Width / 2, 0, header.Width / 2 - S(12), header.Height), DRAW_TEXT_FORMAT.DT_RIGHT);
+        }
+        if (n == 0)
+        {
+            var body = Rectangle.FromLTRB(0, header.Bottom, client.Width, client.Height);
+            int line = S(20);
+            int mid = body.Top + body.Height / 2;
+            Text(dc, "Games started with BeDD show up here.", _font, Text2,
+                new Rectangle(0, mid - line, client.Width, line), DRAW_TEXT_FORMAT.DT_CENTER);
+            Text(dc, "Click a game to control it (Ctrl+Left Alt releases it), double-click its title to enlarge it, right-click for more.", _font, Text2,
+                new Rectangle(0, mid, client.Width, line), DRAW_TEXT_FORMAT.DT_CENTER);
+            return;
+        }
+        foreach (var g in shown)
+        {
+            if (g.Tile.IsEmpty)
+                continue;
+            Fill(dc, g.Caption, g.Controlled ? _brushControlledCaption : _brushCaptionBack);
+            Fill(dc, g.Body, _brushBodyBack);
+            var (status, kind) = g.Status(now);
+            int d = S(8);
+            Dot(dc, new Rectangle(g.Caption.Left + S(10), g.Caption.Top + (g.Caption.Height - d) / 2, d, d),
+                kind switch { GameStatusKind.Active => _brushActiveDot, GameStatusKind.Bad => _brushBadDot, _ => _brushIdleDot });
+            var text = Rectangle.FromLTRB(g.Caption.Left + S(26), g.Caption.Top, g.Caption.Right - S(10), g.Caption.Bottom);
+            int statusW = Math.Min(Measure(dc, status, _small), text.Width / 2);
+            var statusBox = new Rectangle(text.Right - statusW, text.Top, statusW, text.Height);
+            Text(dc, status, _small, Text2, statusBox, DRAW_TEXT_FORMAT.DT_RIGHT);
+            int titleW = Math.Min(Measure(dc, g.Title, _bold), Math.Max(0, statusBox.Left - text.Left - S(12)));
+            var titleBox = new Rectangle(text.Left, text.Top, titleW, text.Height);
+            Text(dc, g.Title, _bold, Text1, titleBox, DRAW_TEXT_FORMAT.DT_LEFT);
+            var subBox = Rectangle.FromLTRB(titleBox.Right + S(10), text.Top, statusBox.Left - S(12), text.Bottom);
+            if (subBox.Width > S(30))
+                Text(dc, g.Subtitle, _small, Text2, subBox, DRAW_TEXT_FORMAT.DT_LEFT);
+            if (g.Thumb == 0)
             {
-                Text(dc, "Controlling " + controlled.Title, _bold, Text1, new Rectangle(S(12), 0, header.Width / 2 - S(12), header.Height),
-                    DRAW_TEXT_FORMAT.DT_LEFT);
-                Text(dc, "Press Ctrl+Left Alt to release the keyboard and mouse", _small, Accent,
-                    new Rectangle(header.Width / 2, 0, header.Width / 2 - S(12), header.Height), DRAW_TEXT_FORMAT.DT_RIGHT);
-            }
-            else
-            {
-                Text(dc, count, _bold, Text1, new Rectangle(S(12), 0, header.Width / 2 - S(12), header.Height), DRAW_TEXT_FORMAT.DT_LEFT);
-                Text(dc, n == 0 ? "Closing this window closes every game in it" : "Click a game to control it  ·  closing this window closes every game",
-                    _small, Text2, new Rectangle(header.Width / 2, 0, header.Width / 2 - S(12), header.Height), DRAW_TEXT_FORMAT.DT_RIGHT);
-            }
-            if (n == 0)
-            {
-                var body = Rectangle.FromLTRB(0, header.Bottom, client.Width, client.Height);
-                int line = S(20);
-                int mid = body.Top + body.Height / 2;
-                Text(dc, "Games started with BeDD show up here.", _font, Text2,
-                    new Rectangle(0, mid - line, client.Width, line), DRAW_TEXT_FORMAT.DT_CENTER);
-                Text(dc, "Click a game to control it (Ctrl+Left Alt releases it), double-click its title to enlarge it, right-click for more.", _font, Text2,
-                    new Rectangle(0, mid, client.Width, line), DRAW_TEXT_FORMAT.DT_CENTER);
-                return;
-            }
-            foreach (var g in Visible())
-            {
-                if (g.Tile.IsEmpty)
-                    continue;
-                Fill(dc, g.Caption, g.Controlled ? ControlledCaption : CaptionBack);
-                Fill(dc, g.Body, BodyBack);
-                var (status, kind) = g.Status(now);
-                int d = S(8);
-                Dot(dc, new Rectangle(g.Caption.Left + S(10), g.Caption.Top + (g.Caption.Height - d) / 2, d, d),
-                    kind switch { GameStatusKind.Active => ActiveDot, GameStatusKind.Bad => BadDot, _ => IdleDot });
-                var text = Rectangle.FromLTRB(g.Caption.Left + S(26), g.Caption.Top, g.Caption.Right - S(10), g.Caption.Bottom);
-                int statusW = Math.Min(Measure(dc, status, _small), text.Width / 2);
-                var statusBox = new Rectangle(text.Right - statusW, text.Top, statusW, text.Height);
-                Text(dc, status, _small, Text2, statusBox, DRAW_TEXT_FORMAT.DT_RIGHT);
-                int titleW = Math.Min(Measure(dc, g.Title, _bold), Math.Max(0, statusBox.Left - text.Left - S(12)));
-                var titleBox = new Rectangle(text.Left, text.Top, titleW, text.Height);
-                Text(dc, g.Title, _bold, Text1, titleBox, DRAW_TEXT_FORMAT.DT_LEFT);
-                var subBox = Rectangle.FromLTRB(titleBox.Right + S(10), text.Top, statusBox.Left - S(12), text.Bottom);
-                if (subBox.Width > S(30))
-                    Text(dc, g.Subtitle, _small, Text2, subBox, DRAW_TEXT_FORMAT.DT_LEFT);
-                if (g.Thumb == 0)
+                if (g.HasFrame && g.FrameBgra is { } bgra)
                 {
-                    string what = g.Closing ? "closing…" : !g.Connected ? "connecting…" : g.Hwnd == 0 ? "starting…" : "";
+                    var dest = TileLayout.Fit(g.Body, new Size(g.FrameW, g.FrameH));
+                    g.Dest = dest;
+                    if (dest.Width > 0 && dest.Height > 0)
+                    {
+                        g.PaintedFrameBgra = bgra;
+                        framesToDraw.Add(new FramePaintItem(g, bgra, g.FrameW, g.FrameH, dest));
+                    }
+                }
+                else
+                {
+                    string what = g.Closing ? "closing…"
+                        : !g.Connected ? "connecting…"
+                        : g.UsesFrameStream ? "loading frame…"
+                        : g.Hwnd == 0 ? "starting…" : "";
                     Text(dc, what, _font, Text2, g.Body, DRAW_TEXT_FORMAT.DT_CENTER);
                 }
             }
         }
     }
 
-    private static void Fill(HDC dc, Rectangle r, COLORREF color)
+    private static void DrawFrame(HDC dc, byte[] bgra, int srcW, int srcH, Rectangle dest)
     {
-        var brush = PInvoke.CreateSolidBrush(color);
-        var rc = new RECT(r.Left, r.Top, r.Right, r.Bottom);
-        PInvoke.FillRect(dc, &rc, brush);
-        PInvoke.DeleteObject(brush);
+        if (srcW <= 0 || srcH <= 0 || dest.Width <= 0 || dest.Height <= 0 || bgra.Length < srcW * srcH * 4)
+            return;
+        var bmi = new BITMAPINFO
+        {
+            bmiHeader = new BITMAPINFOHEADER
+            {
+                biSize = (uint)sizeof(BITMAPINFOHEADER),
+                biWidth = srcW,
+                biHeight = -srcH, // top-down BGRA32 DIB
+                biPlanes = 1,
+                biBitCount = 32,
+                biCompression = 0, // BI_RGB
+            },
+        };
+        int oldMode = PInvoke.SetStretchBltMode(dc, STRETCH_BLT_MODE.COLORONCOLOR);
+        fixed (byte* pixels = bgra)
+        {
+            PInvoke.StretchDIBits(
+                dc,
+                dest.Left, dest.Top, dest.Width, dest.Height,
+                0, 0, srcW, srcH,
+                pixels,
+                &bmi,
+                DIB_USAGE.DIB_RGB_COLORS,
+                ROP_CODE.SRCCOPY);
+        }
+        if (oldMode != 0)
+            PInvoke.SetStretchBltMode(dc, (STRETCH_BLT_MODE)oldMode);
     }
 
-    private static void Dot(HDC dc, Rectangle r, COLORREF color)
+    private static void Fill(HDC dc, Rectangle r, HBRUSH brush)
     {
-        var brush = PInvoke.CreateSolidBrush(color);
+        var rc = new RECT(r.Left, r.Top, r.Right, r.Bottom);
+        PInvoke.FillRect(dc, &rc, brush);
+    }
+
+    private static void Dot(HDC dc, Rectangle r, HBRUSH brush)
+    {
         var oldBrush = PInvoke.SelectObject(dc, brush);
         var oldPen = PInvoke.SelectObject(dc, PInvoke.GetStockObject(GET_STOCK_OBJECT_FLAGS.NULL_PEN));
         PInvoke.Ellipse(dc, r.Left, r.Top, r.Right + 1, r.Bottom + 1);
         PInvoke.SelectObject(dc, oldPen);
         PInvoke.SelectObject(dc, oldBrush);
-        PInvoke.DeleteObject(brush);
     }
 
     private static void Text(HDC dc, string s, HFONT font, COLORREF color, Rectangle box, DRAW_TEXT_FORMAT align)

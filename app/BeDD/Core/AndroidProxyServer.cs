@@ -1,0 +1,6121 @@
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
+using System.Net.WebSockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using System.Threading.Channels;
+using System.Xml;
+using System.Xml.Linq;
+
+namespace BeDD.Core;
+
+public sealed record AndroidProxyOptions
+{
+    public required string Serial { get; init; }
+    public int? RemotePort { get; init; }
+    public string? RemoteToken { get; init; }
+    public string Label { get; init; } = "";
+    public string? RunDir { get; init; }
+    public string? Token { get; init; }
+    public IAdbClient? Adb { get; init; }
+    public Action<string>? Log { get; init; }
+    public string TargetMode { get; init; } = "";
+    public string AvdName { get; init; } = "";
+    public bool AutoDiscover { get; init; } = false;
+    public bool StopVmOnClose { get; init; } = false;
+    public string? StopAppOnClose { get; init; } = null;
+    public IEmulatorWindowController? EmulatorWindow { get; init; }
+    public int? InitialRenderDistance { get; init; } = null;
+}
+
+// Host-side BeDD v2 WebSocket server bridging a local loopback endpoint to an Android device
+// via ADB (ADB-only mode) and optionally an Android native BeDD WS server via `adb forward` (hybrid mode).
+public sealed class AndroidProxyServer : IAsyncDisposable
+{
+    public const string BridgeVersion = "android-bridge-0.1.0";
+    public const int DefaultClickHoldMs = 120;
+    private const int MaxHandshakeBytes = 16 << 10;
+    private const string WebSocketGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    private static readonly Regex BoundsRegex = new(@"^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$", RegexOptions.CultureInvariant);
+
+    private readonly AndroidProxyOptions _options;
+    private readonly IAdbClient _adb;
+    private readonly IEmulatorWindowController _emulatorWindow;
+    private readonly string _runDir;
+    private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+    private readonly CancellationTokenSource _stop = new();
+    private readonly TaskCompletionSource _shutdownTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly List<WebSocket> _clients = [];
+    private readonly ConcurrentDictionary<WebSocket, SemaphoreSlim> _clientSendGates = new();
+    private readonly ConcurrentDictionary<WebSocket, SemaphoreSlim> _tapSubscribers = new();
+    private readonly object _tapLock = new();
+    private readonly Channel<(WebSocketMessageType Type, byte[] Payload)> _tapChannel =
+        Channel.CreateBounded<(WebSocketMessageType, byte[])>(new BoundedChannelOptions(4096)
+        {
+            SingleReader = true,
+            SingleWriter = false,
+            FullMode = BoundedChannelFullMode.DropOldest,
+        });
+    private readonly ConcurrentDictionary<WebSocket, SemaphoreSlim> _frameStreamSubscribers = new();
+    private readonly object _frameStreamLock = new();
+    private (int Fps, int MaxWidth, int Quality)? _frameStreamConfig;
+    private readonly object _frameStreamBufLock = new();
+    private byte[]? _pendingFrame;
+    private int _pendingFrameLen;
+    private byte[]? _spareFrame;
+    private readonly SemaphoreSlim _frameStreamSignal = new(0, 1);
+    private readonly SemaphoreSlim _upstreamGate = new(1, 1);
+    private readonly object _uiLock = new();
+    private readonly Dictionary<string, (int X, int Y)> _uiNodeCenters = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _uiNodeSources = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, JsonObject> _uiNodesByRef = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _stateLock = new();
+    private readonly HashSet<string> _heldKeys = new(StringComparer.OrdinalIgnoreCase);
+    private bool _managerAttached;
+    private WebSocket? _managerWs;
+    private nint _cloakedHwnd;
+    private bool _audioMuted;
+    private int _cachedScreenWidth;
+    private int _cachedScreenHeight;
+    private long _cachedScreenTickMs;
+    private bool _cachedScreenFromNative;
+    internal long NonNativeScreenCacheTtlMs { get; set; } = 2500;
+    private string? _cachedAndroidVersion;
+    private string? _cachedAbi;
+    private long _cachedFocusTickMs;
+    private string _cachedFocus = "";
+    private int _cachedDumpsysWidth;
+    private int _cachedDumpsysHeight;
+    private const long FocusCacheTtlMs = 3000;
+    private const int MaxInputQueueSize = 64;
+    private const int MinTapHoldMs = 60;
+    internal int CharDedupWindowMs { get; set; } = 250;
+
+    private static readonly string[] BedbooModeOps =
+        ["world", "look", "input", "slot", "action", "button", "settings", "send", "stack", "timescale", "join", "tap"];
+    private static readonly string[] InputModeOps =
+        ["key", "text", "mouse", "raw", "release", "flush", "focus", "window", "screenshot"];
+    private static readonly string[] UiModeBaseOps = ["ui"];
+
+    private enum ManagerInputKind
+    {
+        TouchDown,
+        TouchMove,
+        TouchUp,
+        TouchCancel,
+        Swipe,
+        Scroll,
+        KeyEvent,
+        Text,
+    }
+
+    private readonly record struct ManagerInputAction(
+        ManagerInputKind Kind,
+        int X1 = 0,
+        int Y1 = 0,
+        int X2 = 0,
+        int Y2 = 0,
+        int Param = 0,
+        string? Text = null);
+
+    private long _syntheticCount;
+    private int _mgrPointerX;
+    private int _mgrPointerY;
+    private bool _mgrHasPointer;
+    private bool _mgrPointerDown;
+    private bool _mgrMovedSinceDown;
+    private int _mgrDownX;
+    private int _mgrDownY;
+    private long _mgrDownTimeMs;
+    private bool _mgrShiftDown;
+    private int _mgrLastKeyDownVk = -1;
+    private long _mgrLastKeyDownTickMs;
+
+    private IAndroidInputSession? _inputSession;
+    private bool _inputSessionProbed;
+    private readonly object _inputQueueLock = new();
+    private readonly Queue<ManagerInputAction> _inputQueue = new();
+    private readonly SemaphoreSlim _inputSignal = new(0);
+    private Task? _inputWorkerTask;
+    private bool _hasPendingTouchMove;
+    private int _pendingTouchMoveX;
+    private int _pendingTouchMoveY;
+    private bool _workerTouchIsDown;
+    private long _workerTouchDownTickMs;
+    private bool _useAsyncKeyEvent = true;
+
+    private Task _acceptLoop = Task.CompletedTask;
+    private Task _tapPumpLoop = Task.CompletedTask;
+    private Task _frameStreamPumpLoop = Task.CompletedTask;
+    private Task _autoDiscoverLoop = Task.CompletedTask;
+    private GameClient? _upstream;
+    private bool _initialRenderDistanceSent;
+    private int _effectiveRemotePort;
+    private volatile string? _effectiveRemoteToken;
+    private volatile string? _discoverySource;
+    private int _forwardedLocalPort;
+    private string? _discoveryFile;
+    private bool _started;
+    private int _stopped;
+    private int _lastDownX;
+    private int _lastDownY;
+    private bool _hasDown;
+
+    public AndroidProxyServer(AndroidProxyOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (string.IsNullOrWhiteSpace(options.Serial))
+            throw new ArgumentException("serial is required", nameof(options));
+        _options = options;
+        _adb = options.Adb ?? new AdbClient();
+        _emulatorWindow = options.EmulatorWindow
+            ?? (options.Adb is null || options.Adb is AdbClient
+                ? new Win32EmulatorWindowController()
+                : NullEmulatorWindowController.Instance);
+        _runDir = options.RunDir ?? Paths.Run;
+        _effectiveRemotePort = options.RemotePort is > 0 ? options.RemotePort.Value : 0;
+        _effectiveRemoteToken = options.RemoteToken;
+        string rawMode = options.TargetMode.Trim().ToLowerInvariant();
+        TargetMode = rawMode switch
+        {
+            "vm" or "emulator" => "vm",
+            "device" or "physical" => "device",
+            _ => options.Serial.StartsWith("emulator-", StringComparison.OrdinalIgnoreCase) ? "vm" : "device",
+        };
+        Token = string.IsNullOrWhiteSpace(options.Token)
+            ? Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32))
+            : options.Token.Trim();
+    }
+
+    public string Serial => _options.Serial;
+    public string TargetMode { get; }
+    public string AvdName => _options.AvdName;
+    public string Token { get; }
+    public int Port { get; private set; }
+    public string Url => $"ws://127.0.0.1:{Port}/v1";
+    public bool IsHybrid => Volatile.Read(ref _effectiveRemotePort) > 0;
+    public string BridgeMode => IsHybrid ? "hybrid" : "adb";
+    public string? DiscoverySource => _discoverySource;
+    public int ForwardedLocalPort => Volatile.Read(ref _forwardedLocalPort);
+    public bool UpstreamConnected => _upstream?.IsOpen == true;
+    public string? DiscoveryFile => _discoveryFile;
+    public GameEndpoint? Endpoint { get; private set; }
+
+    public async Task StartAsync(CancellationToken cancel = default)
+    {
+        _listener.Start();
+        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+        try
+        {
+            if (Volatile.Read(ref _effectiveRemotePort) <= 0 && _options.AutoDiscover)
+            {
+                try
+                {
+                    var discovered = _adb.DiscoverNativeEndpoint(Serial);
+                    if (discovered is { Port: > 0 })
+                    {
+                        Volatile.Write(ref _effectiveRemotePort, discovered.Port);
+                        _effectiveRemoteToken = string.IsNullOrEmpty(discovered.Token) ? _options.RemoteToken : discovered.Token;
+                        _discoverySource = discovered.Source;
+                        _options.Log?.Invoke(
+                            $"auto-discovered native BeDD endpoint on port {discovered.Port} (source: {discovered.Source}, pid: {discovered.Pid})");
+                    }
+                    else
+                    {
+                        _options.Log?.Invoke("no native BeDD endpoint auto-discovered; staying in adb mode");
+                    }
+                }
+                catch (Exception e)
+                {
+                    _options.Log?.Invoke($"native endpoint auto-discovery failed: {e.Message}; staying in adb mode");
+                }
+            }
+
+            if (IsHybrid)
+            {
+                int remotePort = Volatile.Read(ref _effectiveRemotePort);
+                int localPort = _adb.Forward(Serial, 0, remotePort);
+                Volatile.Write(ref _forwardedLocalPort, localPort);
+                _options.Log?.Invoke($"adb forward tcp:{localPort} -> tcp:{remotePort}");
+                await TryConnectUpstreamAsync(cancel).ConfigureAwait(false);
+            }
+
+            Endpoint = WriteDiscoveryFile();
+            _started = true;
+            _tapPumpLoop = Task.Run(() => TapPumpLoopAsync(_stop.Token));
+            _frameStreamPumpLoop = Task.Run(() => FrameStreamPumpLoopAsync(_stop.Token));
+            _acceptLoop = Task.Run(() => AcceptLoopAsync(_stop.Token));
+            if (_options.AutoDiscover)
+                _autoDiscoverLoop = Task.Run(() => AutoDiscoverLoopAsync(_stop.Token));
+        }
+        catch
+        {
+            await StopAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    public Task WaitForShutdownAsync(CancellationToken cancel = default) =>
+        _shutdownTcs.Task.WaitAsync(cancel);
+
+    public Task StopAsync() => StopInternalAsync(proxyOnly: false);
+
+    private async Task StopInternalAsync(bool proxyOnly)
+    {
+        if (Interlocked.Exchange(ref _stopped, 1) != 0)
+            return;
+
+        try
+        {
+            _stop.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        _tapChannel.Writer.TryComplete();
+
+        try
+        {
+            _listener.Stop();
+        }
+        catch (SocketException)
+        {
+        }
+
+        WebSocket[] active;
+        lock (_clients)
+            active = [.. _clients];
+        foreach (var ws in active)
+        {
+            try
+            {
+                if (ws.State == WebSocketState.Open)
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                    if (_clientSendGates.TryGetValue(ws, out var gate))
+                    {
+                        await gate.WaitAsync(cts.Token).ConfigureAwait(false);
+                        try
+                        {
+                            if (ws.State == WebSocketState.Open)
+                                await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "proxy stopping", cts.Token).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            try
+                            {
+                                gate.Release();
+                            }
+                            catch (ObjectDisposedException)
+                            {
+                            }
+                        }
+                    }
+                    else
+                    {
+                        await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "proxy stopping", cts.Token).ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        try
+        {
+            await _acceptLoop.ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+        }
+
+        try
+        {
+            await _tapPumpLoop.ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+        }
+
+        try
+        {
+            await _frameStreamPumpLoop.ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+        }
+
+        try
+        {
+            await _autoDiscoverLoop.ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+        }
+
+        IAndroidInputSession? inputSession;
+        Task? inputWorker;
+        lock (_inputQueueLock)
+        {
+            inputSession = _inputSession;
+            _inputSession = null;
+            _inputSessionProbed = true;
+            inputWorker = _inputWorkerTask;
+            _inputWorkerTask = null;
+            _inputQueue.Clear();
+            _hasPendingTouchMove = false;
+        }
+        try
+        {
+            inputSession?.Dispose();
+        }
+        catch (Exception)
+        {
+        }
+        if (inputWorker is not null)
+        {
+            try
+            {
+                await inputWorker.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+            }
+        }
+        try
+        {
+            _inputSignal.Dispose();
+        }
+        catch (Exception)
+        {
+        }
+
+        lock (_frameStreamBufLock)
+        {
+            if (_pendingFrame is not null)
+            {
+                ArrayPool<byte>.Shared.Return(_pendingFrame);
+                _pendingFrame = null;
+                _pendingFrameLen = 0;
+            }
+            if (_spareFrame is not null)
+            {
+                ArrayPool<byte>.Shared.Return(_spareFrame);
+                _spareFrame = null;
+            }
+        }
+
+        if (_upstream is not null)
+        {
+            UnhookUpstreamEvents(_upstream);
+            try
+            {
+                await _upstream.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+            }
+            _upstream = null;
+        }
+
+        _tapSubscribers.Clear();
+        lock (_frameStreamLock)
+        {
+            _frameStreamSubscribers.Clear();
+            _frameStreamConfig = null;
+        }
+        _clientSendGates.Clear();
+
+        int fwd = Interlocked.Exchange(ref _forwardedLocalPort, 0);
+        if (fwd > 0)
+            _adb.RemoveForward(Serial, fwd);
+
+        RestoreCloakedWindow();
+
+        if (_started && !proxyOnly)
+        {
+            if (!string.IsNullOrWhiteSpace(_options.StopAppOnClose))
+            {
+                try
+                {
+                    _adb.ForceStopApp(Serial, _options.StopAppOnClose.Trim());
+                }
+                catch (Exception e)
+                {
+                    _options.Log?.Invoke($"force-stop '{_options.StopAppOnClose}' failed: {e.Message}");
+                }
+            }
+
+            if (_options.StopVmOnClose && TargetMode == "vm")
+            {
+                try
+                {
+                    _adb.EmuKill(Serial);
+                }
+                catch (Exception e)
+                {
+                    _options.Log?.Invoke($"emu kill '{Serial}' failed: {e.Message}");
+                }
+            }
+        }
+
+        DeleteDiscoveryFile();
+        _shutdownTcs.TrySetResult();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await StopAsync().ConfigureAwait(false);
+        _stop.Dispose();
+        _upstreamGate.Dispose();
+        _frameStreamSignal.Dispose();
+    }
+
+    private string BuildInstanceName()
+    {
+        string prefix = TargetMode == "vm" ? "android-vm" : "android-device";
+        return string.IsNullOrWhiteSpace(_options.AvdName)
+            ? $"{prefix}:{Serial}"
+            : $"{prefix}:{_options.AvdName.Trim()}@{Serial}";
+    }
+
+    private GameEndpoint WriteDiscoveryFile()
+    {
+        Directory.CreateDirectory(_runDir);
+        int pid = Environment.ProcessId;
+        string path = Path.Combine(_runDir, pid.ToString(CultureInfo.InvariantCulture) + ".json");
+        var ep = new GameEndpoint
+        {
+            Protocol = 2,
+            Kind = "client",
+            Pid = pid,
+            Url = Url,
+            Token = Token,
+            Instance = BuildInstanceName(),
+            InstanceDir = "",
+            Label = _options.Label,
+            ModVersion = BridgeVersion,
+            StartedAt = DateTimeOffset.UtcNow,
+            File = path,
+        };
+        string json = JsonSerializer.Serialize(ep, DiscoveryJson.Default.GameEndpoint);
+        string tmp = path + ".tmp";
+        File.WriteAllText(tmp, json, new UTF8Encoding(false));
+        File.Move(tmp, path, overwrite: true);
+        _discoveryFile = path;
+        return ep;
+    }
+
+    private void DeleteDiscoveryFile()
+    {
+        string? file = Interlocked.Exchange(ref _discoveryFile, null);
+        if (file is null)
+            return;
+        try
+        {
+            File.Delete(file);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+        }
+    }
+
+    private async Task<GameClient?> TryConnectUpstreamAsync(CancellationToken cancel)
+    {
+        if (!IsHybrid || ForwardedLocalPort <= 0)
+            return null;
+
+        await _upstreamGate.WaitAsync(cancel).ConfigureAwait(false);
+        try
+        {
+            return await TryConnectUpstreamLockedAsync(cancel).ConfigureAwait(false);
+        }
+        finally
+        {
+            _upstreamGate.Release();
+        }
+    }
+
+    private async Task<GameClient?> TryConnectUpstreamLockedAsync(CancellationToken cancel)
+    {
+        int localPort = ForwardedLocalPort;
+        if (!IsHybrid || localPort <= 0)
+            return null;
+
+        if (_upstream is { IsOpen: true })
+            return _upstream;
+        if (_upstream is not null)
+        {
+            UnhookUpstreamEvents(_upstream);
+            await _upstream.DisposeAsync().ConfigureAwait(false);
+            _upstream = null;
+        }
+        _initialRenderDistanceSent = false;
+        var ep = new GameEndpoint
+        {
+            Protocol = 2,
+            Kind = "client",
+            Pid = Environment.ProcessId,
+            Url = $"ws://127.0.0.1:{localPort}/v1",
+            Token = _effectiveRemoteToken ?? "",
+            Instance = BuildInstanceName(),
+            Label = _options.Label,
+        };
+        try
+        {
+            var client = await GameClient.ConnectAsync(ep, TimeSpan.FromSeconds(5), cancel).ConfigureAwait(false);
+            HookUpstreamEvents(client);
+            _upstream = client;
+            if (_options.InitialRenderDistance is int rd and >= 2 and <= 128 && !_initialRenderDistanceSent)
+            {
+                _initialRenderDistanceSent = true;
+                _ = Task.Run(() => ApplyInitialRenderDistanceBestEffortAsync(client, rd));
+            }
+            (int Fps, int MaxWidth, int Quality)? resumeStream = null;
+            lock (_frameStreamLock)
+            {
+                if (!_frameStreamSubscribers.IsEmpty)
+                    resumeStream = _frameStreamConfig;
+            }
+            if (resumeStream is { } cfg)
+                _ = Task.Run(() => ResumeUpstreamFrameStreamBestEffortAsync(client, cfg.Fps, cfg.MaxWidth, cfg.Quality));
+            return client;
+        }
+        catch (GameClientException e)
+        {
+            _options.Log?.Invoke($"upstream connect failed: {e.Message}");
+            return null;
+        }
+    }
+
+    private async Task AutoDiscoverLoopAsync(CancellationToken cancel)
+    {
+        while (!cancel.IsCancellationRequested && Volatile.Read(ref _stopped) == 0)
+        {
+            try
+            {
+                await Task.Delay(2000, cancel).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            if (UpstreamConnected || Volatile.Read(ref _stopped) != 0)
+                continue;
+
+            NativeModEndpoint? discovered;
+            try
+            {
+                discovered = _adb.DiscoverNativeEndpoint(Serial);
+            }
+            catch (Exception)
+            {
+                continue;
+            }
+
+            if (discovered is not { Port: > 0 })
+                continue;
+
+            bool gateEntered = false;
+            try
+            {
+                await _upstreamGate.WaitAsync(cancel).ConfigureAwait(false);
+                gateEntered = true;
+
+                if (_upstream is { IsOpen: true } || Volatile.Read(ref _stopped) != 0)
+                    continue;
+
+                int currentRemote = Volatile.Read(ref _effectiveRemotePort);
+                int currentForward = Volatile.Read(ref _forwardedLocalPort);
+                string newToken = string.IsNullOrEmpty(discovered.Token) ? (_options.RemoteToken ?? "") : discovered.Token;
+                bool reusedForward = discovered.Port == currentRemote && currentForward > 0;
+
+                if (!reusedForward)
+                {
+                    int newForward = _adb.Forward(Serial, 0, discovered.Port);
+                    int oldForward = Interlocked.Exchange(ref _forwardedLocalPort, newForward);
+                    if (oldForward > 0 && oldForward != newForward)
+                        _adb.RemoveForward(Serial, oldForward);
+
+                    Volatile.Write(ref _effectiveRemotePort, discovered.Port);
+                    _effectiveRemoteToken = newToken;
+                    _discoverySource = discovered.Source;
+                    _options.Log?.Invoke(
+                        $"auto-discovered native BeDD endpoint on port {discovered.Port} (source: {discovered.Source}, pid: {discovered.Pid}); adb forward tcp:{newForward} -> tcp:{discovered.Port}");
+                }
+                else
+                {
+                    _effectiveRemoteToken = newToken;
+                    _discoverySource = discovered.Source;
+                }
+
+                var connected = await TryConnectUpstreamLockedAsync(cancel).ConfigureAwait(false);
+                if (connected is null && reusedForward)
+                {
+                    int staleForward = Interlocked.Exchange(ref _forwardedLocalPort, 0);
+                    if (staleForward > 0)
+                    {
+                        try
+                        {
+                            _adb.RemoveForward(Serial, staleForward);
+                        }
+                        catch (Exception)
+                        {
+                        }
+                        _options.Log?.Invoke(
+                            $"removed stale adb forward tcp:{staleForward} -> tcp:{discovered.Port}; re-establishing");
+                    }
+
+                    int freshForward = _adb.Forward(Serial, 0, discovered.Port);
+                    Volatile.Write(ref _forwardedLocalPort, freshForward);
+                    _options.Log?.Invoke(
+                        $"re-established adb forward tcp:{freshForward} -> tcp:{discovered.Port}");
+                    var retryConnected = await TryConnectUpstreamLockedAsync(cancel).ConfigureAwait(false);
+                    if (retryConnected is null)
+                    {
+                        int failedForward = Interlocked.Exchange(ref _forwardedLocalPort, 0);
+                        if (failedForward > 0)
+                        {
+                            try
+                            {
+                                _adb.RemoveForward(Serial, failedForward);
+                            }
+                            catch (Exception)
+                            {
+                            }
+                        }
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception e)
+            {
+                _options.Log?.Invoke($"native endpoint auto-discovery loop error: {e.Message}");
+            }
+            finally
+            {
+                if (gateEntered)
+                {
+                    try
+                    {
+                        _upstreamGate.Release();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
+            }
+        }
+    }
+
+    private async Task ApplyInitialRenderDistanceBestEffortAsync(GameClient client, int renderDistance)
+    {
+        if (Volatile.Read(ref _stopped) != 0)
+            return;
+        try
+        {
+            await client.CallAsync(
+                new JsonObject { ["op"] = "settings", ["renderDistance"] = renderDistance },
+                TimeSpan.FromSeconds(5),
+                _stop.Token).ConfigureAwait(false);
+            _options.Log?.Invoke($"applied initial renderDistance={renderDistance} to upstream");
+        }
+        catch (Exception e)
+        {
+            _options.Log?.Invoke($"initial renderDistance={renderDistance} failed (ignored): {e.Message}");
+        }
+    }
+
+    private void HookUpstreamEvents(GameClient upstream)
+    {
+        upstream.Binary += OnUpstreamBinary;
+        upstream.Message += OnUpstreamMessage;
+    }
+
+    private void UnhookUpstreamEvents(GameClient upstream)
+    {
+        upstream.Binary -= OnUpstreamBinary;
+        upstream.Message -= OnUpstreamMessage;
+    }
+
+    private static bool IsBdfrFrame(ReadOnlySpan<byte> data) =>
+        data.Length >= 16 &&
+        data[0] == (byte)'B' &&
+        data[1] == (byte)'D' &&
+        data[2] == (byte)'F' &&
+        data[3] == (byte)'R';
+
+    private void OnUpstreamBinary(GameClient sender, ReadOnlyMemory<byte> data)
+    {
+        if (Volatile.Read(ref _stopped) != 0)
+            return;
+
+        if (IsBdfrFrame(data.Span))
+        {
+            if (_frameStreamSubscribers.IsEmpty)
+                return;
+
+            int len = data.Length;
+            byte[]? oldPending = null;
+            bool shouldSignal = false;
+            lock (_frameStreamBufLock)
+            {
+                if (_frameStreamSubscribers.IsEmpty || Volatile.Read(ref _stopped) != 0)
+                    return;
+
+                byte[]? buf = _spareFrame;
+                _spareFrame = null;
+                if (buf is not null && buf.Length < len)
+                {
+                    ArrayPool<byte>.Shared.Return(buf);
+                    buf = null;
+                }
+                buf ??= ArrayPool<byte>.Shared.Rent(len);
+                data.Span.CopyTo(buf);
+
+                oldPending = _pendingFrame;
+                _pendingFrame = buf;
+                _pendingFrameLen = len;
+                shouldSignal = oldPending is null;
+            }
+            if (oldPending is not null)
+            {
+                lock (_frameStreamBufLock)
+                {
+                    if (_spareFrame is null && Volatile.Read(ref _stopped) == 0)
+                    {
+                        _spareFrame = oldPending;
+                        oldPending = null;
+                    }
+                }
+                if (oldPending is not null)
+                    ArrayPool<byte>.Shared.Return(oldPending);
+            }
+            if (shouldSignal)
+            {
+                try
+                {
+                    if (_frameStreamSignal.CurrentCount == 0)
+                        _frameStreamSignal.Release();
+                }
+                catch (Exception e) when (e is SemaphoreFullException or ObjectDisposedException)
+                {
+                }
+            }
+            return;
+        }
+
+        if (_tapSubscribers.IsEmpty)
+            return;
+        // GameClient reuses its receive buffer after this callback returns: copy immediately.
+        byte[] copy = data.ToArray();
+        _tapChannel.Writer.TryWrite((WebSocketMessageType.Binary, copy));
+    }
+
+    private void OnUpstreamMessage(GameClient sender, JsonObject message)
+    {
+        if (_tapSubscribers.IsEmpty || Volatile.Read(ref _stopped) != 0)
+            return;
+        byte[] payload = Encoding.UTF8.GetBytes(message.ToJsonString());
+        _tapChannel.Writer.TryWrite((WebSocketMessageType.Text, payload));
+    }
+
+    private async Task TapPumpLoopAsync(CancellationToken cancel)
+    {
+        using var sendTimeout = new ReusableSendTimeout(cancel);
+        try
+        {
+            while (await _tapChannel.Reader.WaitToReadAsync(cancel).ConfigureAwait(false))
+            {
+                while (_tapChannel.Reader.TryRead(out var item))
+                {
+                    if (_tapSubscribers.IsEmpty)
+                        continue;
+
+                    foreach (var (ws, sendGate) in _tapSubscribers)
+                    {
+                        bool sent = await TrySendClientFrameAsync(ws, sendGate, item.Payload, item.Type, sendTimeout).ConfigureAwait(false);
+                        if (!sent && RemoveTapSubscriber(ws) && Volatile.Read(ref _stopped) == 0 && IsHybrid)
+                            _ = Task.Run(UnsubscribeUpstreamBestEffortAsync);
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ChannelClosedException)
+        {
+        }
+    }
+
+    private async Task FrameStreamPumpLoopAsync(CancellationToken cancel)
+    {
+        using var sendTimeout = new ReusableSendTimeout(cancel);
+        try
+        {
+            while (!cancel.IsCancellationRequested)
+            {
+                await _frameStreamSignal.WaitAsync(cancel).ConfigureAwait(false);
+                while (!cancel.IsCancellationRequested)
+                {
+                    byte[]? frame;
+                    int frameLen;
+                    lock (_frameStreamBufLock)
+                    {
+                        frame = _pendingFrame;
+                        frameLen = _pendingFrameLen;
+                        _pendingFrame = null;
+                        _pendingFrameLen = 0;
+                    }
+                    if (frame is null)
+                        break;
+
+                    try
+                    {
+                        if (!_frameStreamSubscribers.IsEmpty)
+                        {
+                            var payload = frame.AsMemory(0, frameLen);
+                            foreach (var (ws, sendGate) in _frameStreamSubscribers)
+                            {
+                                bool sent = await TrySendClientFrameAsync(ws, sendGate, payload, WebSocketMessageType.Binary, sendTimeout).ConfigureAwait(false);
+                                if (!sent && RemoveFrameStreamSubscriber(ws) && Volatile.Read(ref _stopped) == 0 && IsHybrid)
+                                    _ = Task.Run(StopUpstreamFrameStreamBestEffortAsync);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        byte[]? toReturn = frame;
+                        lock (_frameStreamBufLock)
+                        {
+                            if (_spareFrame is null && Volatile.Read(ref _stopped) == 0)
+                            {
+                                _spareFrame = toReturn;
+                                toReturn = null;
+                            }
+                        }
+                        if (toReturn is not null)
+                            ArrayPool<byte>.Shared.Return(toReturn);
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private static async Task<bool> TrySendClientFrameAsync(
+        WebSocket ws,
+        SemaphoreSlim sendGate,
+        ReadOnlyMemory<byte> payload,
+        WebSocketMessageType messageType,
+        ReusableSendTimeout sendTimeout)
+    {
+        bool entered = false;
+        try
+        {
+            if (ws.State != WebSocketState.Open)
+                return false;
+
+            CancellationToken timeoutToken = sendTimeout.Arm(TimeSpan.FromSeconds(5));
+            await sendGate.WaitAsync(timeoutToken).ConfigureAwait(false);
+            entered = true;
+
+            if (ws.State != WebSocketState.Open)
+                return false;
+
+            await ws.SendAsync(payload, messageType, endOfMessage: true, timeoutToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception e) when (e is WebSocketException or IOException or OperationCanceledException
+                                      or ObjectDisposedException or InvalidOperationException)
+        {
+            return false;
+        }
+        finally
+        {
+            sendTimeout.Disarm();
+            if (entered)
+            {
+                try
+                {
+                    sendGate.Release();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
+    }
+
+    private sealed class ReusableSendTimeout : IDisposable
+    {
+        private readonly CancellationToken _stopToken;
+        private CancellationTokenSource _cts;
+        private CancellationTokenRegistration _reg;
+
+        public ReusableSendTimeout(CancellationToken stopToken)
+        {
+            _stopToken = stopToken;
+            _cts = new CancellationTokenSource();
+            _reg = RegisterStop(stopToken, _cts);
+        }
+
+        private static CancellationTokenRegistration RegisterStop(CancellationToken stopToken, CancellationTokenSource cts) =>
+            stopToken.Register(static state =>
+            {
+                try
+                {
+                    ((CancellationTokenSource)state!).Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }, cts);
+
+        public CancellationToken Arm(TimeSpan timeout)
+        {
+            if (!_cts.TryReset())
+            {
+                _reg.Dispose();
+                _cts.Dispose();
+                _cts = new CancellationTokenSource();
+                _reg = RegisterStop(_stopToken, _cts);
+            }
+            if (_stopToken.IsCancellationRequested)
+                _cts.Cancel();
+            else
+                _cts.CancelAfter(timeout);
+            return _cts.Token;
+        }
+
+        public void Disarm()
+        {
+            try
+            {
+                _cts.CancelAfter(Timeout.InfiniteTimeSpan);
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        public void Dispose()
+        {
+            _reg.Dispose();
+            _cts.Dispose();
+        }
+    }
+
+    private bool RemoveTapSubscriber(WebSocket ws)
+    {
+        lock (_tapLock)
+        {
+            bool removed = _tapSubscribers.TryRemove(ws, out _);
+            return removed && _tapSubscribers.IsEmpty;
+        }
+    }
+
+    private async Task UnsubscribeUpstreamBestEffortAsync()
+    {
+        if (!IsHybrid || Volatile.Read(ref _stopped) != 0)
+            return;
+
+        lock (_tapLock)
+        {
+            if (!_tapSubscribers.IsEmpty)
+                return;
+        }
+
+        if (_upstream is not { IsOpen: true } up)
+            return;
+
+        try
+        {
+            await up.CallAsync(
+                new JsonObject { ["op"] = "tap", ["action"] = "unsubscribe" },
+                TimeSpan.FromSeconds(2),
+                _stop.Token).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is GameClientException or OperationCanceledException or ObjectDisposedException)
+        {
+        }
+    }
+
+    private bool RemoveFrameStreamSubscriber(WebSocket ws)
+    {
+        lock (_frameStreamLock)
+        {
+            bool removed = _frameStreamSubscribers.TryRemove(ws, out _);
+            if (_frameStreamSubscribers.IsEmpty)
+                _frameStreamConfig = null;
+            return removed && _frameStreamSubscribers.IsEmpty;
+        }
+    }
+
+    private async Task StopUpstreamFrameStreamBestEffortAsync()
+    {
+        if (!IsHybrid || Volatile.Read(ref _stopped) != 0)
+            return;
+
+        lock (_frameStreamLock)
+        {
+            if (!_frameStreamSubscribers.IsEmpty)
+                return;
+        }
+
+        if (_upstream is not { IsOpen: true } up)
+            return;
+
+        try
+        {
+            await up.CallAsync(
+                new JsonObject { ["op"] = "stream", ["action"] = "stop" },
+                TimeSpan.FromSeconds(2),
+                _stop.Token).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is GameClientException or OperationCanceledException or ObjectDisposedException)
+        {
+        }
+    }
+
+    private async Task ResumeUpstreamFrameStreamBestEffortAsync(GameClient client, int fps, int maxWidth, int quality)
+    {
+        if (Volatile.Read(ref _stopped) != 0)
+            return;
+        lock (_frameStreamLock)
+        {
+            if (_frameStreamSubscribers.IsEmpty)
+                return;
+        }
+        try
+        {
+            var req = new JsonObject
+            {
+                ["op"] = "stream",
+                ["action"] = "start",
+                ["fps"] = fps,
+                ["maxWidth"] = maxWidth,
+                ["quality"] = quality,
+            };
+            await client.CallAsync(req, TimeSpan.FromSeconds(5), _stop.Token).ConfigureAwait(false);
+            _options.Log?.Invoke($"resumed upstream frame stream (fps={fps}, maxWidth={maxWidth}, quality={quality})");
+        }
+        catch (Exception e)
+        {
+            _options.Log?.Invoke($"resume upstream frame stream failed (ignored): {e.Message}");
+        }
+    }
+
+    private async Task AcceptLoopAsync(CancellationToken cancel)
+    {
+        while (!cancel.IsCancellationRequested)
+        {
+            TcpClient tcp;
+            try
+            {
+                tcp = await _listener.AcceptTcpClientAsync(cancel).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is OperationCanceledException or SocketException or ObjectDisposedException)
+            {
+                return;
+            }
+            _ = Task.Run(() => ServeClientAsync(tcp, cancel));
+        }
+    }
+
+    private async Task ServeClientAsync(TcpClient tcp, CancellationToken cancel)
+    {
+        using var tcpOwner = tcp;
+        tcp.NoDelay = true;
+        var stream = tcp.GetStream();
+
+        if (!await HandshakeAsync(stream, cancel).ConfigureAwait(false))
+            return;
+
+        using var ws = WebSocket.CreateFromStream(stream, new WebSocketCreationOptions
+        {
+            IsServer = true,
+            KeepAliveInterval = TimeSpan.FromSeconds(15),
+        });
+        using var sendGate = new SemaphoreSlim(1, 1);
+        using var opConcurrency = new SemaphoreSlim(8, 8);
+        using var clientCts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        var clientToken = clientCts.Token;
+        var opLock = new object();
+        int activeOps = 0;
+        bool receiveDone = false;
+        var opsDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        _clientSendGates[ws] = sendGate;
+        lock (_clients)
+            _clients.Add(ws);
+        try
+        {
+            var msgBuf = new ArrayBufferWriter<byte>(4096);
+            var chunk = new byte[16384];
+            while (ws.State == WebSocketState.Open && !clientToken.IsCancellationRequested)
+            {
+                msgBuf.Clear();
+                ValueWebSocketReceiveResult r;
+                do
+                {
+                    r = await ws.ReceiveAsync(chunk.AsMemory(), clientToken).ConfigureAwait(false);
+                    if (r.MessageType == WebSocketMessageType.Close)
+                    {
+                        if (ws.State == WebSocketState.CloseReceived)
+                        {
+                            await sendGate.WaitAsync(clientToken).ConfigureAwait(false);
+                            try
+                            {
+                                await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", clientToken).ConfigureAwait(false);
+                            }
+                            finally
+                            {
+                                sendGate.Release();
+                            }
+                        }
+                        return;
+                    }
+                    if (msgBuf.WrittenCount + r.Count > GameClient.MaxMessageBytes)
+                    {
+                        await sendGate.WaitAsync(clientToken).ConfigureAwait(false);
+                        try
+                        {
+                            await ws.CloseOutputAsync(WebSocketCloseStatus.MessageTooBig, "message too large", clientToken).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            sendGate.Release();
+                        }
+                        return;
+                    }
+                    msgBuf.Write(chunk.AsSpan(0, r.Count));
+                } while (!r.EndOfMessage);
+
+                if (r.MessageType != WebSocketMessageType.Text)
+                    continue;
+
+                JsonObject? req;
+                try
+                {
+                    req = JsonNode.Parse(msgBuf.WrittenSpan) as JsonObject;
+                }
+                catch (JsonException)
+                {
+                    continue;
+                }
+                if (req is null)
+                    continue;
+
+                await opConcurrency.WaitAsync(clientToken).ConfigureAwait(false);
+                lock (opLock)
+                    activeOps++;
+
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        var (reply, triggerClose, closeProxyOnly) = await DispatchOpAsync(req, ws, clientToken).ConfigureAwait(false);
+                        if (req["id"] is { } idNode)
+                            reply["id"] = idNode.DeepClone();
+
+                        byte[] payload = Encoding.UTF8.GetBytes(reply.ToJsonString());
+                        await sendGate.WaitAsync(clientToken).ConfigureAwait(false);
+                        try
+                        {
+                            if (ws.State == WebSocketState.Open)
+                                await ws.SendAsync(payload, WebSocketMessageType.Text, endOfMessage: true, clientToken).ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            sendGate.Release();
+                        }
+
+                        if (triggerClose)
+                        {
+                            try { clientCts.Cancel(); } catch (ObjectDisposedException) { }
+                            _ = Task.Run(() => ShutdownAfterCloseAsync(closeProxyOnly));
+                        }
+                    }
+                    catch (Exception e) when (e is WebSocketException or IOException or OperationCanceledException or ObjectDisposedException)
+                    {
+                    }
+                    finally
+                    {
+                        opConcurrency.Release();
+                        bool done;
+                        lock (opLock)
+                        {
+                            activeOps--;
+                            done = activeOps == 0 && receiveDone;
+                        }
+                        if (done)
+                            opsDrained.TrySetResult();
+                    }
+                }, CancellationToken.None);
+            }
+        }
+        catch (Exception e) when (e is WebSocketException or IOException or OperationCanceledException or ObjectDisposedException)
+        {
+        }
+        finally
+        {
+            bool shouldUnsubscribeTap = RemoveTapSubscriber(ws);
+            bool shouldStopFrameStream = RemoveFrameStreamSubscriber(ws);
+            _clientSendGates.TryRemove(ws, out _);
+            lock (_clients)
+                _clients.Remove(ws);
+            bool waitDrain;
+            lock (opLock)
+            {
+                receiveDone = true;
+                waitDrain = activeOps > 0;
+            }
+            try
+            {
+                clientCts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            if (waitDrain)
+                await opsDrained.Task.ConfigureAwait(false);
+
+            bool restoreManager = false;
+            bool wasPointerDown = false;
+            int cancelX = 0;
+            int cancelY = 0;
+            lock (_stateLock)
+            {
+                if (ReferenceEquals(_managerWs, ws))
+                {
+                    _managerWs = null;
+                    _managerAttached = false;
+                    wasPointerDown = _mgrPointerDown;
+                    cancelX = _mgrPointerX;
+                    cancelY = _mgrPointerY;
+                    _mgrPointerDown = false;
+                    _mgrMovedSinceDown = false;
+                    _mgrShiftDown = false;
+                    _heldKeys.Clear();
+                    _mgrLastKeyDownVk = -1;
+                    restoreManager = true;
+                }
+            }
+            if (wasPointerDown && TryGetActiveMotionSession())
+            {
+                ClampToDisplay(ref cancelX, ref cancelY);
+                EnqueueInputAction(new ManagerInputAction(ManagerInputKind.TouchCancel, cancelX, cancelY));
+            }
+            if (restoreManager)
+                RestoreCloakedWindow();
+            if (shouldUnsubscribeTap)
+                await UnsubscribeUpstreamBestEffortAsync().ConfigureAwait(false);
+            if (shouldStopFrameStream)
+                _ = Task.Run(StopUpstreamFrameStreamBestEffortAsync);
+        }
+    }
+
+    private async Task ShutdownAfterCloseAsync(bool proxyOnly = false)
+    {
+        if (!proxyOnly && IsHybrid && _upstream is { IsOpen: true } up)
+        {
+            try
+            {
+                await up.CallAsync(new JsonObject { ["op"] = "close" }, TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+            }
+        }
+        await StopInternalAsync(proxyOnly).ConfigureAwait(false);
+    }
+
+    private async Task<bool> HandshakeAsync(NetworkStream stream, CancellationToken cancel)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
+        var ct = timeoutCts.Token;
+
+        var headBytes = new List<byte>(512);
+        var one = new byte[1];
+        try
+        {
+            while (true)
+            {
+                int n = await stream.ReadAsync(one.AsMemory(), ct).ConfigureAwait(false);
+                if (n == 0)
+                    return false;
+                headBytes.Add(one[0]);
+                int len = headBytes.Count;
+                if (len >= 4 &&
+                    headBytes[len - 4] == (byte)'\r' &&
+                    headBytes[len - 3] == (byte)'\n' &&
+                    headBytes[len - 2] == (byte)'\r' &&
+                    headBytes[len - 1] == (byte)'\n')
+                {
+                    break;
+                }
+                if (len > MaxHandshakeBytes)
+                {
+                    await RejectAsync(stream, 431, "Request Header Fields Too Large", "", ct).ConfigureAwait(false);
+                    return false;
+                }
+            }
+        }
+        catch (Exception e) when (e is IOException or OperationCanceledException or ObjectDisposedException)
+        {
+            return false;
+        }
+
+        string head = Encoding.ASCII.GetString(headBytes.ToArray(), 0, headBytes.Count - 4);
+        string[] lines = head.Split("\r\n");
+        if (lines.Length == 0)
+        {
+            await RejectAsync(stream, 400, "Bad Request", "", ct).ConfigureAwait(false);
+            return false;
+        }
+
+        string[] reqLine = lines[0].Split(' ');
+        if (reqLine.Length != 3 || !reqLine[2].StartsWith("HTTP/1.", StringComparison.Ordinal))
+        {
+            await RejectAsync(stream, 400, "Bad Request", "", ct).ConfigureAwait(false);
+            return false;
+        }
+
+        string method = reqLine[0];
+        string target = reqLine[1];
+        var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 1; i < lines.Length; i++)
+        {
+            int colon = lines[i].IndexOf(':');
+            if (colon <= 0)
+                continue;
+            string name = lines[i][..colon].Trim();
+            string value = lines[i][(colon + 1)..].Trim();
+            if (headers.TryGetValue(name, out string? existing))
+                headers[name] = existing + ", " + value;
+            else
+                headers[name] = value;
+        }
+
+        int q = target.IndexOf('?');
+        string path = q >= 0 ? target[..q] : target;
+        string query = q >= 0 ? target[(q + 1)..] : "";
+
+        if (!string.Equals(path, "/v1", StringComparison.Ordinal))
+        {
+            await RejectAsync(stream, 404, "Not Found", "", ct).ConfigureAwait(false);
+            return false;
+        }
+
+        if (headers.ContainsKey("Origin"))
+        {
+            await RejectAsync(stream, 403, "Forbidden", "", ct).ConfigureAwait(false);
+            return false;
+        }
+
+        string suppliedToken = ExtractQueryToken(query);
+        if (headers.TryGetValue("Authorization", out string? auth) &&
+            auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+        {
+            suppliedToken = auth[7..].Trim();
+        }
+
+        if (!ConstantTimeEquals(suppliedToken, Token))
+        {
+            await RejectAsync(stream, 401, "Unauthorized", "WWW-Authenticate: Bearer\r\n", ct).ConfigureAwait(false);
+            return false;
+        }
+
+        if (!string.Equals(method, "GET", StringComparison.Ordinal))
+        {
+            await RejectAsync(stream, 405, "Method Not Allowed", "Allow: GET\r\n", ct).ConfigureAwait(false);
+            return false;
+        }
+
+        if (!headers.TryGetValue("Upgrade", out string? upgrade) || !HasCsvToken(upgrade, "websocket") ||
+            !headers.TryGetValue("Connection", out string? conn) || !HasCsvToken(conn, "upgrade"))
+        {
+            await RejectAsync(stream, 426, "Upgrade Required", "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n", ct).ConfigureAwait(false);
+            return false;
+        }
+
+        if (!headers.TryGetValue("Sec-WebSocket-Version", out string? ver) || ver.Trim() != "13")
+        {
+            await RejectAsync(stream, 426, "Upgrade Required", "Sec-WebSocket-Version: 13\r\n", ct).ConfigureAwait(false);
+            return false;
+        }
+
+        if (!headers.TryGetValue("Sec-WebSocket-Key", out string? key) || string.IsNullOrWhiteSpace(key))
+        {
+            await RejectAsync(stream, 400, "Bad Request", "", ct).ConfigureAwait(false);
+            return false;
+        }
+
+        string accept = Convert.ToBase64String(SHA1.HashData(Encoding.ASCII.GetBytes(key.Trim() + WebSocketGuid)));
+        string response =
+            "HTTP/1.1 101 Switching Protocols\r\n" +
+            "Upgrade: websocket\r\n" +
+            "Connection: Upgrade\r\n" +
+            "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(response), ct).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
+        return true;
+    }
+
+    private static async Task RejectAsync(NetworkStream stream, int status, string reason, string extraHeaders, CancellationToken ct)
+    {
+        string body = reason + "\n";
+        string resp =
+            $"HTTP/1.1 {status} {reason}\r\n" +
+            "Content-Type: text/plain; charset=utf-8\r\n" +
+            $"Content-Length: {Encoding.UTF8.GetByteCount(body)}\r\n" +
+            "Connection: close\r\n" +
+            extraHeaders +
+            "\r\n" +
+            body;
+        try
+        {
+            await stream.WriteAsync(Encoding.ASCII.GetBytes(resp), ct).ConfigureAwait(false);
+            await stream.FlushAsync(ct).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+        }
+    }
+
+    private static string ExtractQueryToken(string query)
+    {
+        if (string.IsNullOrEmpty(query))
+            return "";
+        foreach (string part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (part.StartsWith("token=", StringComparison.Ordinal))
+                return part[6..];
+        }
+        return "";
+    }
+
+    private static bool HasCsvToken(string value, string token)
+    {
+        foreach (string part in value.Split(',', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (part.Trim().Equals(token, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool ConstantTimeEquals(string a, string b)
+    {
+        byte[] ba = Encoding.UTF8.GetBytes(a);
+        byte[] bb = Encoding.UTF8.GetBytes(b);
+        return ba.Length == bb.Length && CryptographicOperations.FixedTimeEquals(ba, bb);
+    }
+
+    private async Task<(JsonObject Reply, bool TriggerClose, bool CloseProxyOnly)> DispatchOpAsync(JsonObject req, WebSocket? callerWs, CancellationToken cancel)
+    {
+        string op = ((string?)req["op"] ?? "").Trim().ToLowerInvariant();
+        try
+        {
+            if (op == "close")
+            {
+                bool proxyOnly = TryGetBool(req, "proxyOnly", out bool po) && po;
+                var closeReply = new JsonObject { ["ok"] = true };
+                if (proxyOnly)
+                    closeReply["proxyOnly"] = true;
+                return (closeReply, true, proxyOnly);
+            }
+
+            // Local and hybrid-aware Bucket B PC-parity ops, plus explicit Bucket C Wave 1, Wave 2A & Wave 2B Hybrid-only ops.
+            switch (op)
+            {
+                case "ping":
+                    return (await HandlePingAsync(req, cancel).ConfigureAwait(false), false, false);
+                case "state":
+                    return (await HandleStateAsync(req, cancel).ConfigureAwait(false), false, false);
+                case "screenshot":
+                    return (await HandleScreenshotAsync(req, cancel).ConfigureAwait(false), false, false);
+                case "mouse":
+                    return (HandleMouse(req), false, false);
+                case "key":
+                    return (HandleKey(req), false, false);
+                case "text":
+                    return (HandleText(req), false, false);
+                case "raw":
+                    return (HandleRaw(req), false, false);
+                case "release":
+                    return (await HandleReleaseAsync(req, cancel).ConfigureAwait(false), false, false);
+                case "flush":
+                    return (await HandleFlushAsync(req, cancel).ConfigureAwait(false), false, false);
+                case "focus":
+                    return (HandleFocus(req), false, false);
+                case "window":
+                    return (await HandleWindowAsync(req, cancel).ConfigureAwait(false), false, false);
+                case "manager":
+                    return (await HandleManagerAsync(req, callerWs, cancel).ConfigureAwait(false), false, false);
+                case "oreui":
+                    return (await HandleOreUiAsync(req, cancel).ConfigureAwait(false), false, false);
+                case "ui":
+                    return (await HandleUiAsync(req, cancel).ConfigureAwait(false), false, false);
+                case "symbols":
+                case "world":
+                case "slot":
+                case "look":
+                case "timescale":
+                case "join":
+                case "settings":
+                case "input":
+                case "action":
+                case "button":
+                case "send":
+                case "stack":
+                    return (await HandleHybridOnlyOpAsync(op, req, cancel).ConfigureAwait(false), false, false);
+                case "tap":
+                    return (await HandleTapAsync(req, callerWs, cancel).ConfigureAwait(false), false, false);
+                case "stream":
+                    return (await HandleStreamAsync(req, callerWs, cancel).ConfigureAwait(false), false, false);
+            }
+
+            // Hybrid mode: forward remaining non-ADB ops (e.g. custom mod ops) to Android native BeDD WS server.
+            if (IsHybrid)
+            {
+                var forwarded = await TryForwardUpstreamAsync(req, cancel).ConfigureAwait(false);
+                if (forwarded is not null)
+                    return (forwarded, false, false);
+
+                return (Error("upstream_unavailable", "Android upstream BeDD server is not connected"), false, false);
+            }
+
+            return (Error("unknown_op", $"unknown op '{op}'"), false, false);
+        }
+        catch (Exception e)
+        {
+            return (Error("adb_error", e.Message), false, false);
+        }
+    }
+
+    private async Task<JsonObject?> TryForwardUpstreamAsync(JsonObject req, CancellationToken cancel)
+    {
+        var up = await TryConnectUpstreamAsync(cancel).ConfigureAwait(false);
+        if (up is null)
+            return null;
+
+        var copy = (JsonObject)req.DeepClone();
+        copy.Remove("id");
+        try
+        {
+            var resp = await up.CallAsync(copy, TimeSpan.FromSeconds(15), cancel).ConfigureAwait(false);
+            resp.Remove("id");
+            return resp;
+        }
+        catch (GameClientException e)
+        {
+            _options.Log?.Invoke($"upstream call failed ({e.Code}): {e.Message}");
+            return null;
+        }
+    }
+
+    private void EnrichBridgeMetadata(JsonObject obj, bool upstreamConnected)
+    {
+        obj["platform"] = "android";
+        obj["androidMode"] = TargetMode;
+        obj["serial"] ??= Serial;
+        obj["targetMode"] = TargetMode;
+        if (!string.IsNullOrWhiteSpace(_options.AvdName))
+            obj["avd"] = _options.AvdName.Trim();
+        obj["bridgeMode"] = BridgeMode;
+        if (!string.IsNullOrWhiteSpace(_discoverySource))
+            obj["discoverySource"] = _discoverySource;
+        obj["upstreamConnected"] = upstreamConnected;
+
+        nint hwnd = DiscoverEmulatorHwnd(cloakIfAttached: true);
+        obj["hwnd"] = (long)hwnd;
+        obj["previewMode"] = hwnd == 0 ? "frame" : "thumbnail";
+        obj["audio"] = !IsAudioMuted();
+        obj["grabbed"] ??= false;
+        int clientCount;
+        lock (_clients)
+            clientCount = _clients.Count;
+        obj["clients"] = clientCount;
+        if (obj["stats"] is JsonObject stats)
+            stats["synthetic"] ??= Interlocked.Read(ref _syntheticCount);
+        else
+            obj["stats"] = new JsonObject { ["synthetic"] = Interlocked.Read(ref _syntheticCount) };
+    }
+
+    private nint DiscoverEmulatorHwnd(bool cloakIfAttached = false)
+    {
+        if (TargetMode != "vm")
+            return 0;
+
+        nint hwnd;
+        try
+        {
+            hwnd = _emulatorWindow.FindWindow(Serial, AvdName);
+        }
+        catch (Exception)
+        {
+            hwnd = 0;
+        }
+
+        if (hwnd != 0 && cloakIfAttached)
+        {
+            bool shouldCloak = false;
+            lock (_stateLock)
+            {
+                if (_managerAttached && _cloakedHwnd != hwnd)
+                    shouldCloak = true;
+            }
+            if (shouldCloak)
+                TryCloakEmulatorWindow(hwnd);
+        }
+
+        return hwnd;
+    }
+
+    private nint TryCloakEmulatorWindow(nint hwnd)
+    {
+        if (TargetMode != "vm" || hwnd == 0)
+            return 0;
+        try
+        {
+            if (_emulatorWindow.Cloak(hwnd))
+            {
+                lock (_stateLock)
+                    _cloakedHwnd = hwnd;
+                return hwnd;
+            }
+        }
+        catch (Exception e)
+        {
+            _options.Log?.Invoke($"cloak emulator window failed: {e.Message}");
+        }
+        return 0;
+    }
+
+    private void RestoreCloakedWindow()
+    {
+        nint hwnd;
+        lock (_stateLock)
+        {
+            hwnd = _cloakedHwnd;
+            _cloakedHwnd = 0;
+        }
+        if (hwnd == 0)
+            return;
+        try
+        {
+            _emulatorWindow.Restore(hwnd);
+        }
+        catch (Exception e)
+        {
+            _options.Log?.Invoke($"restore emulator window failed: {e.Message}");
+        }
+    }
+
+    private string GetCachedProp(ref string? cache, string prop)
+    {
+        string? cached = Volatile.Read(ref cache);
+        if (cached is not null)
+            return cached;
+        try
+        {
+            string val = _adb.GetProp(Serial, prop);
+            Volatile.Write(ref cache, val);
+            return val;
+        }
+        catch (Exception)
+        {
+            return "";
+        }
+    }
+
+    private void CacheScreenSize(int width, int height, bool fromNative)
+    {
+        if (width <= 0 || height <= 0)
+            return;
+        lock (_stateLock)
+        {
+            _cachedScreenWidth = width;
+            _cachedScreenHeight = height;
+            _cachedScreenTickMs = Environment.TickCount64;
+            _cachedScreenFromNative = fromNative;
+        }
+    }
+
+    private (int Width, int Height) TryGetScreenSize(bool refresh = false)
+    {
+        long now = Environment.TickCount64;
+        if (!refresh)
+        {
+            lock (_stateLock)
+            {
+                if (_cachedScreenWidth > 0 && _cachedScreenHeight > 0 &&
+                    ((_cachedScreenFromNative && UpstreamConnected) ||
+                     (_cachedScreenTickMs > 0 && (now - _cachedScreenTickMs) < NonNativeScreenCacheTtlMs)))
+                {
+                    return (_cachedScreenWidth, _cachedScreenHeight);
+                }
+            }
+        }
+        try
+        {
+            var (w, h) = _adb.TryGetDisplaySize(Serial);
+            if (w > 0 && h > 0)
+            {
+                lock (_stateLock)
+                {
+                    // Never let a non-refresh ADB fallback overwrite a native-authoritative size while upstream is connected.
+                    bool keepNative = !refresh &&
+                        _cachedScreenFromNative &&
+                        UpstreamConnected &&
+                        _cachedScreenWidth > 0 &&
+                        _cachedScreenHeight > 0;
+                    if (!keepNative)
+                    {
+                        _cachedScreenWidth = w;
+                        _cachedScreenHeight = h;
+                        _cachedScreenTickMs = Environment.TickCount64;
+                        _cachedScreenFromNative = false;
+                    }
+                }
+                return (w, h);
+            }
+        }
+        catch (Exception)
+        {
+        }
+        lock (_stateLock)
+        {
+            if (_cachedScreenWidth > 0 && _cachedScreenHeight > 0)
+                return (_cachedScreenWidth, _cachedScreenHeight);
+        }
+        return (0, 0);
+    }
+
+    private void InvalidateScreenSizeCache()
+    {
+        lock (_stateLock)
+        {
+            _cachedScreenWidth = 0;
+            _cachedScreenHeight = 0;
+            _cachedScreenTickMs = 0;
+            _cachedScreenFromNative = false;
+            _cachedDumpsysWidth = 0;
+            _cachedDumpsysHeight = 0;
+            _cachedFocusTickMs = 0;
+        }
+    }
+
+    private void EnsureClientSize(JsonObject obj)
+    {
+        if (obj["client"] is JsonObject clientObj)
+        {
+            bool hasW = TryGetCoord(clientObj, "width", out int cw) && cw > 0;
+            bool hasH = TryGetCoord(clientObj, "height", out int ch) && ch > 0;
+            if (!hasW && TryGetCoord(clientObj, "w", out int shortW) && shortW > 0)
+            {
+                clientObj["width"] = shortW;
+                cw = shortW;
+                hasW = true;
+            }
+            if (!hasH && TryGetCoord(clientObj, "h", out int shortH) && shortH > 0)
+            {
+                clientObj["height"] = shortH;
+                ch = shortH;
+                hasH = true;
+            }
+            if (hasW && hasH)
+            {
+                clientObj["w"] = cw;
+                clientObj["h"] = ch;
+                CacheScreenSize(cw, ch, fromNative: true);
+                return;
+            }
+        }
+
+        if (TryGetCoord(obj, "clientWidth", out int topW) && topW > 0 &&
+            TryGetCoord(obj, "clientHeight", out int topH) && topH > 0)
+        {
+            obj["client"] = new JsonObject
+            {
+                ["w"] = topW,
+                ["h"] = topH,
+                ["width"] = topW,
+                ["height"] = topH,
+            };
+            CacheScreenSize(topW, topH, fromNative: true);
+            return;
+        }
+
+        var (w, h) = TryGetScreenSize();
+        obj["client"] = new JsonObject
+        {
+            ["w"] = w,
+            ["h"] = h,
+            ["width"] = w,
+            ["height"] = h,
+        };
+    }
+
+    private string[] GetHeldKeysSnapshot()
+    {
+        lock (_stateLock)
+        {
+            string[] arr = [.. _heldKeys];
+            Array.Sort(arr, StringComparer.Ordinal);
+            return arr;
+        }
+    }
+
+    private JsonObject BuildHeldStateJson()
+    {
+        var keys = new JsonArray();
+        foreach (string k in GetHeldKeysSnapshot())
+            keys.Add((JsonNode)JsonValue.Create(k));
+        return new JsonObject { ["keys"] = keys };
+    }
+
+    private bool IsAudioMuted()
+    {
+        lock (_stateLock)
+            return _audioMuted;
+    }
+
+    private bool IsManagerAttached()
+    {
+        lock (_stateLock)
+            return _managerAttached;
+    }
+
+    private string QueryCurrentFocus(out int fallbackWidth, out int fallbackHeight, bool forceRefresh = false)
+    {
+        long now = Environment.TickCount64;
+        if (!forceRefresh)
+        {
+            lock (_stateLock)
+            {
+                if (_cachedFocusTickMs > 0 && (now - _cachedFocusTickMs) < FocusCacheTtlMs)
+                {
+                    fallbackWidth = _cachedDumpsysWidth;
+                    fallbackHeight = _cachedDumpsysHeight;
+                    return _cachedFocus;
+                }
+            }
+        }
+
+        fallbackWidth = 0;
+        fallbackHeight = 0;
+        string focus = "";
+
+        var (winExit, winOut, _) = _adb.Shell(Serial, "dumpsys window displays", 10000);
+        if (winExit == 0)
+        {
+            focus = ParseFocusFromDumpsys(winOut);
+            (fallbackWidth, fallbackHeight) = ParseDisplaySizeFromDumpsys(winOut);
+        }
+
+        if (focus.Length == 0)
+        {
+            var (actExit, actOut, _) = _adb.Shell(Serial, "dumpsys activity activities", 10000);
+            if (actExit == 0)
+                focus = ParseFocusFromDumpsys(actOut);
+        }
+
+        if (winExit == 0)
+        {
+            lock (_stateLock)
+            {
+                _cachedFocus = focus;
+                _cachedDumpsysWidth = fallbackWidth;
+                _cachedDumpsysHeight = fallbackHeight;
+                _cachedFocusTickMs = Environment.TickCount64;
+            }
+        }
+
+        return focus;
+    }
+
+    private void CacheUiNodeCenters(JsonArray nodes, string source = "uiautomator")
+    {
+        lock (_uiLock)
+        {
+            _uiNodeCenters.Clear();
+            _uiNodeSources.Clear();
+            _uiNodesByRef.Clear();
+            foreach (var item in nodes)
+            {
+                if (item is not JsonObject obj || (string?)obj["ref"] is not { Length: > 0 } nodeRef)
+                    continue;
+
+                if (obj["center"] is JsonArray center &&
+                    center.Count >= 2 &&
+                    center[0] is JsonValue cxVal && TryIntValue(cxVal, out int cx) &&
+                    center[1] is JsonValue cyVal && TryIntValue(cyVal, out int cy))
+                {
+                    _uiNodeCenters[nodeRef] = (cx, cy);
+                    _uiNodeSources[nodeRef] = source;
+                    _uiNodesByRef[nodeRef] = (JsonObject)obj.DeepClone();
+                }
+                else if (obj["bounds"] is JsonArray bounds &&
+                         bounds.Count >= 4 &&
+                         bounds[0] is JsonValue bx1 && TryIntValue(bx1, out int x1) &&
+                         bounds[1] is JsonValue by1 && TryIntValue(by1, out int y1) &&
+                         bounds[2] is JsonValue bx2 && TryIntValue(bx2, out int x2) &&
+                         bounds[3] is JsonValue by2 && TryIntValue(by2, out int y2))
+                {
+                    _uiNodeCenters[nodeRef] = ((x1 + x2) / 2, (y1 + y2) / 2);
+                    _uiNodeSources[nodeRef] = source;
+                    _uiNodesByRef[nodeRef] = (JsonObject)obj.DeepClone();
+                }
+            }
+        }
+    }
+
+    private async Task<JsonObject> HandleHybridOnlyOpAsync(string op, JsonObject req, CancellationToken cancel)
+    {
+        if (!IsHybrid)
+        {
+            return new JsonObject
+            {
+                ["ok"] = false,
+                ["code"] = "ERR_HYBRID_REQUIRED",
+                ["error"] = "ERR_HYBRID_REQUIRED",
+                ["message"] = $"{op} op requires Android Hybrid mode with libbedd_android.so loaded",
+            };
+        }
+
+        var forwarded = await TryForwardUpstreamAsync(req, cancel).ConfigureAwait(false);
+        if (forwarded is null)
+            return Error("upstream_unavailable", "Android upstream BeDD server is not connected");
+
+        return forwarded;
+    }
+
+    private async Task<JsonObject> HandleTapAsync(JsonObject req, WebSocket? callerWs, CancellationToken cancel)
+    {
+        if (!IsHybrid)
+        {
+            return new JsonObject
+            {
+                ["ok"] = false,
+                ["code"] = "ERR_HYBRID_REQUIRED",
+                ["error"] = "ERR_HYBRID_REQUIRED",
+                ["message"] = "tap op requires Android Hybrid mode with libbedd_android.so loaded",
+            };
+        }
+
+        string action = ((string?)req["action"] ?? "").Trim().ToLowerInvariant();
+
+        if (action is "subscribe" or "start")
+        {
+            if (callerWs is null || !_clientSendGates.TryGetValue(callerWs, out var sendGate))
+                return Error("bad_request", "tap subscribe requires an active WebSocket connection");
+
+            bool preRegistered = false;
+            lock (_tapLock)
+            {
+                if (_tapSubscribers.IsEmpty)
+                {
+                    _tapSubscribers[callerWs] = sendGate;
+                    preRegistered = true;
+                }
+            }
+
+            var forwarded = await TryForwardUpstreamAsync(req, cancel).ConfigureAwait(false);
+            if (forwarded is null)
+            {
+                if (preRegistered)
+                    RemoveTapSubscriber(callerWs);
+                return Error("upstream_unavailable", "Android upstream BeDD server is not connected");
+            }
+
+            if (GameClient.IsOk(forwarded))
+            {
+                lock (_tapLock)
+                {
+                    if (_clientSendGates.ContainsKey(callerWs))
+                        _tapSubscribers[callerWs] = sendGate;
+                }
+            }
+            else if (preRegistered)
+            {
+                RemoveTapSubscriber(callerWs);
+            }
+
+            return forwarded;
+        }
+
+        if (action is "unsubscribe" or "stop")
+        {
+            bool hasRemainingSubscribers;
+            lock (_tapLock)
+            {
+                if (callerWs is not null)
+                    _tapSubscribers.TryRemove(callerWs, out _);
+                hasRemainingSubscribers = !_tapSubscribers.IsEmpty;
+            }
+
+            if (hasRemainingSubscribers)
+            {
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["subscribed"] = false,
+                };
+            }
+
+            var forwarded = await TryForwardUpstreamAsync(req, cancel).ConfigureAwait(false);
+            if (forwarded is null)
+                return Error("upstream_unavailable", "Android upstream BeDD server is not connected");
+
+            return forwarded;
+        }
+
+        var statusReply = await TryForwardUpstreamAsync(req, cancel).ConfigureAwait(false);
+        if (statusReply is null)
+            return Error("upstream_unavailable", "Android upstream BeDD server is not connected");
+
+        return statusReply;
+    }
+
+    private async Task<JsonObject> HandleStreamAsync(JsonObject req, WebSocket? callerWs, CancellationToken cancel)
+    {
+        if (!IsHybrid)
+        {
+            return _options.AutoDiscover
+                ? Error("upstream_unavailable", "Android upstream BeDD server is not yet discovered")
+                : Error("unsupported", "stream requires hybrid Android mod connection");
+        }
+
+        string action = ((string?)req["action"] ?? "").Trim().ToLowerInvariant();
+
+        if (action is "start" or "subscribe")
+        {
+            if (callerWs is null || !_clientSendGates.TryGetValue(callerWs, out var sendGate))
+                return Error("bad_request", "stream start requires an active WebSocket connection");
+
+            bool preRegistered = false;
+            lock (_frameStreamLock)
+            {
+                if (_frameStreamSubscribers.IsEmpty)
+                {
+                    _frameStreamSubscribers[callerWs] = sendGate;
+                    preRegistered = true;
+                }
+            }
+
+            var forwarded = await TryForwardUpstreamAsync(req, cancel).ConfigureAwait(false);
+            if (forwarded is null)
+            {
+                if (preRegistered)
+                    RemoveFrameStreamSubscriber(callerWs);
+                return Error("upstream_unavailable", "Android upstream BeDD server is not connected");
+            }
+
+            if (GameClient.IsOk(forwarded))
+            {
+                int fps = TryGetCoord(req, "fps", out int reqFps) && reqFps > 0
+                    ? reqFps
+                    : (TryGetCoord(forwarded, "fps", out int respFps) && respFps > 0 ? respFps : 30);
+                int maxWidth = TryGetCoord(req, "maxWidth", out int reqMaxW) && reqMaxW >= 0
+                    ? reqMaxW
+                    : (TryGetCoord(forwarded, "maxWidth", out int respMaxW) && respMaxW >= 0 ? respMaxW : 0);
+                int quality = TryGetCoord(req, "quality", out int reqQ) && reqQ > 0
+                    ? reqQ
+                    : (TryGetCoord(forwarded, "quality", out int respQ) && respQ > 0 ? respQ : 75);
+
+                lock (_frameStreamLock)
+                {
+                    if (_clientSendGates.ContainsKey(callerWs))
+                    {
+                        _frameStreamSubscribers[callerWs] = sendGate;
+                        _frameStreamConfig = (fps, maxWidth, quality);
+                    }
+                    else if (preRegistered)
+                    {
+                        _frameStreamSubscribers.TryRemove(callerWs, out _);
+                        if (_frameStreamSubscribers.IsEmpty)
+                            _frameStreamConfig = null;
+                    }
+                }
+            }
+            else if (preRegistered)
+            {
+                RemoveFrameStreamSubscriber(callerWs);
+            }
+
+            return forwarded;
+        }
+
+        if (action is "stop" or "unsubscribe")
+        {
+            int remainingCount;
+            lock (_frameStreamLock)
+            {
+                if (callerWs is not null)
+                    _frameStreamSubscribers.TryRemove(callerWs, out _);
+                remainingCount = _frameStreamSubscribers.Count;
+                if (remainingCount == 0)
+                    _frameStreamConfig = null;
+            }
+
+            if (remainingCount > 0)
+            {
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["streaming"] = false,
+                    ["subscribers"] = remainingCount,
+                };
+            }
+
+            var stopReq = new JsonObject
+            {
+                ["op"] = "stream",
+                ["action"] = "stop",
+            };
+            var forwarded = await TryForwardUpstreamAsync(stopReq, cancel).ConfigureAwait(false);
+            return forwarded ?? new JsonObject
+            {
+                ["ok"] = true,
+                ["streaming"] = false,
+            };
+        }
+
+        var statusReply = await TryForwardUpstreamAsync(req, cancel).ConfigureAwait(false);
+        if (statusReply is null)
+            return Error("upstream_unavailable", "Android upstream BeDD server is not connected");
+
+        return statusReply;
+    }
+
+    private static JsonArray CreateStringArray(IEnumerable<string> items)
+    {
+        var arr = new JsonArray();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string item in items)
+        {
+            if (!string.IsNullOrWhiteSpace(item) && seen.Add(item))
+                arr.Add((JsonNode)JsonValue.Create(item));
+        }
+        return arr;
+    }
+
+    private static List<string> ReadStringArray(JsonNode? node)
+    {
+        var list = new List<string>();
+        if (node is not JsonArray arr)
+            return list;
+        foreach (var item in arr)
+        {
+            if (item is JsonValue v && v.TryGetValue(out string? s) && !string.IsNullOrWhiteSpace(s))
+                list.Add(s);
+        }
+        return list;
+    }
+
+    private static JsonObject NormalizePingModes(JsonObject? upstreamModes)
+    {
+        var bedbooOps = new List<string>();
+        if (upstreamModes?["bedboo"] is JsonArray upstreamBedboo)
+        {
+            bedbooOps.AddRange(ReadStringArray(upstreamBedboo));
+        }
+        else if (upstreamModes?["bedboo"] is JsonValue bv && bv.TryGetValue(out bool hasBedboo) && hasBedboo)
+        {
+            bedbooOps.AddRange(BedbooModeOps);
+        }
+
+        var inputOps = new List<string>();
+        if (upstreamModes?["input"] is JsonArray upstreamInput)
+            inputOps.AddRange(ReadStringArray(upstreamInput));
+        inputOps.AddRange(InputModeOps);
+
+        var uiOps = new List<string>();
+        bool hadUpstreamUiArray = upstreamModes?["ui"] is JsonArray;
+        if (upstreamModes?["ui"] is JsonArray upstreamUi)
+            uiOps.AddRange(ReadStringArray(upstreamUi));
+        uiOps.AddRange(UiModeBaseOps);
+
+        if (upstreamModes?["oreui"] is JsonArray upstreamOreUi)
+        {
+            var oreList = ReadStringArray(upstreamOreUi);
+            uiOps.AddRange(oreList);
+            if (oreList.Count > 0)
+                uiOps.Add("oreui");
+        }
+        else if (upstreamModes?["oreui"] is JsonValue ov && ov.TryGetValue(out bool hasOreUi) && hasOreUi)
+        {
+            uiOps.Add("oreui");
+        }
+        else if (!hadUpstreamUiArray && upstreamModes?["ui"] is JsonValue uiv && uiv.TryGetValue(out bool _) &&
+                 upstreamModes["oreui"] is null)
+        {
+            // Keep base ["ui"] unless upstream explicitly enabled oreui.
+        }
+
+        return new JsonObject
+        {
+            ["bedboo"] = CreateStringArray(bedbooOps),
+            ["input"] = CreateStringArray(inputOps),
+            ["ui"] = CreateStringArray(uiOps),
+        };
+    }
+
+    private async Task<JsonObject> HandlePingAsync(JsonObject req, CancellationToken cancel)
+    {
+        if (IsHybrid)
+        {
+            var forwarded = await TryForwardUpstreamAsync(req, cancel).ConfigureAwait(false);
+            if (forwarded is not null && GameClient.IsOk(forwarded))
+            {
+                forwarded["platform"] ??= "android";
+                EnrichBridgeMetadata(forwarded, upstreamConnected: true);
+                forwarded["modes"] = NormalizePingModes(forwarded["modes"] as JsonObject);
+                EnsureClientSize(forwarded);
+                return forwarded;
+            }
+        }
+
+        return HandlePing();
+    }
+
+    private JsonObject HandlePing()
+    {
+        var (width, height) = TryGetScreenSize();
+        var reply = new JsonObject
+        {
+            ["ok"] = true,
+            ["protocol"] = 2,
+            ["kind"] = "client",
+            ["platform"] = "android",
+            ["serial"] = Serial,
+            ["defaultMode"] = "input",
+            ["modes"] = new JsonObject
+            {
+                ["bedboo"] = new JsonArray(),
+                ["input"] = CreateStringArray(InputModeOps),
+                ["ui"] = CreateStringArray(UiModeBaseOps),
+            },
+            ["client"] = new JsonObject
+            {
+                ["w"] = width,
+                ["h"] = height,
+                ["width"] = width,
+                ["height"] = height,
+            },
+        };
+        EnrichBridgeMetadata(reply, UpstreamConnected);
+        return reply;
+    }
+
+    private async Task<JsonObject> HandleStateAsync(JsonObject req, CancellationToken cancel)
+    {
+        if (IsHybrid)
+        {
+            var forwarded = await TryForwardUpstreamAsync(req, cancel).ConfigureAwait(false);
+            if (forwarded is not null && GameClient.IsOk(forwarded))
+            {
+                EnrichBridgeMetadata(forwarded, upstreamConnected: true);
+                EnsureClientSize(forwarded);
+                forwarded["held"] ??= BuildHeldStateJson();
+                forwarded["audioMuted"] ??= IsAudioMuted();
+                if (forwarded["androidVersion"] is null)
+                {
+                    string ver = GetCachedProp(ref _cachedAndroidVersion, "ro.build.version.release");
+                    if (ver.Length > 0)
+                        forwarded["androidVersion"] = ver;
+                }
+                if (forwarded["abi"] is null)
+                {
+                    string abi = GetCachedProp(ref _cachedAbi, "ro.product.cpu.abi");
+                    if (abi.Length > 0)
+                        forwarded["abi"] = abi;
+                }
+                return forwarded;
+            }
+        }
+
+        return HandleState();
+    }
+
+    private JsonObject HandleState()
+    {
+        string focus = QueryCurrentFocus(out int dumpsysW, out int dumpsysH);
+        int width = dumpsysW;
+        int height = dumpsysH;
+        if (width > 0 && height > 0)
+        {
+            long now = Environment.TickCount64;
+            lock (_stateLock)
+            {
+                bool keepFreshNative = _cachedScreenFromNative &&
+                    _cachedScreenWidth > 0 &&
+                    _cachedScreenHeight > 0 &&
+                    (now - _cachedScreenTickMs) < NonNativeScreenCacheTtlMs;
+                if (!keepFreshNative)
+                {
+                    _cachedScreenWidth = width;
+                    _cachedScreenHeight = height;
+                    _cachedScreenTickMs = now;
+                    _cachedScreenFromNative = false;
+                }
+            }
+        }
+        else
+        {
+            (width, height) = TryGetScreenSize();
+        }
+
+        string androidVersion = GetCachedProp(ref _cachedAndroidVersion, "ro.build.version.release");
+        string abi = GetCachedProp(ref _cachedAbi, "ro.product.cpu.abi");
+
+        var reply = new JsonObject
+        {
+            ["ok"] = true,
+            ["serial"] = Serial,
+            ["width"] = width,
+            ["height"] = height,
+            ["client"] = new JsonObject
+            {
+                ["w"] = width,
+                ["h"] = height,
+                ["width"] = width,
+                ["height"] = height,
+            },
+            ["focus"] = focus,
+            ["androidVersion"] = androidVersion,
+            ["abi"] = abi,
+            ["held"] = BuildHeldStateJson(),
+            ["audioMuted"] = IsAudioMuted(),
+        };
+        EnrichBridgeMetadata(reply, UpstreamConnected);
+        return reply;
+    }
+
+    private async Task<JsonObject> HandleOreUiAsync(JsonObject req, CancellationToken cancel)
+    {
+        if (!IsHybrid)
+        {
+            return new JsonObject
+            {
+                ["ok"] = false,
+                ["code"] = "ERR_HYBRID_REQUIRED",
+                ["error"] = "ERR_HYBRID_REQUIRED",
+                ["message"] = "oreui op requires Android Hybrid mode with libbedd_android.so loaded",
+            };
+        }
+
+        var forwarded = await TryForwardUpstreamAsync(req, cancel).ConfigureAwait(false);
+        if (forwarded is null)
+            return Error("upstream_unavailable", "Android upstream BeDD server is not connected");
+
+        if (GameClient.IsOk(forwarded) && forwarded["nodes"] is JsonArray oreNodes)
+        {
+            var (scaleX, scaleY, screenW, screenH) = ComputeUiScale(forwarded);
+            lock (_uiLock)
+            {
+                _uiNodeCenters.Clear();
+                _uiNodeSources.Clear();
+                _uiNodesByRef.Clear();
+                int nextIndex = 0;
+                CacheOreUiTreeLocked(oreNodes, scaleX, scaleY, screenW, screenH, mutateRawRef: true, ref nextIndex, mapped: null);
+            }
+        }
+
+        return forwarded;
+    }
+
+    private async Task<JsonObject> HandleUiAsync(JsonObject req, CancellationToken cancel)
+    {
+        string action = ((string?)req["action"] ?? "view").Trim().ToLowerInvariant();
+        if (action.Length == 0)
+            action = "view";
+
+        bool isReadAction = action is "view" or "tree" or "list" or "read" or "find";
+        bool isClickAction = action is "click" or "tap";
+        bool isScrollAction = action == "scroll";
+        if (!isReadAction && !isClickAction && !isScrollAction)
+            return Error("invalid_arg", $"unsupported ui action '{action}'");
+
+        string source = ((string?)req["source"] ?? "auto").Trim().ToLowerInvariant();
+        if (source.Length == 0)
+            source = "auto";
+        if (source is not ("auto" or "jsonui" or "oreui" or "uiautomator"))
+            return Error("invalid_arg", $"unsupported ui source '{source}'");
+
+        if (source is "jsonui" or "oreui" && !IsHybrid)
+        {
+            return new JsonObject
+            {
+                ["ok"] = false,
+                ["code"] = "ERR_HYBRID_REQUIRED",
+                ["error"] = "ERR_HYBRID_REQUIRED",
+                ["message"] = $"ui source '{source}' requires Android Hybrid mode with libbedd_android.so loaded",
+            };
+        }
+
+        // Fast path: click/tap/scroll with an already-cached ref without re-dumping.
+        if ((isClickAction || isScrollAction) &&
+            req["ref"] is JsonValue fastRefVal && fastRefVal.TryGetValue(out string? fastRefRaw) &&
+            !string.IsNullOrWhiteSpace(fastRefRaw))
+        {
+            string key = fastRefRaw.Trim();
+            (int X, int Y) cachedCenter = default;
+            string? cachedSource = null;
+            JsonObject? cachedNode = null;
+            bool found;
+            lock (_uiLock)
+            {
+                found = _uiNodeCenters.TryGetValue(key, out cachedCenter);
+                if (found)
+                {
+                    _uiNodeSources.TryGetValue(key, out cachedSource);
+                    if (_uiNodesByRef.TryGetValue(key, out var nodeObj))
+                        cachedNode = (JsonObject)nodeObj.DeepClone();
+                }
+            }
+
+            if (found)
+            {
+                string effectiveSource = string.IsNullOrWhiteSpace(cachedSource)
+                    ? (source == "auto" ? "uiautomator" : source)
+                    : cachedSource;
+
+                bool sourceMatches = source == "auto" ||
+                    string.Equals(effectiveSource, source, StringComparison.OrdinalIgnoreCase);
+
+                if (sourceMatches)
+                {
+                    if (isClickAction)
+                    {
+                        if (string.Equals(effectiveSource, "uiautomator", StringComparison.OrdinalIgnoreCase))
+                        {
+                            RunInputChecked($"input tap {cachedCenter.X} {cachedCenter.Y}");
+                            return new JsonObject
+                            {
+                                ["ok"] = true,
+                                ["source"] = "uiautomator",
+                                ["ref"] = key,
+                                ["x"] = cachedCenter.X,
+                                ["y"] = cachedCenter.Y,
+                            };
+                        }
+                        return ExecuteGameUiTap(req, effectiveSource, key, cachedCenter.X, cachedCenter.Y, cachedNode);
+                    }
+                    return ExecuteUiScroll(req, effectiveSource, key, cachedCenter.X, cachedCenter.Y);
+                }
+            }
+        }
+
+        if (source == "uiautomator")
+            return HandleUiAutomator(req, action);
+
+        if (source == "jsonui")
+            return await HandleJsonUiOnlyAsync(req, isReadAction, isClickAction, cancel).ConfigureAwait(false);
+
+        if (source == "oreui")
+            return await HandleOreUiOnlyAsync(req, isReadAction, isClickAction, cancel).ConfigureAwait(false);
+
+        // source == "auto": 3-tier unified UI when Hybrid upstream is connected and Minecraft is in foreground.
+        bool tryHybridGameUi = IsHybrid &&
+            UpstreamConnected &&
+            !IsExplicitlyAndroidOnlyLookup(req) &&
+            IsMinecraftForeground();
+
+        if (!tryHybridGameUi)
+            return HandleUiAutomator(req, action);
+
+        if (isClickAction)
+        {
+            string? refFilter = GetTrimmedString(req, "ref");
+            string? nameFilter = GetTrimmedString(req, "name");
+            string? testIdFilter = GetTrimmedString(req, "testId");
+            string? idFilter = GetTrimmedString(req, "id");
+            string? textFilter = GetTrimmedString(req, "text");
+            string? ariaLabelFilter = GetTrimmedString(req, "ariaLabel");
+            string? descFilter = GetTrimmedString(req, "desc");
+
+            if (refFilter is null && nameFilter is null && testIdFilter is null &&
+                idFilter is null && textFilter is null && ariaLabelFilter is null && descFilter is null)
+            {
+                return Error("invalid_arg", "ui click requires 'ref', 'name', 'testId', 'id', 'text', or 'ariaLabel'");
+            }
+
+            // Tier 1: Native Legacy JSON UI (inspects live SceneStack on game thread).
+            var jsonFetched = await FetchJsonUiAsync(req, cancel).ConfigureAwait(false);
+            if (jsonFetched.Ok && !jsonFetched.IsOreUiScene && jsonFetched.Nodes.Count > 0 && testIdFilter is null)
+            {
+                var matched = FindBestJsonUiNode(
+                    jsonFetched.Nodes,
+                    refFilter,
+                    nameFilter,
+                    idFilter,
+                    textFilter,
+                    ariaLabelFilter ?? descFilter);
+                if (matched is null)
+                    return Error("not_found", "no matching JSON UI node found");
+                if (!TryReadCenter(matched, out int cx, out int cy))
+                    return Error("not_found", "matched JSON UI node has no valid screen coordinates");
+
+                string matchedRef = (string?)matched["ref"] ?? "";
+                return ExecuteGameUiTap(req, "jsonui", matchedRef, cx, cy, (JsonObject)matched.DeepClone());
+            }
+
+            // Tier 2: OreUI (either native ui reported sceneType=="oreui", or native ui unavailable/empty).
+            var oreFetched = await FetchAndMapOreUiAsync(req, cancel).ConfigureAwait(false);
+            if (oreFetched.Ok && oreFetched.Nodes.Count > 0)
+            {
+                var matched = FindBestOreUiNode(
+                    oreFetched.Nodes,
+                    refFilter,
+                    testIdFilter,
+                    idFilter,
+                    textFilter,
+                    ariaLabelFilter ?? nameFilter ?? descFilter);
+                if (matched is null)
+                    return Error("not_found", "no matching OreUI node found");
+                if (!TryReadCenter(matched, out int cx, out int cy))
+                    return Error("not_found", "matched OreUI node has no valid screen coordinates");
+
+                string matchedRef = (string?)matched["ref"] ?? "";
+                return ExecuteGameUiTap(req, "oreui", matchedRef, cx, cy, (JsonObject)matched.DeepClone());
+            }
+
+            // Tier 3: Fallback to OS uiautomator.
+            return HandleUiAutomator(req, action);
+        }
+
+        if (isScrollAction)
+        {
+            string? refFilter = GetTrimmedString(req, "ref");
+            string? nameFilter = GetTrimmedString(req, "name");
+            string? testIdFilter = GetTrimmedString(req, "testId");
+            string? idFilter = GetTrimmedString(req, "id");
+            string? textFilter = GetTrimmedString(req, "text");
+            string? ariaLabelFilter = GetTrimmedString(req, "ariaLabel");
+            string? descFilter = GetTrimmedString(req, "desc");
+
+            if (refFilter is not null || nameFilter is not null || testIdFilter is not null ||
+                idFilter is not null || textFilter is not null || ariaLabelFilter is not null || descFilter is not null)
+            {
+                var jsonFetched = await FetchJsonUiAsync(req, cancel).ConfigureAwait(false);
+                if (jsonFetched.Ok && !jsonFetched.IsOreUiScene && jsonFetched.Nodes.Count > 0 && testIdFilter is null)
+                {
+                    var matched = FindBestJsonUiNode(
+                        jsonFetched.Nodes,
+                        refFilter,
+                        nameFilter,
+                        idFilter,
+                        textFilter,
+                        ariaLabelFilter ?? descFilter);
+                    if (matched is null || !TryReadCenter(matched, out int cx, out int cy))
+                        return Error("not_found", "no matching JSON UI node found for scroll");
+                    return ExecuteUiScroll(req, "jsonui", (string?)matched["ref"], cx, cy);
+                }
+
+                var oreFetched = await FetchAndMapOreUiAsync(req, cancel).ConfigureAwait(false);
+                if (oreFetched.Ok && oreFetched.Nodes.Count > 0)
+                {
+                    var matched = FindBestOreUiNode(
+                        oreFetched.Nodes,
+                        refFilter,
+                        testIdFilter,
+                        idFilter,
+                        textFilter,
+                        ariaLabelFilter ?? nameFilter ?? descFilter);
+                    if (matched is null || !TryReadCenter(matched, out int cx, out int cy))
+                        return Error("not_found", "no matching OreUI node found for scroll");
+                    return ExecuteUiScroll(req, "oreui", (string?)matched["ref"], cx, cy);
+                }
+
+                return HandleUiAutomator(req, action);
+            }
+
+            var (sw, sh) = TryGetScreenSize();
+            if (sw <= 0 || sh <= 0)
+                return Error("adb_error", "unable to determine screen size for ui scroll");
+
+            var probeJson = await FetchJsonUiAsync(req, cancel).ConfigureAwait(false);
+            string scrollSource = (probeJson.Ok && !probeJson.IsOreUiScene && probeJson.Nodes.Count > 0)
+                ? "jsonui"
+                : "oreui";
+            return ExecuteUiScroll(req, scrollSource, null, sw / 2, sh / 2);
+        }
+
+        // Read actions (auto): view / tree / list / read / find
+        {
+            // Tier 1: Native Legacy JSON UI.
+            var jsonFetched = await FetchJsonUiAsync(req, cancel).ConfigureAwait(false);
+            if (jsonFetched.Ok && !jsonFetched.IsOreUiScene && jsonFetched.Nodes.Count > 0)
+            {
+                var filtered = FilterJsonUiNodes(jsonFetched.Nodes, req);
+                return BuildJsonUiReadReply(jsonFetched, filtered);
+            }
+
+            // Tier 2: OreUI.
+            var oreFetched = await FetchAndMapOreUiAsync(req, cancel).ConfigureAwait(false);
+            if (oreFetched.Ok && oreFetched.Nodes.Count > 0)
+            {
+                var filtered = FilterOreUiNodes(oreFetched.Nodes, req);
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["source"] = "oreui",
+                    ["url"] = oreFetched.Url,
+                    ["title"] = oreFetched.Title,
+                    ["count"] = filtered.Count,
+                    ["nodes"] = filtered,
+                };
+            }
+
+            // Tier 3: OS uiautomator fallback.
+            return HandleUiAutomator(req, action);
+        }
+    }
+
+    private async Task<JsonObject> HandleJsonUiOnlyAsync(
+        JsonObject req,
+        bool isReadAction,
+        bool isClickAction,
+        CancellationToken cancel)
+    {
+        if (isClickAction)
+        {
+            string? refFilter = GetTrimmedString(req, "ref");
+            string? nameFilter = GetTrimmedString(req, "name");
+            string? idFilter = GetTrimmedString(req, "id");
+            string? textFilter = GetTrimmedString(req, "text");
+            string? ariaLabelFilter = GetTrimmedString(req, "ariaLabel");
+
+            if (refFilter is null && nameFilter is null && idFilter is null && textFilter is null && ariaLabelFilter is null)
+                return Error("invalid_arg", "ui click requires 'ref', 'name', 'id', 'text', or 'ariaLabel'");
+
+            var fetched = await FetchJsonUiAsync(req, cancel).ConfigureAwait(false);
+            if (!fetched.Ok)
+                return fetched.ErrorReply ?? Error("not_found", "no JSON UI nodes available");
+            if (fetched.IsOreUiScene || fetched.Nodes.Count == 0)
+                return Error("not_found", "no JSON UI nodes available");
+
+            var matched = FindBestJsonUiNode(fetched.Nodes, refFilter, nameFilter, idFilter, textFilter, ariaLabelFilter);
+            if (matched is null)
+                return Error("not_found", "no matching JSON UI node found");
+            if (!TryReadCenter(matched, out int cx, out int cy))
+                return Error("not_found", "matched JSON UI node has no valid screen coordinates");
+
+            string matchedRef = (string?)matched["ref"] ?? "";
+            return ExecuteGameUiTap(req, "jsonui", matchedRef, cx, cy, (JsonObject)matched.DeepClone());
+        }
+
+        if (!isReadAction)
+        {
+            // Scroll action
+            string? refFilter = GetTrimmedString(req, "ref");
+            string? nameFilter = GetTrimmedString(req, "name");
+            string? idFilter = GetTrimmedString(req, "id");
+            string? textFilter = GetTrimmedString(req, "text");
+            string? ariaLabelFilter = GetTrimmedString(req, "ariaLabel");
+
+            if (refFilter is not null || nameFilter is not null || idFilter is not null || textFilter is not null || ariaLabelFilter is not null)
+            {
+                var fetched = await FetchJsonUiAsync(req, cancel).ConfigureAwait(false);
+                if (!fetched.Ok)
+                    return fetched.ErrorReply ?? Error("not_found", "no JSON UI nodes available");
+                if (fetched.IsOreUiScene || fetched.Nodes.Count == 0)
+                    return Error("not_found", "no JSON UI nodes available");
+
+                var matched = FindBestJsonUiNode(fetched.Nodes, refFilter, nameFilter, idFilter, textFilter, ariaLabelFilter);
+                if (matched is null || !TryReadCenter(matched, out int cx, out int cy))
+                    return Error("not_found", "no matching JSON UI node found for scroll");
+
+                return ExecuteUiScroll(req, "jsonui", (string?)matched["ref"], cx, cy);
+            }
+
+            var (sw, sh) = TryGetScreenSize();
+            if (sw <= 0 || sh <= 0)
+                return Error("adb_error", "unable to determine screen size for ui scroll");
+            return ExecuteUiScroll(req, "jsonui", null, sw / 2, sh / 2);
+        }
+
+        // Read actions
+        {
+            var fetched = await FetchJsonUiAsync(req, cancel).ConfigureAwait(false);
+            if (!fetched.Ok)
+                return fetched.ErrorReply ?? Error("upstream_unavailable", "Android upstream BeDD server is not connected");
+            if (fetched.IsOreUiScene || fetched.Nodes.Count == 0)
+                return BuildJsonUiReadReply(fetched, new JsonArray());
+
+            var filtered = FilterJsonUiNodes(fetched.Nodes, req);
+            return BuildJsonUiReadReply(fetched, filtered);
+        }
+    }
+
+    private async Task<JsonObject> HandleOreUiOnlyAsync(
+        JsonObject req,
+        bool isReadAction,
+        bool isClickAction,
+        CancellationToken cancel)
+    {
+        if (isClickAction)
+        {
+            string? refFilter = GetTrimmedString(req, "ref");
+            string? testIdFilter = GetTrimmedString(req, "testId");
+            string? idFilter = GetTrimmedString(req, "id");
+            string? textFilter = GetTrimmedString(req, "text");
+            string? ariaLabelFilter = GetTrimmedString(req, "ariaLabel");
+
+            if (refFilter is null && testIdFilter is null && idFilter is null && textFilter is null && ariaLabelFilter is null)
+                return Error("invalid_arg", "ui click requires 'ref', 'testId', 'id', 'text', or 'ariaLabel'");
+
+            var fetched = await FetchAndMapOreUiAsync(req, cancel).ConfigureAwait(false);
+            if (!fetched.Ok || fetched.Nodes.Count == 0)
+                return fetched.ErrorReply ?? Error("not_found", "no OreUI nodes available");
+
+            var matched = FindBestOreUiNode(fetched.Nodes, refFilter, testIdFilter, idFilter, textFilter, ariaLabelFilter);
+            if (matched is null)
+                return Error("not_found", "no matching OreUI node found");
+
+            if (!TryReadCenter(matched, out int cx, out int cy))
+                return Error("not_found", "matched OreUI node has no valid screen coordinates");
+
+            string matchedRef = (string?)matched["ref"] ?? "";
+            return ExecuteGameUiTap(req, "oreui", matchedRef, cx, cy, (JsonObject)matched.DeepClone());
+        }
+
+        if (!isReadAction)
+        {
+            // Scroll action
+            string? refFilter = GetTrimmedString(req, "ref");
+            string? testIdFilter = GetTrimmedString(req, "testId");
+            string? idFilter = GetTrimmedString(req, "id");
+            string? textFilter = GetTrimmedString(req, "text");
+            string? ariaLabelFilter = GetTrimmedString(req, "ariaLabel");
+
+            if (refFilter is not null || testIdFilter is not null || idFilter is not null || textFilter is not null || ariaLabelFilter is not null)
+            {
+                var fetched = await FetchAndMapOreUiAsync(req, cancel).ConfigureAwait(false);
+                if (!fetched.Ok || fetched.Nodes.Count == 0)
+                    return fetched.ErrorReply ?? Error("not_found", "no OreUI nodes available");
+
+                var matched = FindBestOreUiNode(fetched.Nodes, refFilter, testIdFilter, idFilter, textFilter, ariaLabelFilter);
+                if (matched is null || !TryReadCenter(matched, out int cx, out int cy))
+                    return Error("not_found", "no matching OreUI node found for scroll");
+
+                return ExecuteUiScroll(req, "oreui", (string?)matched["ref"], cx, cy);
+            }
+
+            var (sw, sh) = TryGetScreenSize();
+            if (sw <= 0 || sh <= 0)
+                return Error("adb_error", "unable to determine screen size for ui scroll");
+            return ExecuteUiScroll(req, "oreui", null, sw / 2, sh / 2);
+        }
+
+        // Read actions
+        {
+            var fetched = await FetchAndMapOreUiAsync(req, cancel).ConfigureAwait(false);
+            if (!fetched.Ok)
+                return fetched.ErrorReply ?? Error("upstream_unavailable", "Android upstream BeDD server is not connected");
+            if (fetched.Nodes.Count == 0)
+            {
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["source"] = "oreui",
+                    ["url"] = fetched.Url,
+                    ["title"] = fetched.Title,
+                    ["count"] = 0,
+                    ["nodes"] = new JsonArray(),
+                };
+            }
+
+            var filtered = FilterOreUiNodes(fetched.Nodes, req);
+            return new JsonObject
+            {
+                ["ok"] = true,
+                ["source"] = "oreui",
+                ["url"] = fetched.Url,
+                ["title"] = fetched.Title,
+                ["count"] = filtered.Count,
+                ["nodes"] = filtered,
+            };
+        }
+    }
+
+    private JsonObject HandleUiAutomator(JsonObject req, string action)
+    {
+        switch (action)
+        {
+            case "view":
+            case "tree":
+            case "list":
+            case "read":
+            case "find":
+            {
+                var (exit, stdout, stderr) = _adb.Shell(
+                    Serial,
+                    "uiautomator dump /sdcard/bedd_ui.xml >/dev/null 2>&1 && cat /sdcard/bedd_ui.xml && rm -f /sdcard/bedd_ui.xml",
+                    20000);
+                if (exit != 0)
+                    return Error("ui_unavailable", $"uiautomator dump failed (exit {exit}): {stderr.Trim()}");
+
+                var nodes = ParseUiAutomatorXml(stdout);
+                CacheUiNodeCenters(nodes, source: "uiautomator");
+                var filtered = FilterUiAutomatorNodes(nodes, req);
+
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["source"] = "uiautomator",
+                    ["count"] = filtered.Count,
+                    ["nodes"] = filtered,
+                };
+            }
+            case "click":
+            case "tap":
+            {
+                string? nodeRef = GetTrimmedString(req, "ref");
+                if (nodeRef is not null)
+                {
+                    (int X, int Y) center;
+                    lock (_uiLock)
+                    {
+                        if (!_uiNodeCenters.TryGetValue(nodeRef, out center))
+                            return Error("not_found", $"unknown UI node ref '{nodeRef}'; run ui view first");
+                    }
+                    RunInputChecked($"input tap {center.X} {center.Y}");
+                    return new JsonObject
+                    {
+                        ["ok"] = true,
+                        ["source"] = "uiautomator",
+                        ["ref"] = nodeRef,
+                        ["x"] = center.X,
+                        ["y"] = center.Y,
+                    };
+                }
+
+                string? textFilter = GetTrimmedString(req, "text");
+                string? idFilter = GetTrimmedString(req, "id") ?? GetTrimmedString(req, "resourceId");
+                string? descFilter = GetTrimmedString(req, "ariaLabel") ?? GetTrimmedString(req, "desc");
+                if (textFilter is null && idFilter is null && descFilter is null)
+                    return Error("invalid_arg", "ui click requires a 'ref' string");
+
+                var (exit, stdout, stderr) = _adb.Shell(
+                    Serial,
+                    "uiautomator dump /sdcard/bedd_ui.xml >/dev/null 2>&1 && cat /sdcard/bedd_ui.xml && rm -f /sdcard/bedd_ui.xml",
+                    20000);
+                if (exit != 0)
+                    return Error("ui_unavailable", $"uiautomator dump failed (exit {exit}): {stderr.Trim()}");
+
+                var nodes = ParseUiAutomatorXml(stdout);
+                CacheUiNodeCenters(nodes, source: "uiautomator");
+                var matched = FindBestUiAutomatorNode(nodes, textFilter, idFilter, descFilter);
+                if (matched is null || !TryReadCenter(matched, out int cx, out int cy))
+                    return Error("not_found", "no matching UI node found");
+
+                RunInputChecked($"input tap {cx} {cy}");
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["source"] = "uiautomator",
+                    ["ref"] = (string?)matched["ref"] ?? "",
+                    ["x"] = cx,
+                    ["y"] = cy,
+                    ["clicked"] = matched.DeepClone(),
+                };
+            }
+            case "scroll":
+            {
+                string? nodeRef = GetTrimmedString(req, "ref");
+                int cx;
+                int cy;
+                if (nodeRef is not null)
+                {
+                    (int X, int Y) center;
+                    lock (_uiLock)
+                    {
+                        if (!_uiNodeCenters.TryGetValue(nodeRef, out center))
+                            return Error("not_found", $"unknown UI node ref '{nodeRef}'; run ui view first");
+                    }
+                    cx = center.X;
+                    cy = center.Y;
+                }
+                else
+                {
+                    var (w, h) = TryGetScreenSize();
+                    if (w <= 0 || h <= 0)
+                        return Error("adb_error", "unable to determine screen size for ui scroll");
+                    cx = w / 2;
+                    cy = h / 2;
+                }
+                return ExecuteUiScroll(req, "uiautomator", nodeRef, cx, cy);
+            }
+            default:
+                return Error("invalid_arg", $"unsupported ui action '{action}'");
+        }
+    }
+
+    private sealed record JsonUiFetchResult(
+        bool Ok,
+        string SceneType,
+        string Scene,
+        string Screen,
+        string Title,
+        List<JsonObject> Nodes,
+        JsonObject? ErrorReply)
+    {
+        public bool IsOreUiScene => string.Equals(SceneType, "oreui", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private sealed record OreUiFetchResult(
+        bool Ok,
+        string Url,
+        string Title,
+        List<JsonObject> Nodes,
+        JsonObject? ErrorReply);
+
+    private async Task<JsonUiFetchResult> FetchJsonUiAsync(JsonObject req, CancellationToken cancel)
+    {
+        var uiReq = new JsonObject
+        {
+            ["op"] = "ui",
+        };
+        if (TryGetCoord(req, "maxNodes", out int maxNodes) && maxNodes > 0)
+            uiReq["maxNodes"] = maxNodes;
+        if (TryGetCoord(req, "timeoutMs", out int timeoutMs) && timeoutMs > 0)
+            uiReq["timeoutMs"] = timeoutMs;
+
+        var uiResp = await TryForwardUpstreamAsync(uiReq, cancel).ConfigureAwait(false);
+        if (uiResp is null)
+        {
+            return new JsonUiFetchResult(
+                false,
+                "",
+                "",
+                "",
+                "",
+                [],
+                Error("upstream_unavailable", "Android upstream BeDD server is not connected"));
+        }
+
+        if (!GameClient.IsOk(uiResp))
+            return new JsonUiFetchResult(false, "", "", "", "", [], uiResp);
+
+        string sceneType = ((string?)uiResp["sceneType"] ?? "").Trim();
+        string scene = (string?)uiResp["scene"] ?? "";
+        string screen = (string?)uiResp["screen"] ?? (string?)uiResp["screenName"] ?? "";
+        string title = (string?)uiResp["title"] ?? "";
+
+        if (string.Equals(sceneType, "oreui", StringComparison.OrdinalIgnoreCase))
+            return new JsonUiFetchResult(true, sceneType, scene, screen, title, [], null);
+
+        var mapped = new List<JsonObject>();
+        if (uiResp["nodes"] is JsonArray rawNodes && rawNodes.Count > 0)
+        {
+            var (scaleX, scaleY, screenW, screenH) = ComputeUiScale(uiResp);
+            lock (_uiLock)
+            {
+                _uiNodeCenters.Clear();
+                _uiNodeSources.Clear();
+                _uiNodesByRef.Clear();
+                int nextIndex = 0;
+                CacheJsonUiTreeLocked(rawNodes, scaleX, scaleY, screenW, screenH, ref nextIndex, mapped);
+            }
+        }
+
+        return new JsonUiFetchResult(true, sceneType, scene, screen, title, mapped, null);
+    }
+
+    private static JsonObject BuildJsonUiReadReply(JsonUiFetchResult fetched, JsonArray filtered)
+    {
+        var reply = new JsonObject
+        {
+            ["ok"] = true,
+            ["source"] = "jsonui",
+        };
+        if (fetched.SceneType.Length > 0)
+            reply["sceneType"] = fetched.SceneType;
+        if (fetched.Scene.Length > 0)
+            reply["scene"] = fetched.Scene;
+        if (fetched.Screen.Length > 0)
+            reply["screen"] = fetched.Screen;
+        if (fetched.Title.Length > 0)
+            reply["title"] = fetched.Title;
+        reply["count"] = filtered.Count;
+        reply["nodes"] = filtered;
+        return reply;
+    }
+
+    private void CacheJsonUiTreeLocked(
+        JsonArray rawNodes,
+        double scaleX,
+        double scaleY,
+        int screenW,
+        int screenH,
+        ref int nextIndex,
+        List<JsonObject> mapped)
+    {
+        foreach (var item in rawNodes)
+        {
+            if (item is not JsonObject rawNode)
+                continue;
+
+            int idx = nextIndex++;
+            string? existingRef = (string?)rawNode["ref"];
+            string nodeRef = string.IsNullOrWhiteSpace(existingRef) ? $"json-{idx}" : existingRef.Trim();
+
+            bool hasBounds = TryExtractOreUiBounds(
+                rawNode,
+                scaleX,
+                scaleY,
+                screenW,
+                screenH,
+                out int x1,
+                out int y1,
+                out int x2,
+                out int y2,
+                out int cx,
+                out int cy);
+
+            var unified = BuildUnifiedJsonUiNode(rawNode, nodeRef, x1, y1, x2, y2, cx, cy);
+            mapped.Add(unified);
+
+            if (hasBounds)
+            {
+                _uiNodeCenters[nodeRef] = (cx, cy);
+                _uiNodeSources[nodeRef] = "jsonui";
+                _uiNodesByRef[nodeRef] = (JsonObject)unified.DeepClone();
+            }
+
+            if (rawNode["children"] is JsonArray children && children.Count > 0)
+            {
+                CacheJsonUiTreeLocked(children, scaleX, scaleY, screenW, screenH, ref nextIndex, mapped);
+            }
+        }
+    }
+
+    private async Task<OreUiFetchResult> FetchAndMapOreUiAsync(JsonObject req, CancellationToken cancel)
+    {
+        int timeoutMs = TryGetCoord(req, "timeoutMs", out int t) && t > 0 ? t : 2500;
+        var oreReq = new JsonObject
+        {
+            ["op"] = "oreui",
+            ["timeoutMs"] = timeoutMs,
+        };
+        if (GetTrimmedString(req, "url") is { } urlFilter)
+            oreReq["url"] = urlFilter;
+
+        var oreResp = await TryForwardUpstreamAsync(oreReq, cancel).ConfigureAwait(false);
+        if (oreResp is null)
+        {
+            return new OreUiFetchResult(
+                false,
+                "",
+                "",
+                [],
+                Error("upstream_unavailable", "Android upstream BeDD server is not connected"));
+        }
+
+        if (!GameClient.IsOk(oreResp))
+            return new OreUiFetchResult(false, "", "", [], oreResp);
+
+        string url = (string?)oreResp["url"] ?? "";
+        string title = (string?)oreResp["title"] ?? "";
+        var mapped = new List<JsonObject>();
+
+        if (oreResp["nodes"] is JsonArray rawNodes && rawNodes.Count > 0)
+        {
+            var (scaleX, scaleY, screenW, screenH) = ComputeUiScale(oreResp);
+            lock (_uiLock)
+            {
+                _uiNodeCenters.Clear();
+                _uiNodeSources.Clear();
+                _uiNodesByRef.Clear();
+                int nextIndex = 0;
+                CacheOreUiTreeLocked(rawNodes, scaleX, scaleY, screenW, screenH, mutateRawRef: false, ref nextIndex, mapped);
+            }
+        }
+
+        return new OreUiFetchResult(true, url, title, mapped, null);
+    }
+
+    private void CacheOreUiTreeLocked(
+        JsonArray rawNodes,
+        double scaleX,
+        double scaleY,
+        int screenW,
+        int screenH,
+        bool mutateRawRef,
+        ref int nextIndex,
+        List<JsonObject>? mapped)
+    {
+        foreach (var item in rawNodes)
+        {
+            if (item is not JsonObject rawNode)
+                continue;
+
+            int idx = nextIndex++;
+            string? existingRef = (string?)rawNode["ref"];
+            string nodeRef = string.IsNullOrWhiteSpace(existingRef) ? $"ore-{idx}" : existingRef.Trim();
+            if (mutateRawRef && string.IsNullOrWhiteSpace(existingRef))
+                rawNode["ref"] = nodeRef;
+
+            bool hasBounds = TryExtractOreUiBounds(
+                rawNode,
+                scaleX,
+                scaleY,
+                screenW,
+                screenH,
+                out int x1,
+                out int y1,
+                out int x2,
+                out int y2,
+                out int cx,
+                out int cy);
+
+            var unified = BuildUnifiedOreUiNode(rawNode, nodeRef, x1, y1, x2, y2, cx, cy);
+            mapped?.Add(unified);
+
+            if (hasBounds)
+            {
+                _uiNodeCenters[nodeRef] = (cx, cy);
+                _uiNodeSources[nodeRef] = "oreui";
+                _uiNodesByRef[nodeRef] = (JsonObject)unified.DeepClone();
+            }
+
+            if (rawNode["children"] is JsonArray children && children.Count > 0)
+            {
+                CacheOreUiTreeLocked(children, scaleX, scaleY, screenW, screenH, mutateRawRef, ref nextIndex, mapped);
+            }
+        }
+    }
+
+    private static bool IsOrientationMismatch(double w1, double h1, double w2, double h2) =>
+        w1 != h1 && w2 != h2 && ((w1 > h1) != (w2 > h2));
+
+    internal (double ScaleX, double ScaleY, int ScreenW, int ScreenH) ComputeUiScale(JsonObject uiResp)
+    {
+        var (screenW, screenH) = TryGetScreenSize();
+        double vpW = 0;
+        double vpH = 0;
+
+        if (uiResp["viewport"] is JsonObject vp)
+        {
+            if (!TryGetDouble(vp, "width", out vpW))
+                TryGetDouble(vp, "w", out vpW);
+            if (!TryGetDouble(vp, "height", out vpH))
+                TryGetDouble(vp, "h", out vpH);
+        }
+        if (vpW <= 0)
+            TryGetDouble(uiResp, "width", out vpW);
+        if (vpH <= 0)
+            TryGetDouble(uiResp, "height", out vpH);
+
+        bool hasVp = double.IsFinite(vpW) && vpW > 0 && double.IsFinite(vpH) && vpH > 0;
+        if (!hasVp)
+            return (1.0, 1.0, screenW, screenH);
+
+        int vpWInt = Math.Max(1, (int)Math.Round(vpW));
+        int vpHInt = Math.Max(1, (int)Math.Round(vpH));
+
+        if (screenW <= 0 || screenH <= 0)
+            return (1.0, 1.0, vpWInt, vpHInt);
+
+        if (IsOrientationMismatch(vpW, vpH, screenW, screenH))
+        {
+            var (refreshedW, refreshedH) = TryGetScreenSize(refresh: true);
+            if (refreshedW > 0 && refreshedH > 0)
+            {
+                screenW = refreshedW;
+                screenH = refreshedH;
+            }
+
+            if (IsOrientationMismatch(vpW, vpH, screenW, screenH))
+            {
+                int orientedW = screenH;
+                int orientedH = screenW;
+                double orientedSx = orientedW / vpW;
+                double orientedSy = orientedH / vpH;
+                double minScale = Math.Min(orientedSx, orientedSy);
+                double maxScale = Math.Max(orientedSx, orientedSy);
+
+                if (vpWInt == orientedW && vpHInt == orientedH)
+                {
+                    CacheScreenSize(orientedW, orientedH, fromNative: UpstreamConnected);
+                    return (1.0, 1.0, orientedW, orientedH);
+                }
+
+                if (minScale > 0 && maxScale / minScale <= 1.15)
+                {
+                    CacheScreenSize(orientedW, orientedH, fromNative: UpstreamConnected);
+                    return (orientedSx, orientedSy, orientedW, orientedH);
+                }
+
+                if (vpW > orientedW || vpH > orientedH)
+                {
+                    CacheScreenSize(orientedW, orientedH, fromNative: UpstreamConnected);
+                    return (orientedSx, orientedSy, orientedW, orientedH);
+                }
+
+                return (1.0, 1.0, vpWInt, vpHInt);
+            }
+        }
+
+        double scaleX = screenW / vpW;
+        double scaleY = screenH / vpH;
+        return (scaleX, scaleY, screenW, screenH);
+    }
+
+    private static bool TryExtractRawRect(JsonNode? rectNode, out double rx1, out double ry1, out double rx2, out double ry2)
+    {
+        if (rectNode is JsonArray arr && arr.Count >= 4 &&
+            arr[0] is JsonValue v0 && TryDoubleValue(v0, out double a0) &&
+            arr[1] is JsonValue v1 && TryDoubleValue(v1, out double a1) &&
+            arr[2] is JsonValue v2 && TryDoubleValue(v2, out double a2) &&
+            arr[3] is JsonValue v3 && TryDoubleValue(v3, out double a3))
+        {
+            rx1 = a0;
+            ry1 = a1;
+            rx2 = a2;
+            ry2 = a3;
+            return true;
+        }
+
+        if (rectNode is JsonObject obj)
+        {
+            bool hasX = TryGetDouble(obj, "x", out double x) || TryGetDouble(obj, "left", out x);
+            bool hasY = TryGetDouble(obj, "y", out double y) || TryGetDouble(obj, "top", out y);
+            if (hasX && hasY)
+            {
+                if ((TryGetDouble(obj, "w", out double w) || TryGetDouble(obj, "width", out w)) &&
+                    (TryGetDouble(obj, "h", out double h) || TryGetDouble(obj, "height", out h)))
+                {
+                    rx1 = x;
+                    ry1 = y;
+                    rx2 = x + w;
+                    ry2 = y + h;
+                    return true;
+                }
+                if (TryGetDouble(obj, "right", out double right) && TryGetDouble(obj, "bottom", out double bottom))
+                {
+                    rx1 = x;
+                    ry1 = y;
+                    rx2 = right;
+                    ry2 = bottom;
+                    return true;
+                }
+            }
+        }
+
+        rx1 = ry1 = rx2 = ry2 = 0;
+        return false;
+    }
+
+    private static bool TryExtractOreUiBounds(
+        JsonObject rawNode,
+        double scaleX,
+        double scaleY,
+        int screenW,
+        int screenH,
+        out int x1,
+        out int y1,
+        out int x2,
+        out int y2,
+        out int cx,
+        out int cy)
+    {
+        if (TryExtractRawRect(rawNode["bounds"], out double rx1, out double ry1, out double rx2, out double ry2) ||
+            TryExtractRawRect(rawNode["rect"], out rx1, out ry1, out rx2, out ry2) ||
+            TryExtractRawRect(rawNode, out rx1, out ry1, out rx2, out ry2))
+        {
+            if (double.IsFinite(rx1) && double.IsFinite(ry1) && double.IsFinite(rx2) && double.IsFinite(ry2) &&
+                rx2 > rx1 && ry2 > ry1)
+            {
+                x1 = (int)Math.Round(rx1 * scaleX);
+                y1 = (int)Math.Round(ry1 * scaleY);
+                x2 = (int)Math.Round(rx2 * scaleX);
+                y2 = (int)Math.Round(ry2 * scaleY);
+                cx = (x1 + x2) / 2;
+                cy = (y1 + y2) / 2;
+                if (screenW > 0 && screenH > 0)
+                {
+                    cx = Math.Clamp(cx, 0, screenW - 1);
+                    cy = Math.Clamp(cy, 0, screenH - 1);
+                }
+                return true;
+            }
+        }
+
+        if (rawNode["center"] is JsonArray centerArr && centerArr.Count >= 2 &&
+            centerArr[0] is JsonValue cv0 && TryDoubleValue(cv0, out double rawCx) &&
+            centerArr[1] is JsonValue cv1 && TryDoubleValue(cv1, out double rawCy) &&
+            double.IsFinite(rawCx) && double.IsFinite(rawCy))
+        {
+            cx = (int)Math.Round(rawCx * scaleX);
+            cy = (int)Math.Round(rawCy * scaleY);
+            if (screenW > 0 && screenH > 0)
+            {
+                cx = Math.Clamp(cx, 0, screenW - 1);
+                cy = Math.Clamp(cy, 0, screenH - 1);
+            }
+            x1 = x2 = cx;
+            y1 = y2 = cy;
+            return true;
+        }
+
+        x1 = y1 = x2 = y2 = cx = cy = 0;
+        return false;
+    }
+
+    private static JsonObject BuildUnifiedOreUiNode(
+        JsonObject rawNode,
+        string nodeRef,
+        int x1,
+        int y1,
+        int x2,
+        int y2,
+        int cx,
+        int cy)
+    {
+        string tag = (string?)rawNode["tag"] ?? "";
+        string id = (string?)rawNode["id"] ?? "";
+        string testId = (string?)rawNode["testId"] ?? (string?)rawNode["dataTestId"] ?? (string?)rawNode["data-testid"] ?? "";
+        string role = (string?)rawNode["role"] ?? "";
+        string text = (string?)rawNode["text"] ?? "";
+        string ariaLabel = (string?)rawNode["ariaLabel"] ?? (string?)rawNode["aria-label"] ?? (string?)rawNode["name"] ?? "";
+
+        bool clickable;
+        if (TryGetBool(rawNode, "clickable", out bool cBool))
+        {
+            clickable = cBool;
+        }
+        else if (TryGetCoord(rawNode, "act", out int actVal))
+        {
+            clickable = actVal > 0;
+        }
+        else
+        {
+            string lowerTag = tag.Trim().ToLowerInvariant();
+            string lowerRole = role.Trim().ToLowerInvariant();
+            clickable = lowerTag is "button" or "a" or "input" or "select" or "textarea" ||
+                        lowerRole is "button" or "link" or "tab" or "checkbox" or "radio" or "switch" or "menuitem" or "option" or "slider" or "textbox";
+        }
+
+        bool disabled = false;
+        if (TryGetBool(rawNode, "disabled", out bool dBool))
+            disabled = dBool;
+        else if (rawNode["state"] is JsonObject stateObj && TryGetBool(stateObj, "disabled", out bool sdBool))
+            disabled = sdBool;
+
+        return new JsonObject
+        {
+            ["ref"] = nodeRef,
+            ["text"] = text,
+            ["ariaLabel"] = ariaLabel,
+            ["testId"] = testId,
+            ["id"] = id,
+            ["role"] = role,
+            ["tag"] = tag,
+            ["clickable"] = clickable,
+            ["disabled"] = disabled,
+            ["bounds"] = new JsonArray(x1, y1, x2, y2),
+            ["center"] = new JsonArray(cx, cy),
+        };
+    }
+
+    private static JsonObject BuildUnifiedJsonUiNode(
+        JsonObject rawNode,
+        string nodeRef,
+        int x1,
+        int y1,
+        int x2,
+        int y2,
+        int cx,
+        int cy)
+    {
+        string name = (string?)rawNode["name"] ?? "";
+        string id = (string?)rawNode["id"] ?? "";
+        string text = (string?)rawNode["text"] ?? "";
+        string ariaLabel = (string?)rawNode["ariaLabel"] ?? (string?)rawNode["aria-label"] ?? (string?)rawNode["label"] ?? "";
+        string role = (string?)rawNode["role"] ?? (string?)rawNode["type"] ?? "";
+        string path = (string?)rawNode["path"] ?? "";
+
+        bool clickable;
+        if (TryGetBool(rawNode, "clickable", out bool cBool))
+        {
+            clickable = cBool;
+        }
+        else if (TryGetBool(rawNode, "interactive", out bool iBool))
+        {
+            clickable = iBool;
+        }
+        else if (TryGetCoord(rawNode, "act", out int actVal))
+        {
+            clickable = actVal > 0;
+        }
+        else
+        {
+            string lowerRole = role.Trim().ToLowerInvariant();
+            clickable = lowerRole is "button" or "toggle" or "slider" or "dropdown" or "edit_box" or "input" or "link" or "tab" or "checkbox" or "switch" ||
+                        name.Contains("button", StringComparison.OrdinalIgnoreCase);
+        }
+
+        bool disabled = false;
+        if (TryGetBool(rawNode, "disabled", out bool dBool))
+            disabled = dBool;
+        else if (TryGetBool(rawNode, "enabled", out bool eBool))
+            disabled = !eBool;
+
+        var node = new JsonObject
+        {
+            ["ref"] = nodeRef,
+            ["name"] = name,
+            ["id"] = id,
+            ["text"] = text,
+            ["ariaLabel"] = ariaLabel,
+            ["role"] = role,
+            ["clickable"] = clickable,
+            ["disabled"] = disabled,
+            ["bounds"] = new JsonArray(x1, y1, x2, y2),
+            ["center"] = new JsonArray(cx, cy),
+        };
+        if (path.Length > 0)
+            node["path"] = path;
+        return node;
+    }
+
+    private JsonObject ExecuteGameUiTap(JsonObject req, string source, string nodeRef, int cx, int cy, JsonObject? node)
+    {
+        int holdMs = TryGetCoord(req, "holdMs", out int h) || TryGetCoord(req, "durationMs", out h)
+            ? Math.Max(0, h)
+            : DefaultClickHoldMs;
+        RunInputChecked(holdMs == 0
+            ? $"input tap {cx} {cy}"
+            : $"input swipe {cx} {cy} {cx} {cy} {holdMs}");
+
+        var clickedNode = node ?? new JsonObject
+        {
+            ["ref"] = nodeRef,
+            ["center"] = new JsonArray(cx, cy),
+        };
+
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["source"] = source,
+            ["ref"] = nodeRef,
+            ["x"] = cx,
+            ["y"] = cy,
+            ["clicked"] = clickedNode,
+        };
+    }
+
+    private JsonObject ExecuteUiScroll(JsonObject req, string source, string? nodeRef, int cx, int cy)
+    {
+        var (w, h) = TryGetScreenSize();
+        int durationMs = TryGetCoord(req, "durationMs", out int d) ? Math.Clamp(d, 50, 2000) : 200;
+
+        int dx = 0;
+        int dy = 0;
+        string? dir = GetTrimmedString(req, "direction")?.ToLowerInvariant();
+        int distance = TryGetCoord(req, "distance", out int distVal) || TryGetCoord(req, "pixels", out distVal)
+            ? Math.Abs(distVal)
+            : 300;
+
+        if (dir is not null)
+        {
+            switch (dir)
+            {
+                case "down":
+                    dy = distance;
+                    break;
+                case "up":
+                    dy = -distance;
+                    break;
+                case "right":
+                    dx = distance;
+                    break;
+                case "left":
+                    dx = -distance;
+                    break;
+                default:
+                    return Error("invalid_arg", $"unsupported ui scroll direction '{dir}'");
+            }
+        }
+        else
+        {
+            if (TryGetCoord(req, "deltaY", out int dyVal))
+                dy = dyVal;
+            else if (TryGetCoord(req, "delta", out int dVal))
+                dy = dVal;
+            else if (TryGetCoord(req, "notches", out int nVal))
+                dy = -nVal * 120;
+            else
+                dy = 240;
+
+            if (TryGetCoord(req, "deltaX", out int dxVal))
+                dx = dxVal;
+
+            if (dy != 0 && Math.Abs(dy) <= 20)
+                dy *= 100;
+            if (dx != 0 && Math.Abs(dx) <= 20)
+                dx *= 100;
+        }
+
+        int halfX = Math.Abs(dx) / 2;
+        if (dx != 0 && halfX == 0)
+            halfX = 1;
+        int halfY = Math.Abs(dy) / 2;
+        if (dy != 0 && halfY == 0)
+            halfY = 1;
+
+        int x1 = dx >= 0 ? cx + halfX : cx - halfX;
+        int x2 = dx >= 0 ? cx - halfX : cx + halfX;
+        int y1 = dy >= 0 ? cy + halfY : cy - halfY;
+        int y2 = dy >= 0 ? cy - halfY : cy + halfY;
+
+        if (w > 0 && h > 0)
+        {
+            x1 = Math.Clamp(x1, 0, w - 1);
+            x2 = Math.Clamp(x2, 0, w - 1);
+            y1 = Math.Clamp(y1, 0, h - 1);
+            y2 = Math.Clamp(y2, 0, h - 1);
+        }
+
+        if (x1 != x2 || y1 != y2)
+            RunInputChecked($"input swipe {x1} {y1} {x2} {y2} {durationMs}");
+
+        var reply = new JsonObject
+        {
+            ["ok"] = true,
+            ["source"] = source,
+            ["x"] = cx,
+            ["y"] = cy,
+            ["fromX"] = x1,
+            ["fromY"] = y1,
+            ["toX"] = x2,
+            ["toY"] = y2,
+            ["durationMs"] = durationMs,
+        };
+        if (nodeRef is { Length: > 0 })
+            reply["ref"] = nodeRef;
+        return reply;
+    }
+
+    private bool IsExplicitlyAndroidOnlyLookup(JsonObject req)
+    {
+        if (GetTrimmedString(req, "resourceId") is not null)
+            return true;
+
+        string? id = GetTrimmedString(req, "id");
+        if (id is not null && id.Contains(":id/", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        string? nodeRef = GetTrimmedString(req, "ref");
+        if (nodeRef is not null)
+        {
+            lock (_uiLock)
+            {
+                if (_uiNodeSources.TryGetValue(nodeRef, out string? src) &&
+                    string.Equals(src, "uiautomator", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private bool IsMinecraftForeground()
+    {
+        string focus = QueryCurrentFocus(out _, out _);
+        return focus.Contains("com.mojang.minecraftpe", StringComparison.OrdinalIgnoreCase) ||
+               focus.Contains("MinecraftActivity", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static JsonArray FilterJsonUiNodes(List<JsonObject> nodes, JsonObject req)
+    {
+        string? textFilter = GetTrimmedString(req, "text");
+        string? queryFilter = GetTrimmedString(req, "query") ?? GetTrimmedString(req, "q");
+        string? idFilter = GetTrimmedString(req, "id");
+        string? nameFilter = GetTrimmedString(req, "name");
+        bool clickableOnly = TryGetBool(req, "clickableOnly", out bool co) && co;
+
+        var result = new JsonArray();
+        foreach (var node in nodes)
+        {
+            if (clickableOnly && !((bool?)node["clickable"] ?? false))
+                continue;
+
+            string text = (string?)node["text"] ?? "";
+            string ariaLabel = (string?)node["ariaLabel"] ?? "";
+            string id = (string?)node["id"] ?? "";
+            string name = (string?)node["name"] ?? "";
+
+            if (textFilter is not null &&
+                !text.Contains(textFilter, StringComparison.OrdinalIgnoreCase) &&
+                !ariaLabel.Contains(textFilter, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (queryFilter is not null &&
+                !text.Contains(queryFilter, StringComparison.OrdinalIgnoreCase) &&
+                !ariaLabel.Contains(queryFilter, StringComparison.OrdinalIgnoreCase) &&
+                !name.Contains(queryFilter, StringComparison.OrdinalIgnoreCase) &&
+                !id.Contains(queryFilter, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (idFilter is not null && !id.Contains(idFilter, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (nameFilter is not null && !name.Contains(nameFilter, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            result.Add((JsonNode)node.DeepClone());
+        }
+        return result;
+    }
+
+    private static JsonArray FilterOreUiNodes(List<JsonObject> nodes, JsonObject req)
+    {
+        string? textFilter = GetTrimmedString(req, "text");
+        string? queryFilter = GetTrimmedString(req, "query") ?? GetTrimmedString(req, "q");
+        string? idFilter = GetTrimmedString(req, "id");
+        string? testIdFilter = GetTrimmedString(req, "testId");
+        bool clickableOnly = TryGetBool(req, "clickableOnly", out bool co) && co;
+
+        var result = new JsonArray();
+        foreach (var node in nodes)
+        {
+            if (clickableOnly && !((bool?)node["clickable"] ?? false))
+                continue;
+
+            string text = (string?)node["text"] ?? "";
+            string ariaLabel = (string?)node["ariaLabel"] ?? "";
+            string id = (string?)node["id"] ?? "";
+            string testId = (string?)node["testId"] ?? "";
+
+            if (textFilter is not null &&
+                !text.Contains(textFilter, StringComparison.OrdinalIgnoreCase) &&
+                !ariaLabel.Contains(textFilter, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (queryFilter is not null &&
+                !text.Contains(queryFilter, StringComparison.OrdinalIgnoreCase) &&
+                !ariaLabel.Contains(queryFilter, StringComparison.OrdinalIgnoreCase) &&
+                !testId.Contains(queryFilter, StringComparison.OrdinalIgnoreCase) &&
+                !id.Contains(queryFilter, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (idFilter is not null && !id.Contains(idFilter, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (testIdFilter is not null && !testId.Contains(testIdFilter, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            result.Add((JsonNode)node.DeepClone());
+        }
+        return result;
+    }
+
+    private static JsonArray FilterUiAutomatorNodes(JsonArray nodes, JsonObject req)
+    {
+        string? textFilter = GetTrimmedString(req, "text");
+        string? queryFilter = GetTrimmedString(req, "query") ?? GetTrimmedString(req, "q");
+        string? idFilter = GetTrimmedString(req, "id") ?? GetTrimmedString(req, "resourceId");
+        bool clickableOnly = TryGetBool(req, "clickableOnly", out bool co) && co;
+
+        if (textFilter is null && queryFilter is null && idFilter is null && !clickableOnly)
+            return nodes;
+
+        var result = new JsonArray();
+        foreach (var item in nodes)
+        {
+            if (item is not JsonObject node)
+                continue;
+            if (clickableOnly && !((bool?)node["clickable"] ?? false))
+                continue;
+
+            string text = (string?)node["text"] ?? "";
+            string desc = (string?)node["desc"] ?? "";
+            string resId = (string?)node["resourceId"] ?? "";
+
+            if (textFilter is not null &&
+                !text.Contains(textFilter, StringComparison.OrdinalIgnoreCase) &&
+                !desc.Contains(textFilter, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (queryFilter is not null &&
+                !text.Contains(queryFilter, StringComparison.OrdinalIgnoreCase) &&
+                !desc.Contains(queryFilter, StringComparison.OrdinalIgnoreCase) &&
+                !resId.Contains(queryFilter, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (idFilter is not null && !resId.Contains(idFilter, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            result.Add((JsonNode)node.DeepClone());
+        }
+        return result;
+    }
+
+    private static JsonObject? FindBestJsonUiNode(
+        List<JsonObject> nodes,
+        string? refFilter,
+        string? nameFilter,
+        string? idFilter,
+        string? textFilter,
+        string? ariaLabelFilter)
+    {
+        JsonObject? bestExact = null;
+        JsonObject? bestSubstr = null;
+
+        foreach (var node in nodes)
+        {
+            if (!TryReadBoundsNonEmpty(node))
+                continue;
+
+            string nodeRef = (string?)node["ref"] ?? "";
+            string name = (string?)node["name"] ?? "";
+            string id = (string?)node["id"] ?? "";
+            string text = (string?)node["text"] ?? "";
+            string ariaLabel = (string?)node["ariaLabel"] ?? "";
+            bool clickable = (bool?)node["clickable"] ?? false;
+
+            if (refFilter is not null && !string.Equals(nodeRef, refFilter, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            bool exact = true;
+            bool substr = true;
+
+            if (nameFilter is not null)
+            {
+                bool eq = string.Equals(name, nameFilter, StringComparison.OrdinalIgnoreCase);
+                bool sub = name.Contains(nameFilter, StringComparison.OrdinalIgnoreCase);
+                exact &= eq;
+                substr &= sub;
+            }
+            if (idFilter is not null)
+            {
+                bool eq = string.Equals(id, idFilter, StringComparison.OrdinalIgnoreCase);
+                bool sub = id.Contains(idFilter, StringComparison.OrdinalIgnoreCase);
+                exact &= eq;
+                substr &= sub;
+            }
+            if (ariaLabelFilter is not null)
+            {
+                bool eq = string.Equals(ariaLabel, ariaLabelFilter, StringComparison.OrdinalIgnoreCase);
+                bool sub = ariaLabel.Contains(ariaLabelFilter, StringComparison.OrdinalIgnoreCase);
+                exact &= eq;
+                substr &= sub;
+            }
+            if (textFilter is not null)
+            {
+                bool eq = string.Equals(text, textFilter, StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(ariaLabel, textFilter, StringComparison.OrdinalIgnoreCase);
+                bool sub = text.Contains(textFilter, StringComparison.OrdinalIgnoreCase) ||
+                           ariaLabel.Contains(textFilter, StringComparison.OrdinalIgnoreCase);
+                exact &= eq;
+                substr &= sub;
+            }
+
+            if (exact)
+            {
+                if (bestExact is null || (clickable && !((bool?)bestExact["clickable"] ?? false)))
+                    bestExact = node;
+            }
+            else if (substr)
+            {
+                if (bestSubstr is null || (clickable && !((bool?)bestSubstr["clickable"] ?? false)))
+                    bestSubstr = node;
+            }
+        }
+
+        return bestExact ?? bestSubstr;
+    }
+
+    private static JsonObject? FindBestOreUiNode(
+        List<JsonObject> nodes,
+        string? refFilter,
+        string? testIdFilter,
+        string? idFilter,
+        string? textFilter,
+        string? ariaLabelFilter)
+    {
+        JsonObject? bestExact = null;
+        JsonObject? bestSubstr = null;
+
+        foreach (var node in nodes)
+        {
+            if (!TryReadBoundsNonEmpty(node))
+                continue;
+
+            string nodeRef = (string?)node["ref"] ?? "";
+            string testId = (string?)node["testId"] ?? "";
+            string id = (string?)node["id"] ?? "";
+            string text = (string?)node["text"] ?? "";
+            string ariaLabel = (string?)node["ariaLabel"] ?? "";
+            bool clickable = (bool?)node["clickable"] ?? false;
+
+            if (refFilter is not null && !string.Equals(nodeRef, refFilter, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            bool exact = true;
+            bool substr = true;
+
+            if (testIdFilter is not null)
+            {
+                bool eq = string.Equals(testId, testIdFilter, StringComparison.OrdinalIgnoreCase);
+                bool sub = testId.Contains(testIdFilter, StringComparison.OrdinalIgnoreCase);
+                exact &= eq;
+                substr &= sub;
+            }
+            if (idFilter is not null)
+            {
+                bool eq = string.Equals(id, idFilter, StringComparison.OrdinalIgnoreCase);
+                bool sub = id.Contains(idFilter, StringComparison.OrdinalIgnoreCase);
+                exact &= eq;
+                substr &= sub;
+            }
+            if (ariaLabelFilter is not null)
+            {
+                bool eq = string.Equals(ariaLabel, ariaLabelFilter, StringComparison.OrdinalIgnoreCase);
+                bool sub = ariaLabel.Contains(ariaLabelFilter, StringComparison.OrdinalIgnoreCase);
+                exact &= eq;
+                substr &= sub;
+            }
+            if (textFilter is not null)
+            {
+                bool eq = string.Equals(text, textFilter, StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(ariaLabel, textFilter, StringComparison.OrdinalIgnoreCase);
+                bool sub = text.Contains(textFilter, StringComparison.OrdinalIgnoreCase) ||
+                           ariaLabel.Contains(textFilter, StringComparison.OrdinalIgnoreCase);
+                exact &= eq;
+                substr &= sub;
+            }
+
+            if (exact)
+            {
+                if (bestExact is null || (clickable && !((bool?)bestExact["clickable"] ?? false)))
+                    bestExact = node;
+            }
+            else if (substr)
+            {
+                if (bestSubstr is null || (clickable && !((bool?)bestSubstr["clickable"] ?? false)))
+                    bestSubstr = node;
+            }
+        }
+
+        return bestExact ?? bestSubstr;
+    }
+
+    private static JsonObject? FindBestUiAutomatorNode(
+        JsonArray nodes,
+        string? textFilter,
+        string? idFilter,
+        string? descFilter)
+    {
+        JsonObject? bestExact = null;
+        JsonObject? bestSubstr = null;
+
+        foreach (var item in nodes)
+        {
+            if (item is not JsonObject node)
+                continue;
+
+            string text = (string?)node["text"] ?? "";
+            string desc = (string?)node["desc"] ?? "";
+            string resId = (string?)node["resourceId"] ?? "";
+            bool clickable = (bool?)node["clickable"] ?? false;
+
+            bool exact = true;
+            bool substr = true;
+
+            if (idFilter is not null)
+            {
+                exact &= string.Equals(resId, idFilter, StringComparison.OrdinalIgnoreCase);
+                substr &= resId.Contains(idFilter, StringComparison.OrdinalIgnoreCase);
+            }
+            if (descFilter is not null)
+            {
+                exact &= string.Equals(desc, descFilter, StringComparison.OrdinalIgnoreCase);
+                substr &= desc.Contains(descFilter, StringComparison.OrdinalIgnoreCase);
+            }
+            if (textFilter is not null)
+            {
+                exact &= string.Equals(text, textFilter, StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(desc, textFilter, StringComparison.OrdinalIgnoreCase);
+                substr &= text.Contains(textFilter, StringComparison.OrdinalIgnoreCase) ||
+                          desc.Contains(textFilter, StringComparison.OrdinalIgnoreCase);
+            }
+
+            if (exact)
+            {
+                if (bestExact is null || (clickable && !((bool?)bestExact["clickable"] ?? false)))
+                    bestExact = node;
+            }
+            else if (substr)
+            {
+                if (bestSubstr is null || (clickable && !((bool?)bestSubstr["clickable"] ?? false)))
+                    bestSubstr = node;
+            }
+        }
+
+        return bestExact ?? bestSubstr;
+    }
+
+    private static bool TryReadBoundsNonEmpty(JsonObject node)
+    {
+        if (node["bounds"] is JsonArray b && b.Count >= 4 &&
+            b[0] is JsonValue b0 && TryIntValue(b0, out int x1) &&
+            b[1] is JsonValue b1 && TryIntValue(b1, out int y1) &&
+            b[2] is JsonValue b2 && TryIntValue(b2, out int x2) &&
+            b[3] is JsonValue b3 && TryIntValue(b3, out int y2))
+        {
+            if (x2 > x1 && y2 > y1)
+                return true;
+        }
+        return TryReadCenter(node, out int cx, out int cy) && (cx != 0 || cy != 0);
+    }
+
+    private static bool TryReadCenter(JsonObject node, out int cx, out int cy)
+    {
+        if (node["center"] is JsonArray c && c.Count >= 2 &&
+            c[0] is JsonValue c0 && TryIntValue(c0, out cx) &&
+            c[1] is JsonValue c1 && TryIntValue(c1, out cy))
+        {
+            return true;
+        }
+        cx = 0;
+        cy = 0;
+        return false;
+    }
+
+    private static string? GetTrimmedString(JsonObject obj, string name)
+    {
+        if (obj[name] is JsonValue jv && jv.TryGetValue(out string? s) && !string.IsNullOrWhiteSpace(s))
+            return s.Trim();
+        return null;
+    }
+
+    private static bool TryDoubleValue(JsonValue jv, out double value)
+    {
+        if (jv.TryGetValue(out double d))
+        {
+            value = d;
+            return true;
+        }
+        if (jv.TryGetValue(out int i))
+        {
+            value = i;
+            return true;
+        }
+        if (jv.TryGetValue(out long l))
+        {
+            value = l;
+            return true;
+        }
+        if (jv.TryGetValue(out float f))
+        {
+            value = f;
+            return true;
+        }
+        if (jv.TryGetValue(out decimal m))
+        {
+            value = (double)m;
+            return true;
+        }
+        value = 0;
+        return false;
+    }
+
+    internal static JsonArray ParseUiAutomatorXml(string xml)
+    {
+        var nodes = new JsonArray();
+        if (string.IsNullOrWhiteSpace(xml))
+            return nodes;
+
+        string trimmed = xml.Trim();
+        int xmlStart = trimmed.IndexOf("<?xml", StringComparison.Ordinal);
+        if (xmlStart < 0)
+            xmlStart = trimmed.IndexOf("<hierarchy", StringComparison.Ordinal);
+        if (xmlStart > 0)
+            trimmed = trimmed[xmlStart..];
+
+        XDocument doc;
+        try
+        {
+            doc = XDocument.Parse(trimmed);
+        }
+        catch (XmlException)
+        {
+            return nodes;
+        }
+
+        int index = 0;
+        foreach (var el in doc.Descendants("node"))
+        {
+            if (string.Equals((string?)el.Attribute("visible-to-user"), "false", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            string? boundsStr = (string?)el.Attribute("bounds");
+            if (string.IsNullOrWhiteSpace(boundsStr))
+                continue;
+
+            var m = BoundsRegex.Match(boundsStr.Trim());
+            if (!m.Success)
+                continue;
+
+            if (!int.TryParse(m.Groups[1].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int x1) ||
+                !int.TryParse(m.Groups[2].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int y1) ||
+                !int.TryParse(m.Groups[3].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int x2) ||
+                !int.TryParse(m.Groups[4].Value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int y2))
+            {
+                continue;
+            }
+            if (x2 <= x1 || y2 <= y1)
+                continue;
+
+            string text = (string?)el.Attribute("text") ?? "";
+            string desc = (string?)el.Attribute("content-desc") ?? "";
+            string resourceId = (string?)el.Attribute("resource-id") ?? "";
+            string className = (string?)el.Attribute("class") ?? "";
+            bool clickable = string.Equals((string?)el.Attribute("clickable"), "true", StringComparison.OrdinalIgnoreCase);
+
+            if (!clickable &&
+                string.IsNullOrWhiteSpace(text) &&
+                string.IsNullOrWhiteSpace(desc) &&
+                string.IsNullOrWhiteSpace(resourceId))
+            {
+                continue;
+            }
+
+            int cx = (x1 + x2) / 2;
+            int cy = (y1 + y2) / 2;
+            nodes.Add((JsonNode)new JsonObject
+            {
+                ["ref"] = $"n{index++}",
+                ["text"] = text,
+                ["desc"] = desc,
+                ["resourceId"] = resourceId,
+                ["class"] = className,
+                ["clickable"] = clickable,
+                ["bounds"] = new JsonArray(x1, y1, x2, y2),
+                ["center"] = new JsonArray(cx, cy),
+            });
+        }
+
+        return nodes;
+    }
+
+    private async Task<JsonObject> HandleScreenshotAsync(JsonObject req, CancellationToken cancel)
+    {
+        string sourceReq = ((string?)req["source"] ?? "").Trim().ToLowerInvariant();
+        bool preferNative = TryGetBool(req, "preferNative", out bool pn) && pn;
+        bool compact = TryGetBool(req, "compact", out bool cmp) && cmp;
+        bool wantsPath = !string.IsNullOrWhiteSpace((string?)req["path"]);
+
+        if ((sourceReq == "egl" || preferNative) && IsHybrid && UpstreamConnected)
+        {
+            var upstreamReq = (JsonObject)req.DeepClone();
+            upstreamReq.Remove("path");
+            var forwarded = await TryForwardUpstreamAsync(upstreamReq, cancel).ConfigureAwait(false);
+            if (forwarded is not null && GameClient.IsOk(forwarded))
+            {
+                string? b64 = (string?)forwarded["data"] ?? (string?)forwarded["base64"];
+                if (!string.IsNullOrWhiteSpace(b64))
+                {
+                    string fmt = (string?)forwarded["format"] is { Length: > 0 } f ? f : "png";
+                    if (!wantsPath)
+                    {
+                        TryGetCoord(forwarded, "width", out int nw);
+                        TryGetCoord(forwarded, "height", out int nh);
+                        if (nw <= 0 || nh <= 0)
+                            TryParsePngSizeFromBase64Prefix(b64, out nw, out nh);
+                        int byteLen = TryGetCoord(forwarded, "bytes", out int bl) && bl > 0
+                            ? bl
+                            : EstimateBase64ByteLength(b64);
+                        return BuildScreenshotReplyFromBase64(byteLen, b64, nw, nh, fmt, source: "egl", compact);
+                    }
+
+                    byte[]? decoded = null;
+                    try
+                    {
+                        decoded = Convert.FromBase64String(b64);
+                    }
+                    catch (FormatException)
+                    {
+                    }
+
+                    if (decoded is { Length: > 0 })
+                    {
+                        if (!TryParsePngSize(decoded, out int nw, out int nh))
+                        {
+                            TryGetCoord(forwarded, "width", out nw);
+                            TryGetCoord(forwarded, "height", out nh);
+                        }
+                        return BuildScreenshotReply(req, decoded, b64, nw, nh, fmt, source: "egl", compact);
+                    }
+                }
+            }
+        }
+
+        byte[] png = _adb.ExecOutBytes(Serial, "screencap -p", 30000);
+        if (!TryParsePngSize(png, out int width, out int height))
+            (width, height) = TryGetScreenSize();
+
+        return BuildScreenshotReply(req, png, existingBase64: null, width, height, format: "png", source: "adb", compact);
+    }
+
+    private static JsonObject BuildScreenshotReply(
+        JsonObject req,
+        byte[] bytes,
+        string? existingBase64,
+        int width,
+        int height,
+        string format,
+        string source,
+        bool compact = false)
+    {
+        string? outPath = (string?)req["path"];
+        if (!string.IsNullOrWhiteSpace(outPath))
+        {
+            string fullPath = Path.GetFullPath(outPath);
+            string? parent = Path.GetDirectoryName(fullPath);
+            if (!string.IsNullOrEmpty(parent))
+                Directory.CreateDirectory(parent);
+            File.WriteAllBytes(fullPath, bytes);
+            return new JsonObject
+            {
+                ["ok"] = true,
+                ["path"] = fullPath,
+                ["bytes"] = bytes.Length,
+                ["width"] = width,
+                ["height"] = height,
+                ["format"] = format,
+                ["source"] = source,
+            };
+        }
+
+        string b64 = existingBase64 ?? Convert.ToBase64String(bytes);
+        return BuildScreenshotReplyFromBase64(bytes.Length, b64, width, height, format, source, compact);
+    }
+
+    private static JsonObject BuildScreenshotReplyFromBase64(
+        int byteLen,
+        string b64,
+        int width,
+        int height,
+        string format,
+        string source,
+        bool compact)
+    {
+        var reply = new JsonObject
+        {
+            ["ok"] = true,
+            ["format"] = format,
+            ["bytes"] = byteLen,
+            ["width"] = width,
+            ["height"] = height,
+            ["data"] = b64,
+        };
+        if (!compact)
+            reply["base64"] = b64;
+        reply["source"] = source;
+        return reply;
+    }
+
+    private static bool TryParsePngSizeFromBase64Prefix(string b64, out int width, out int height)
+    {
+        ReadOnlySpan<char> chars = b64.AsSpan().TrimStart();
+        if (chars.Length >= 36)
+        {
+            Span<byte> header = stackalloc byte[27];
+            if (Convert.TryFromBase64Chars(chars[..36], header, out int written) &&
+                TryParsePngSize(header[..written], out width, out height))
+            {
+                return true;
+            }
+        }
+        width = 0;
+        height = 0;
+        return false;
+    }
+
+    private static int EstimateBase64ByteLength(string b64)
+    {
+        ReadOnlySpan<char> chars = b64.AsSpan().Trim();
+        int len = chars.Length;
+        if (len == 0)
+            return 0;
+        int padding = 0;
+        if (chars[^1] == '=')
+            padding++;
+        if (len >= 2 && chars[^2] == '=')
+            padding++;
+        return Math.Max(0, (len / 4) * 3 - padding);
+    }
+
+    private bool TryResolveMousePoint(
+        JsonObject req,
+        out int x,
+        out int y,
+        out string? errorCode,
+        out string? errorMessage)
+    {
+        errorCode = null;
+        errorMessage = null;
+
+        if (req["ref"] is JsonValue refVal && refVal.TryGetValue(out string? nodeRef) && !string.IsNullOrWhiteSpace(nodeRef))
+        {
+            string key = nodeRef.Trim();
+            (int X, int Y) center;
+            lock (_uiLock)
+            {
+                if (!_uiNodeCenters.TryGetValue(key, out center))
+                {
+                    x = 0;
+                    y = 0;
+                    errorCode = "not_found";
+                    errorMessage = $"unknown UI node ref '{key}'; run ui view first";
+                    return false;
+                }
+            }
+            int ox = TryGetCoord(req, "offsetX", out int oxVal) ? oxVal : 0;
+            int oy = TryGetCoord(req, "offsetY", out int oyVal) ? oyVal : 0;
+            x = center.X + ox;
+            y = center.Y + oy;
+            return true;
+        }
+
+        if (TryGetDouble(req, "rx", out double rx) && TryGetDouble(req, "ry", out double ry))
+        {
+            if (!double.IsFinite(rx) || !double.IsFinite(ry))
+            {
+                x = 0;
+                y = 0;
+                errorCode = "invalid_arg";
+                errorMessage = "rx and ry must be finite numbers";
+                return false;
+            }
+            var (w, h) = TryGetScreenSize();
+            if (w <= 0 || h <= 0)
+            {
+                x = 0;
+                y = 0;
+                errorCode = "adb_error";
+                errorMessage = "unable to determine screen size for relative coordinates";
+                return false;
+            }
+            x = Math.Clamp((int)Math.Round(Math.Clamp(rx, 0.0, 1.0) * w), 0, w - 1);
+            y = Math.Clamp((int)Math.Round(Math.Clamp(ry, 0.0, 1.0) * h), 0, h - 1);
+            return true;
+        }
+
+        if (TryGetCoord(req, "x", out x) && TryGetCoord(req, "y", out y))
+            return true;
+
+        x = 0;
+        y = 0;
+        errorCode = "invalid_arg";
+        errorMessage = "mouse requires numeric x/y, rx/ry, or ref";
+        return false;
+    }
+
+    private JsonObject HandleMouse(JsonObject req)
+    {
+        string action = ((string?)req["action"] ?? "click").Trim().ToLowerInvariant();
+        switch (action)
+        {
+            case "click":
+            case "tap":
+            {
+                if (!TryResolveMousePoint(req, out int x, out int y, out string? errCode, out string? errMsg))
+                    return Error(errCode!, errMsg!);
+                int holdMs = TryGetCoord(req, "holdMs", out int h) || TryGetCoord(req, "durationMs", out h)
+                    ? Math.Max(0, h)
+                    : DefaultClickHoldMs;
+                RunInputChecked(holdMs == 0
+                    ? $"input tap {x} {y}"
+                    : $"input swipe {x} {y} {x} {y} {holdMs}");
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["x"] = x,
+                    ["y"] = y,
+                };
+            }
+            case "drag":
+            case "swipe":
+            {
+                if (!TryResolveMousePoint(req, out int x, out int y, out string? errCode, out string? errMsg))
+                    return Error(errCode!, errMsg!);
+                int x2;
+                int y2;
+                if (TryGetDouble(req, "rx2", out double rx2) && TryGetDouble(req, "ry2", out double ry2) &&
+                    double.IsFinite(rx2) && double.IsFinite(ry2))
+                {
+                    var (w, h) = TryGetScreenSize();
+                    if (w <= 0 || h <= 0)
+                        return Error("adb_error", "unable to determine screen size for relative swipe end");
+                    x2 = Math.Clamp((int)Math.Round(Math.Clamp(rx2, 0.0, 1.0) * w), 0, w - 1);
+                    y2 = Math.Clamp((int)Math.Round(Math.Clamp(ry2, 0.0, 1.0) * h), 0, h - 1);
+                }
+                else
+                {
+                    if (!TryGetCoord(req, "x2", out x2) && !TryGetCoord(req, "toX", out x2) && !TryGetCoord(req, "endX", out x2))
+                        return Error("invalid_arg", "mouse swipe requires numeric x2");
+                    if (!TryGetCoord(req, "y2", out y2) && !TryGetCoord(req, "toY", out y2) && !TryGetCoord(req, "endY", out y2))
+                        return Error("invalid_arg", "mouse swipe requires numeric y2");
+                }
+                int durationMs = TryGetCoord(req, "durationMs", out int d) || TryGetCoord(req, "duration", out d)
+                    ? Math.Max(1, d)
+                    : 300;
+                RunInputChecked($"input swipe {x} {y} {x2} {y2} {durationMs}");
+                return new JsonObject { ["ok"] = true };
+            }
+            case "wheel":
+            {
+                int cx;
+                int cy;
+                var (w, h) = TryGetScreenSize();
+                bool hasExplicitPos = req["ref"] is not null ||
+                                      req["rx"] is not null || req["ry"] is not null ||
+                                      req["x"] is not null || req["y"] is not null;
+                if (hasExplicitPos)
+                {
+                    if (!TryResolveMousePoint(req, out cx, out cy, out string? errCode, out string? errMsg))
+                        return Error(errCode!, errMsg!);
+                }
+                else
+                {
+                    if (w <= 0 || h <= 0)
+                        return Error("adb_error", "unable to determine screen size for wheel scroll");
+                    cx = w / 2;
+                    cy = h / 2;
+                }
+
+                int delta;
+                if (TryGetCoord(req, "deltaY", out int dyVal))
+                    delta = dyVal;
+                else if (TryGetCoord(req, "delta", out int dVal))
+                    delta = dVal;
+                else if (TryGetCoord(req, "notches", out int nVal))
+                    delta = -nVal * 120;
+                else
+                    delta = 120;
+
+                int pixels = delta;
+                if (pixels != 0 && Math.Abs(pixels) <= 20)
+                    pixels *= 100;
+
+                int durationMs = TryGetCoord(req, "durationMs", out int wd) ? Math.Clamp(wd, 50, 2000) : 200;
+                int half = Math.Abs(pixels) / 2;
+                if (pixels != 0 && half == 0)
+                    half = 1;
+
+                int y1 = pixels >= 0 ? cy + half : cy - half;
+                int y2 = pixels >= 0 ? cy - half : cy + half;
+                if (w > 0 && h > 0)
+                {
+                    cx = Math.Clamp(cx, 0, w - 1);
+                    y1 = Math.Clamp(y1, 0, h - 1);
+                    y2 = Math.Clamp(y2, 0, h - 1);
+                }
+
+                if (pixels != 0 && y1 != y2)
+                    RunInputChecked($"input swipe {cx} {y1} {cx} {y2} {durationMs}");
+
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["x"] = cx,
+                    ["y"] = cy,
+                    ["fromY"] = y1,
+                    ["toY"] = y2,
+                    ["deltaY"] = delta,
+                    ["durationMs"] = durationMs,
+                };
+            }
+            case "down":
+            {
+                if (TryResolveMousePoint(req, out int x, out int y, out _, out _))
+                {
+                    lock (_stateLock)
+                    {
+                        _lastDownX = x;
+                        _lastDownY = y;
+                        _hasDown = true;
+                    }
+                }
+                return new JsonObject { ["ok"] = true };
+            }
+            case "up":
+            {
+                bool hasReqPos = TryResolveMousePoint(req, out int x, out int y, out _, out _);
+                lock (_stateLock)
+                {
+                    if (!hasReqPos)
+                    {
+                        if (!_hasDown)
+                            return Error("invalid_arg", "mouse up requires numeric x and y (or a preceding down)");
+                        x = _lastDownX;
+                        y = _lastDownY;
+                    }
+                    _hasDown = false;
+                }
+                RunInputChecked($"input tap {x} {y}");
+                return new JsonObject { ["ok"] = true };
+            }
+            case "move":
+                return new JsonObject { ["ok"] = true };
+            default:
+                return Error("invalid_arg", $"unsupported mouse action '{action}'");
+        }
+    }
+
+    private JsonObject HandleKey(JsonObject req)
+    {
+        if (!TryResolveAndroidKeyCode(req, out int keycode))
+            return Error("invalid_arg", "key requires a known key name, vk, or numeric Android keycode");
+
+        string action = ((string?)req["action"] ?? "press").Trim().ToLowerInvariant();
+        string keyLabel = ResolveKeyLabel(req, keycode);
+        int holdMs = TryGetCoord(req, "holdMs", out int h) ? Math.Max(0, h) : 0;
+
+        switch (action)
+        {
+            case "press":
+            {
+                bool longPress = holdMs >= 400;
+                RunInputChecked(longPress
+                    ? $"input keyevent --longpress {keycode}"
+                    : $"input keyevent {keycode}");
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["action"] = "press",
+                    ["keycode"] = keycode,
+                    ["longpress"] = longPress,
+                };
+            }
+            case "down":
+            {
+                lock (_stateLock)
+                    _heldKeys.Add(keyLabel);
+                RunInputChecked($"input keyevent {keycode}");
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["action"] = "down",
+                    ["key"] = keyLabel,
+                    ["keycode"] = keycode,
+                };
+            }
+            case "up":
+            {
+                bool removed;
+                lock (_stateLock)
+                {
+                    removed = _heldKeys.Remove(keyLabel);
+                    if (!removed && _heldKeys.Count > 0)
+                    {
+                        List<string>? toRemove = null;
+                        foreach (string held in _heldKeys)
+                        {
+                            if (TryMapKeyNameToAndroidKeyCode(held, out int heldCode) && heldCode == keycode)
+                            {
+                                toRemove ??= [];
+                                toRemove.Add(held);
+                            }
+                        }
+                        if (toRemove is not null)
+                        {
+                            foreach (string held in toRemove)
+                                removed |= _heldKeys.Remove(held);
+                        }
+                    }
+                }
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["action"] = "up",
+                    ["key"] = keyLabel,
+                    ["keycode"] = keycode,
+                    ["wasHeld"] = removed,
+                };
+            }
+            default:
+                return Error("invalid_arg", $"unsupported key action '{action}'");
+        }
+    }
+
+    private JsonObject HandleText(JsonObject req)
+    {
+        string? text = (string?)req["text"];
+        if (text is null)
+            return Error("invalid_arg", "text requires a 'text' string");
+
+        int delayMs = TryGetCoord(req, "delayMs", out int d) ? Math.Max(0, d) : 0;
+        if (text.Length > 0)
+        {
+            if (delayMs > 0 && text.Length <= 64)
+            {
+                int stepDelay = Math.Min(delayMs, 500);
+                for (int i = 0; i < text.Length; i++)
+                {
+                    string escapedChar = AdbClient.EscapeInputText(text[i].ToString());
+                    if (escapedChar.Length > 0)
+                        RunInputChecked($"input text {escapedChar}");
+                    if (i + 1 < text.Length)
+                        Thread.Sleep(stepDelay);
+                }
+            }
+            else
+            {
+                string escaped = AdbClient.EscapeInputText(text);
+                if (escaped.Length > 0)
+                    RunInputChecked($"input text {escaped}");
+            }
+        }
+        return new JsonObject { ["ok"] = true };
+    }
+
+    private JsonObject HandleRaw(JsonObject req)
+    {
+        double dx = TryGetDouble(req, "dx", out double dxVal) ? dxVal : 0.0;
+        double dy = TryGetDouble(req, "dy", out double dyVal) ? dyVal : 0.0;
+        if (!double.IsFinite(dx) || !double.IsFinite(dy))
+            return Error("invalid_arg", "raw dx and dy must be finite numbers");
+
+        var (w, h) = TryGetScreenSize();
+        if (w <= 0 || h <= 0)
+            return Error("adb_error", "unable to determine screen size for raw input");
+
+        int x = TryGetCoord(req, "x", out int reqX) ? Math.Clamp(reqX, 0, w - 1) : w / 2;
+        int y = TryGetCoord(req, "y", out int reqY) ? Math.Clamp(reqY, 0, h - 1) : h / 2;
+
+        int durationMs;
+        if (TryGetCoord(req, "durationMs", out int dMs))
+            durationMs = Math.Clamp(dMs, 50, 2000);
+        else if (TryGetCoord(req, "steps", out int steps) && steps > 0)
+            durationMs = Math.Clamp(steps * 16, 50, 2000);
+        else
+            durationMs = 180;
+
+        int tx = Math.Clamp((int)Math.Round(x + dx), 0, w - 1);
+        int ty = Math.Clamp((int)Math.Round(y + dy), 0, h - 1);
+
+        RunInputChecked($"input swipe {x} {y} {tx} {ty} {durationMs}");
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["dx"] = dx,
+            ["dy"] = dy,
+            ["from"] = new JsonArray(x, y),
+            ["to"] = new JsonArray(tx, ty),
+            ["durationMs"] = durationMs,
+        };
+    }
+
+    private async Task<JsonObject> HandleReleaseAsync(JsonObject req, CancellationToken cancel)
+    {
+        string[] released;
+        bool wasPointerDown;
+        int cancelX;
+        int cancelY;
+        lock (_stateLock)
+        {
+            released = [.. _heldKeys];
+            _heldKeys.Clear();
+            _hasDown = false;
+            wasPointerDown = _mgrPointerDown;
+            cancelX = _mgrPointerX;
+            cancelY = _mgrPointerY;
+            _mgrPointerDown = false;
+            _mgrMovedSinceDown = false;
+            _mgrShiftDown = false;
+            _mgrLastKeyDownVk = -1;
+        }
+        Array.Sort(released, StringComparer.Ordinal);
+        if (wasPointerDown && TryGetActiveMotionSession())
+        {
+            ClampToDisplay(ref cancelX, ref cancelY);
+            EnqueueInputAction(new ManagerInputAction(ManagerInputKind.TouchCancel, cancelX, cancelY));
+        }
+
+        if (IsHybrid && UpstreamConnected)
+        {
+            try
+            {
+                await TryForwardUpstreamAsync(req, cancel).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        var releasedArr = new JsonArray();
+        foreach (string k in released)
+            releasedArr.Add((JsonNode)JsonValue.Create(k));
+
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["releasedKeys"] = releasedArr,
+        };
+    }
+
+    private async Task<JsonObject> HandleFlushAsync(JsonObject req, CancellationToken cancel)
+    {
+        if (IsHybrid)
+        {
+            var forwarded = await TryForwardUpstreamAsync(req, cancel).ConfigureAwait(false);
+            if (forwarded is not null && GameClient.IsOk(forwarded))
+            {
+                forwarded["source"] ??= "egl";
+                return forwarded;
+            }
+        }
+
+        _ = _adb.GetProp(Serial, "sys.boot_completed");
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["source"] = "adb",
+        };
+    }
+
+    private JsonObject HandleFocus(JsonObject req)
+    {
+        string focus = QueryCurrentFocus(out _, out _, forceRefresh: true);
+        bool hasRestoreFlag = TryGetBool(req, "restore", out bool restoreFlag);
+        string? explicitPkg = ((string?)req["package"])?.Trim();
+
+        bool shouldRestore = restoreFlag || (!string.IsNullOrEmpty(explicitPkg) && (!hasRestoreFlag || restoreFlag));
+        string? targetPkg = !string.IsNullOrEmpty(explicitPkg)
+            ? explicitPkg
+            : _options.StopAppOnClose?.Trim();
+
+        bool restored = false;
+        if (shouldRestore && !string.IsNullOrEmpty(targetPkg))
+        {
+            _adb.StartApp(Serial, targetPkg);
+            restored = true;
+            focus = QueryCurrentFocus(out _, out _, forceRefresh: true);
+        }
+
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["focus"] = focus,
+            ["restored"] = restored,
+        };
+    }
+
+    private async Task<JsonObject> HandleWindowAsync(JsonObject req, CancellationToken cancel)
+    {
+        bool reset = TryGetBool(req, "reset", out bool resetFlag) && resetFlag;
+        int reqW = TryGetCoord(req, "width", out int wVal)
+            ? wVal
+            : (TryGetCoord(req, "clientWidth", out int cwVal) ? cwVal : 0);
+        int reqH = TryGetCoord(req, "height", out int hVal)
+            ? hVal
+            : (TryGetCoord(req, "clientHeight", out int chVal) ? chVal : 0);
+
+        if (reset)
+        {
+            RunInputChecked("wm size reset");
+            InvalidateScreenSizeCache();
+        }
+        else if (reqW > 0 && reqH > 0)
+        {
+            RunInputChecked($"wm size {reqW}x{reqH}");
+            InvalidateScreenSizeCache();
+        }
+
+        int clientWidth = 0;
+        int clientHeight = 0;
+        if (IsHybrid)
+        {
+            var upstreamReq = reset || (reqW > 0 && reqH > 0)
+                ? new JsonObject { ["op"] = "window" }
+                : req;
+            var forwarded = await TryForwardUpstreamAsync(upstreamReq, cancel).ConfigureAwait(false);
+            if (forwarded is not null && GameClient.IsOk(forwarded))
+            {
+                if (TryGetCoord(forwarded, "clientWidth", out int uw) && uw > 0)
+                    clientWidth = uw;
+                else if (forwarded["client"] is JsonObject cObj &&
+                         (TryGetCoord(cObj, "width", out uw) || TryGetCoord(cObj, "w", out uw)) && uw > 0)
+                    clientWidth = uw;
+                else if (TryGetCoord(forwarded, "width", out uw) && uw > 0)
+                    clientWidth = uw;
+
+                if (TryGetCoord(forwarded, "clientHeight", out int uh) && uh > 0)
+                    clientHeight = uh;
+                else if (forwarded["client"] is JsonObject cObj2 &&
+                         (TryGetCoord(cObj2, "height", out uh) || TryGetCoord(cObj2, "h", out uh)) && uh > 0)
+                    clientHeight = uh;
+                else if (TryGetCoord(forwarded, "height", out uh) && uh > 0)
+                    clientHeight = uh;
+            }
+        }
+
+        if (clientWidth > 0 && clientHeight > 0)
+        {
+            CacheScreenSize(clientWidth, clientHeight, fromNative: true);
+            return new JsonObject
+            {
+                ["ok"] = true,
+                ["width"] = clientWidth,
+                ["height"] = clientHeight,
+                ["clientWidth"] = clientWidth,
+                ["clientHeight"] = clientHeight,
+            };
+        }
+
+        var (width, height) = TryGetScreenSize(refresh: true);
+        if (clientWidth <= 0)
+            clientWidth = width;
+        if (clientHeight <= 0)
+            clientHeight = height;
+        if (width <= 0)
+            width = clientWidth;
+        if (height <= 0)
+            height = clientHeight;
+
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["width"] = width,
+            ["height"] = height,
+            ["clientWidth"] = clientWidth,
+            ["clientHeight"] = clientHeight,
+        };
+    }
+
+    private async Task<JsonObject> HandleManagerAsync(JsonObject req, WebSocket? callerWs, CancellationToken cancel)
+    {
+        string action = ((string?)req["action"] ?? "status").Trim().ToLowerInvariant();
+        switch (action)
+        {
+            case "attach":
+            {
+                bool attached = !TryGetBool(req, "attached", out bool attachFlag) || attachFlag;
+                bool wasPointerDown = false;
+                int cancelX = 0;
+                int cancelY = 0;
+                lock (_stateLock)
+                {
+                    _managerAttached = attached;
+                    _managerWs = attached ? callerWs : null;
+                    if (!attached)
+                    {
+                        wasPointerDown = _mgrPointerDown;
+                        cancelX = _mgrPointerX;
+                        cancelY = _mgrPointerY;
+                        _mgrPointerDown = false;
+                        _mgrMovedSinceDown = false;
+                        _mgrShiftDown = false;
+                        _heldKeys.Clear();
+                        _mgrLastKeyDownVk = -1;
+                    }
+                }
+                if (wasPointerDown && TryGetActiveMotionSession())
+                {
+                    ClampToDisplay(ref cancelX, ref cancelY);
+                    EnqueueInputAction(new ManagerInputAction(ManagerInputKind.TouchCancel, cancelX, cancelY));
+                }
+
+                nint hwnd = 0;
+                if (attached)
+                {
+                    hwnd = DiscoverEmulatorHwnd(cloakIfAttached: true);
+                }
+                else
+                {
+                    RestoreCloakedWindow();
+                    hwnd = DiscoverEmulatorHwnd(cloakIfAttached: false);
+                }
+
+                if (IsHybrid && UpstreamConnected)
+                {
+                    try
+                    {
+                        await TryForwardUpstreamAsync(req, cancel).ConfigureAwait(false);
+                    }
+                    catch (Exception)
+                    {
+                    }
+                }
+
+                bool muted = IsAudioMuted();
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["attached"] = attached,
+                    ["audioMuted"] = muted,
+                    ["audio"] = !muted,
+                    ["label"] = _options.Label,
+                    ["platform"] = "android",
+                    ["androidMode"] = TargetMode,
+                    ["hwnd"] = (long)hwnd,
+                    ["previewMode"] = hwnd == 0 ? "frame" : "thumbnail",
+                };
+            }
+            case "detach":
+            {
+                bool wasPointerDown;
+                int cancelX;
+                int cancelY;
+                lock (_stateLock)
+                {
+                    _managerAttached = false;
+                    _managerWs = null;
+                    wasPointerDown = _mgrPointerDown;
+                    cancelX = _mgrPointerX;
+                    cancelY = _mgrPointerY;
+                    _mgrPointerDown = false;
+                    _mgrMovedSinceDown = false;
+                    _mgrShiftDown = false;
+                    _heldKeys.Clear();
+                    _mgrLastKeyDownVk = -1;
+                }
+                if (wasPointerDown && TryGetActiveMotionSession())
+                {
+                    ClampToDisplay(ref cancelX, ref cancelY);
+                    EnqueueInputAction(new ManagerInputAction(ManagerInputKind.TouchCancel, cancelX, cancelY));
+                }
+                RestoreCloakedWindow();
+
+                if (IsHybrid && UpstreamConnected)
+                {
+                    try
+                    {
+                        await TryForwardUpstreamAsync(req, cancel).ConfigureAwait(false);
+                    }
+                    catch (Exception)
+                    {
+                    }
+                }
+
+                bool muted = IsAudioMuted();
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["attached"] = false,
+                    ["audioMuted"] = muted,
+                    ["audio"] = !muted,
+                    ["label"] = _options.Label,
+                };
+            }
+            case "input":
+            {
+                return HandleManagerInput(req);
+            }
+            case "audio":
+            {
+                bool muted;
+                if (TryGetBool(req, "muted", out bool mVal))
+                    muted = mVal;
+                else if (TryGetBool(req, "on", out bool onVal))
+                    muted = !onVal;
+                else
+                    return Error("invalid_arg", "manager audio requires boolean 'muted' or 'on'");
+
+                lock (_stateLock)
+                    _audioMuted = muted;
+
+                if (IsHybrid && UpstreamConnected)
+                {
+                    try
+                    {
+                        var normalizedReq = new JsonObject
+                        {
+                            ["op"] = "manager",
+                            ["action"] = "audio",
+                            ["on"] = !muted,
+                            ["muted"] = muted,
+                        };
+                        await TryForwardUpstreamAsync(normalizedReq, cancel).ConfigureAwait(false);
+                    }
+                    catch (Exception)
+                    {
+                    }
+                }
+
+                try
+                {
+                    int level = muted ? 0 : 8;
+                    _adb.Shell(Serial, $"cmd media_session volume --stream 3 --set {level}", 10000);
+                }
+                catch (Exception)
+                {
+                }
+
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["attached"] = IsManagerAttached(),
+                    ["audioMuted"] = muted,
+                    ["muted"] = muted,
+                    ["audio"] = !muted,
+                };
+            }
+            case "status":
+            {
+                bool attached;
+                bool muted;
+                lock (_stateLock)
+                {
+                    attached = _managerAttached;
+                    muted = _audioMuted;
+                }
+                nint hwnd = DiscoverEmulatorHwnd(cloakIfAttached: false);
+                return new JsonObject
+                {
+                    ["ok"] = true,
+                    ["attached"] = attached,
+                    ["audioMuted"] = muted,
+                    ["audio"] = !muted,
+                    ["label"] = _options.Label,
+                    ["platform"] = "android",
+                    ["androidMode"] = TargetMode,
+                    ["hwnd"] = (long)hwnd,
+                    ["previewMode"] = hwnd == 0 ? "frame" : "thumbnail",
+                    ["bridgeMode"] = BridgeMode,
+                    ["upstreamConnected"] = UpstreamConnected,
+                };
+            }
+            default:
+                return Error("invalid_arg", $"unsupported manager action '{action}'");
+        }
+    }
+
+    private bool EnsureInputWorker(out IAndroidInputSession? session)
+    {
+        if (Volatile.Read(ref _stopped) != 0)
+        {
+            session = null;
+            return false;
+        }
+
+        lock (_inputQueueLock)
+        {
+            if (_inputSession is not null)
+            {
+                session = _inputSession;
+                return true;
+            }
+            if (_inputSessionProbed)
+            {
+                session = null;
+                return false;
+            }
+            _inputSessionProbed = true;
+
+            IAndroidInputSession? opened = null;
+            try
+            {
+                opened = _adb.OpenInputSession(Serial);
+            }
+            catch (Exception ex)
+            {
+                _options.Log?.Invoke($"android input session open failed: {ex.Message}; falling back to adb shell");
+                opened = null;
+            }
+
+            if (opened is null)
+            {
+                session = null;
+                return false;
+            }
+
+            if (Volatile.Read(ref _stopped) != 0)
+            {
+                try { opened.Dispose(); } catch (Exception) { }
+                session = null;
+                return false;
+            }
+
+            _inputSession = opened;
+            _inputWorkerTask = Task.Run(() => InputWorkerLoopAsync(opened, _stop.Token));
+            session = opened;
+            return true;
+        }
+    }
+
+    private bool TryGetActiveMotionSession()
+    {
+        if (Volatile.Read(ref _stopped) != 0)
+            return false;
+        lock (_inputQueueLock)
+            return _inputSession is { SupportsMotionEvent: true };
+    }
+
+    private bool EnqueueInputAction(ManagerInputAction action)
+    {
+        if (Volatile.Read(ref _stopped) != 0)
+            return false;
+
+        lock (_inputQueueLock)
+        {
+            if (_inputSession is null)
+                return false;
+
+            if (action.Kind == ManagerInputKind.TouchUp)
+            {
+                if (_hasPendingTouchMove)
+                {
+                    _hasPendingTouchMove = false;
+                    while (_inputQueue.Count >= MaxInputQueueSize)
+                        _inputQueue.Dequeue();
+                    _inputQueue.Enqueue(new ManagerInputAction(ManagerInputKind.TouchMove, _pendingTouchMoveX, _pendingTouchMoveY));
+                }
+            }
+            else if (action.Kind == ManagerInputKind.TouchCancel)
+            {
+                _hasPendingTouchMove = false;
+            }
+
+            while (_inputQueue.Count >= MaxInputQueueSize)
+                _inputQueue.Dequeue();
+
+            _inputQueue.Enqueue(action);
+        }
+
+        TryReleaseInputSignal();
+        return true;
+    }
+
+    private bool EnqueueTouchMove(int x, int y)
+    {
+        if (Volatile.Read(ref _stopped) != 0)
+            return false;
+
+        bool shouldSignal;
+        lock (_inputQueueLock)
+        {
+            if (_inputSession is null)
+                return false;
+
+            shouldSignal = !_hasPendingTouchMove;
+            _hasPendingTouchMove = true;
+            _pendingTouchMoveX = x;
+            _pendingTouchMoveY = y;
+        }
+
+        if (shouldSignal)
+            TryReleaseInputSignal();
+        return true;
+    }
+
+    private void TryReleaseInputSignal()
+    {
+        try
+        {
+            _inputSignal.Release();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private async Task InputWorkerLoopAsync(IAndroidInputSession session, CancellationToken cancel)
+    {
+        while (!cancel.IsCancellationRequested)
+        {
+            try
+            {
+                await _inputSignal.WaitAsync(cancel).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+
+            while (!cancel.IsCancellationRequested)
+            {
+                ManagerInputAction action;
+                bool hasAction = false;
+                lock (_inputQueueLock)
+                {
+                    if (_inputQueue.Count > 0)
+                    {
+                        action = _inputQueue.Dequeue();
+                        hasAction = true;
+                    }
+                    else if (_hasPendingTouchMove)
+                    {
+                        action = new ManagerInputAction(ManagerInputKind.TouchMove, _pendingTouchMoveX, _pendingTouchMoveY);
+                        _hasPendingTouchMove = false;
+                        hasAction = true;
+                    }
+                    else
+                    {
+                        action = default;
+                    }
+                }
+
+                if (!hasAction)
+                    break;
+
+                try
+                {
+                    await ExecuteInputActionAsync(session, action, cancel).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    _options.Log?.Invoke($"android input worker error: {ex.Message}");
+                }
+            }
+        }
+    }
+
+    private async Task ExecuteInputActionAsync(IAndroidInputSession session, ManagerInputAction action, CancellationToken cancel)
+    {
+        switch (action.Kind)
+        {
+            case ManagerInputKind.TouchDown:
+            {
+                if (session.TryExecute($"cmd input touchscreen motionevent DOWN {action.X1} {action.Y1}"))
+                {
+                    _workerTouchIsDown = true;
+                    _workerTouchDownTickMs = Environment.TickCount64;
+                    Interlocked.Increment(ref _syntheticCount);
+                }
+                break;
+            }
+            case ManagerInputKind.TouchMove:
+            {
+                if (_workerTouchIsDown &&
+                    session.TryExecute($"cmd input touchscreen motionevent MOVE {action.X1} {action.Y1}"))
+                {
+                    Interlocked.Increment(ref _syntheticCount);
+                }
+                break;
+            }
+            case ManagerInputKind.TouchUp:
+            {
+                if (_workerTouchIsDown)
+                {
+                    long elapsed = Environment.TickCount64 - _workerTouchDownTickMs;
+                    if (elapsed < MinTapHoldMs)
+                        await Task.Delay((int)(MinTapHoldMs - elapsed), cancel).ConfigureAwait(false);
+                    _workerTouchIsDown = false;
+                    if (session.TryExecute($"cmd input touchscreen motionevent UP {action.X1} {action.Y1}"))
+                        Interlocked.Increment(ref _syntheticCount);
+                }
+                break;
+            }
+            case ManagerInputKind.TouchCancel:
+            {
+                if (_workerTouchIsDown)
+                {
+                    _workerTouchIsDown = false;
+                    if (session.TryExecute($"cmd input touchscreen motionevent CANCEL {action.X1} {action.Y1}"))
+                        Interlocked.Increment(ref _syntheticCount);
+                }
+                break;
+            }
+            case ManagerInputKind.Swipe:
+            {
+                if (session.TryExecute($"cmd input touchscreen swipe {action.X1} {action.Y1} {action.X2} {action.Y2} {action.Param}"))
+                    Interlocked.Increment(ref _syntheticCount);
+                break;
+            }
+            case ManagerInputKind.Scroll:
+            {
+                if (session.SupportsMouseScroll)
+                {
+                    if (session.TryExecute($"cmd input mouse scroll {action.X1} {action.Y1} --axis VSCROLL,{action.Param}"))
+                        Interlocked.Increment(ref _syntheticCount);
+                }
+                else
+                {
+                    int x = action.X1;
+                    int cy = action.Y1;
+                    int notches = action.Param;
+                    int half = Math.Max(60, Math.Min(300, Math.Abs(notches) * 60));
+                    int y1 = notches < 0 ? cy + half : cy - half;
+                    int y2 = notches < 0 ? cy - half : cy + half;
+                    var (sw, sh) = GetDisplaySizeFast();
+                    if (sw > 0 && sh > 0)
+                    {
+                        x = Math.Clamp(x, 0, sw - 1);
+                        y1 = Math.Clamp(y1, 0, sh - 1);
+                        y2 = Math.Clamp(y2, 0, sh - 1);
+                    }
+                    if (y1 != y2 && session.TryExecute($"cmd input touchscreen swipe {x} {y1} {x} {y2} 150"))
+                        Interlocked.Increment(ref _syntheticCount);
+                }
+                break;
+            }
+            case ManagerInputKind.KeyEvent:
+            {
+                bool ok;
+                if (_useAsyncKeyEvent)
+                {
+                    ok = session.TryExecute($"cmd input keyevent --async {action.Param}");
+                    if (!ok)
+                    {
+                        ok = session.TryExecute($"cmd input keyevent {action.Param}");
+                        if (ok)
+                            _useAsyncKeyEvent = false;
+                    }
+                }
+                else
+                {
+                    ok = session.TryExecute($"cmd input keyevent {action.Param}");
+                }
+                if (ok)
+                    Interlocked.Increment(ref _syntheticCount);
+                break;
+            }
+            case ManagerInputKind.Text:
+            {
+                if (!string.IsNullOrEmpty(action.Text) &&
+                    session.TryExecute($"cmd input text {action.Text}"))
+                {
+                    Interlocked.Increment(ref _syntheticCount);
+                }
+                break;
+            }
+        }
+    }
+
+    private (int Width, int Height) GetDisplaySizeFast()
+    {
+        long now = Environment.TickCount64;
+        lock (_stateLock)
+        {
+            if (_cachedScreenWidth > 0 && _cachedScreenHeight > 0 &&
+                ((_cachedScreenFromNative && UpstreamConnected) ||
+                 (_cachedScreenTickMs > 0 && (now - _cachedScreenTickMs) < NonNativeScreenCacheTtlMs)))
+            {
+                return (_cachedScreenWidth, _cachedScreenHeight);
+            }
+        }
+        return TryGetScreenSize();
+    }
+
+    private void ClampToDisplay(ref int x, ref int y)
+    {
+        var (sw, sh) = GetDisplaySizeFast();
+        if (sw > 0 && sh > 0)
+        {
+            x = Math.Clamp(x, 0, sw - 1);
+            y = Math.Clamp(y, 0, sh - 1);
+        }
+    }
+
+    private static bool IsRepeatableNavigationOrEditVk(int vk) =>
+        vk is 0x08 or 0x0D or 0x20 or 0x21 or 0x22 or 0x25 or 0x26 or 0x27 or 0x28 or 0x2E;
+
+    private JsonObject HandleManagerInput(JsonObject req)
+    {
+        if (req["events"] is not JsonArray events)
+            return Error("invalid_arg", "manager input requires an 'events' array");
+
+        IAndroidInputSession? session = null;
+        if (events.Count > 0)
+            EnsureInputWorker(out session);
+
+        int dispatched = 0;
+
+        foreach (var item in events)
+        {
+            if (item is not JsonObject ev)
+                continue;
+            string t = ((string?)ev["t"] ?? (string?)ev["type"] ?? "").Trim().ToLowerInvariant();
+            switch (t)
+            {
+                case "move":
+                {
+                    if (TryGetCoord(ev, "x", out int x) && TryGetCoord(ev, "y", out int y))
+                    {
+                        bool pointerDown;
+                        lock (_stateLock)
+                        {
+                            _mgrPointerX = x;
+                            _mgrPointerY = y;
+                            _mgrHasPointer = true;
+                            pointerDown = _mgrPointerDown;
+                        }
+                        if (pointerDown && session is { SupportsMotionEvent: true })
+                        {
+                            ClampToDisplay(ref x, ref y);
+                            if (EnqueueTouchMove(x, y))
+                            {
+                                lock (_stateLock)
+                                {
+                                    if (_mgrPointerDown)
+                                        _mgrMovedSinceDown = true;
+                                }
+                                dispatched++;
+                            }
+                        }
+                    }
+                    break;
+                }
+                case "button":
+                {
+                    string button = ((string?)ev["button"] ?? "left").Trim().ToLowerInvariant();
+                    bool down = TryGetBool(ev, "down", out bool d) && d;
+                    if (button == "left")
+                    {
+                        if (down)
+                        {
+                            if (HandleManagerPointerDown(ev, session))
+                                dispatched++;
+                        }
+                        else if (HandleManagerPointerUp(ev, session))
+                        {
+                            dispatched++;
+                        }
+                    }
+                    else if (down && button is "right" or "x1")
+                    {
+                        if (DispatchManagerBackKey(session))
+                            dispatched++;
+                    }
+                    break;
+                }
+                case "down":
+                {
+                    string button = ((string?)ev["button"] ?? "left").Trim().ToLowerInvariant();
+                    if (button == "left")
+                    {
+                        if (HandleManagerPointerDown(ev, session))
+                            dispatched++;
+                    }
+                    else if (button is "right" or "x1")
+                    {
+                        if (DispatchManagerBackKey(session))
+                            dispatched++;
+                    }
+                    break;
+                }
+                case "up":
+                {
+                    string button = ((string?)ev["button"] ?? "left").Trim().ToLowerInvariant();
+                    if (button == "left" && HandleManagerPointerUp(ev, session))
+                        dispatched++;
+                    break;
+                }
+                case "wheel":
+                {
+                    if (HandleManagerWheel(ev, session))
+                        dispatched++;
+                    break;
+                }
+                case "key":
+                case "keydown":
+                case "keyup":
+                {
+                    bool isDown = t == "keydown" || (t == "key" && TryGetBool(ev, "down", out bool kd) && kd);
+                    if (isDown)
+                    {
+                        if (HandleManagerKeyDown(ev, session))
+                            dispatched++;
+                    }
+                    else
+                    {
+                        HandleManagerKeyUp(ev);
+                    }
+                    break;
+                }
+                case "char":
+                {
+                    if (HandleManagerChar(ev, session))
+                        dispatched++;
+                    break;
+                }
+                case "raw":
+                    break;
+                case "release":
+                {
+                    bool wasDown;
+                    int px;
+                    int py;
+                    lock (_stateLock)
+                    {
+                        wasDown = _mgrPointerDown;
+                        px = _mgrPointerX;
+                        py = _mgrPointerY;
+                        _mgrPointerDown = false;
+                        _mgrMovedSinceDown = false;
+                        _mgrShiftDown = false;
+                        _heldKeys.Clear();
+                        _mgrLastKeyDownVk = -1;
+                    }
+                    if (wasDown && session is { SupportsMotionEvent: true })
+                    {
+                        ClampToDisplay(ref px, ref py);
+                        EnqueueInputAction(new ManagerInputAction(ManagerInputKind.TouchCancel, px, py));
+                    }
+                    break;
+                }
+            }
+        }
+
+        return new JsonObject
+        {
+            ["ok"] = true,
+            ["dispatched"] = dispatched,
+            ["grabbed"] = false,
+            ["stats"] = new JsonObject
+            {
+                ["synthetic"] = Interlocked.Read(ref _syntheticCount),
+            },
+        };
+    }
+
+    private bool DispatchManagerBackKey(IAndroidInputSession? session)
+    {
+        if (session is not null)
+            return EnqueueInputAction(new ManagerInputAction(ManagerInputKind.KeyEvent, Param: 4));
+        RunInputChecked("input keyevent 4");
+        return true;
+    }
+
+    private bool HandleManagerPointerDown(JsonObject ev, IAndroidInputSession? session)
+    {
+        bool hasX = TryGetCoord(ev, "x", out int x);
+        bool hasY = TryGetCoord(ev, "y", out int y);
+        int downX;
+        int downY;
+        lock (_stateLock)
+        {
+            if (hasX && hasY)
+            {
+                _mgrPointerX = x;
+                _mgrPointerY = y;
+                _mgrHasPointer = true;
+            }
+            else if (!_mgrHasPointer)
+            {
+                return false;
+            }
+            downX = _mgrPointerX;
+            downY = _mgrPointerY;
+            _mgrDownX = downX;
+            _mgrDownY = downY;
+            _mgrDownTimeMs = Environment.TickCount64;
+            _mgrPointerDown = true;
+            _mgrMovedSinceDown = false;
+        }
+
+        if (session is { SupportsMotionEvent: true })
+        {
+            ClampToDisplay(ref downX, ref downY);
+            return EnqueueInputAction(new ManagerInputAction(ManagerInputKind.TouchDown, downX, downY));
+        }
+        return false;
+    }
+
+    private bool HandleManagerPointerUp(JsonObject ev, IAndroidInputSession? session)
+    {
+        bool hasX = TryGetCoord(ev, "x", out int x);
+        bool hasY = TryGetCoord(ev, "y", out int y);
+        int downX, downY, upX, upY;
+        long downTimeMs;
+        bool movedSinceDown;
+        lock (_stateLock)
+        {
+            if (hasX && hasY)
+            {
+                _mgrPointerX = x;
+                _mgrPointerY = y;
+                _mgrHasPointer = true;
+            }
+            if (!_mgrPointerDown)
+                return false;
+            _mgrPointerDown = false;
+            movedSinceDown = _mgrMovedSinceDown;
+            _mgrMovedSinceDown = false;
+            downX = _mgrDownX;
+            downY = _mgrDownY;
+            upX = _mgrPointerX;
+            upY = _mgrPointerY;
+            downTimeMs = _mgrDownTimeMs;
+        }
+
+        ClampToDisplay(ref downX, ref downY);
+        ClampToDisplay(ref upX, ref upY);
+
+        if (session is { SupportsMotionEvent: true })
+        {
+            if (!movedSinceDown && (upX != downX || upY != downY))
+                EnqueueInputAction(new ManagerInputAction(ManagerInputKind.TouchMove, upX, upY));
+            return EnqueueInputAction(new ManagerInputAction(ManagerInputKind.TouchUp, upX, upY));
+        }
+
+        double dist = double.Hypot(upX - downX, upY - downY);
+        if (dist <= 12.0)
+        {
+            if (session is not null)
+                return EnqueueInputAction(new ManagerInputAction(ManagerInputKind.Swipe, upX, upY, upX, upY, DefaultClickHoldMs));
+            RunInputChecked($"input swipe {upX} {upY} {upX} {upY} {DefaultClickHoldMs}");
+        }
+        else
+        {
+            long elapsed = Environment.TickCount64 - downTimeMs;
+            int durationMs = (int)Math.Clamp(elapsed, DefaultClickHoldMs, 2000);
+            if (session is not null)
+                return EnqueueInputAction(new ManagerInputAction(ManagerInputKind.Swipe, downX, downY, upX, upY, durationMs));
+            RunInputChecked($"input swipe {downX} {downY} {upX} {upY} {durationMs}");
+        }
+        return true;
+    }
+
+    private bool HandleManagerWheel(JsonObject ev, IAndroidInputSession? session)
+    {
+        int delta;
+        int notches;
+        if (TryGetCoord(ev, "notches", out int nVal))
+        {
+            notches = nVal;
+            delta = -nVal * 120;
+        }
+        else if (TryGetCoord(ev, "deltaY", out int dyVal))
+        {
+            delta = dyVal;
+            notches = delta == 0 ? 0 : Math.Sign(-delta) * Math.Max(1, Math.Abs(delta) / 120);
+        }
+        else if (TryGetCoord(ev, "delta", out int dVal))
+        {
+            delta = dVal;
+            notches = delta == 0 ? 0 : Math.Sign(-delta) * Math.Max(1, Math.Abs(delta) / 120);
+        }
+        else
+        {
+            return false;
+        }
+
+        if (delta == 0 || notches == 0)
+            return false;
+
+        var (w, h) = GetDisplaySizeFast();
+        int cx, cy;
+        bool hasX = TryGetCoord(ev, "x", out int ex);
+        bool hasY = TryGetCoord(ev, "y", out int ey);
+        if (hasX && hasY)
+        {
+            cx = ex;
+            cy = ey;
+        }
+        else
+        {
+            lock (_stateLock)
+            {
+                if (_mgrHasPointer)
+                {
+                    cx = _mgrPointerX;
+                    cy = _mgrPointerY;
+                }
+                else if (w > 0 && h > 0)
+                {
+                    cx = w / 2;
+                    cy = h / 2;
+                }
+                else
+                {
+                    return false;
+                }
+            }
+        }
+
+        if (session is not null)
+        {
+            if (w > 0 && h > 0)
+            {
+                cx = Math.Clamp(cx, 0, w - 1);
+                cy = Math.Clamp(cy, 0, h - 1);
+            }
+            return EnqueueInputAction(new ManagerInputAction(ManagerInputKind.Scroll, cx, cy, Param: notches));
+        }
+
+        int pixels = delta;
+        if (Math.Abs(pixels) <= 20)
+            pixels *= 100;
+        int half = Math.Max(1, Math.Abs(pixels) / 2);
+        int y1 = pixels >= 0 ? cy + half : cy - half;
+        int y2 = pixels >= 0 ? cy - half : cy + half;
+        if (w > 0 && h > 0)
+        {
+            cx = Math.Clamp(cx, 0, w - 1);
+            y1 = Math.Clamp(y1, 0, h - 1);
+            y2 = Math.Clamp(y2, 0, h - 1);
+        }
+        if (y1 == y2)
+            return false;
+
+        RunInputChecked($"input swipe {cx} {y1} {cx} {y2} 200");
+        return true;
+    }
+
+    private bool HandleManagerKeyDown(JsonObject ev, IAndroidInputSession? session)
+    {
+        bool isRepeat = TryGetBool(ev, "repeat", out bool r) && r;
+        int matchedVk = -1;
+        if (ev["vk"] is JsonValue vkv && TryIntValue(vkv, out int vk))
+        {
+            if (vk is 0x10 or 0xA0 or 0xA1)
+            {
+                lock (_stateLock)
+                    _mgrShiftDown = true;
+                return false;
+            }
+            if (vk is 0x11 or 0x12 or 0xA2 or 0xA3 or 0xA4 or 0xA5)
+                return false;
+            if (vk is (>= 0x30 and <= 0x39) or (>= 0x41 and <= 0x5A))
+            {
+                bool shiftDown;
+                lock (_stateLock)
+                    shiftDown = _mgrShiftDown;
+                if (shiftDown)
+                    return false;
+            }
+            if (isRepeat && !IsRepeatableNavigationOrEditVk(vk))
+            {
+                if (TryMapVkToAndroidKeyCode(vk, out _))
+                {
+                    lock (_stateLock)
+                    {
+                        _mgrLastKeyDownVk = vk;
+                        _mgrLastKeyDownTickMs = Environment.TickCount64;
+                    }
+                }
+                return false;
+            }
+            matchedVk = vk;
+        }
+        else if (isRepeat)
+        {
+            return false;
+        }
+
+        if (!TryResolveAndroidKeyCode(ev, out int keycode))
+            return false;
+
+        string label = ResolveKeyLabel(ev, keycode);
+        lock (_stateLock)
+        {
+            _heldKeys.Add(label);
+            if (matchedVk >= 0)
+            {
+                _mgrLastKeyDownVk = matchedVk;
+                _mgrLastKeyDownTickMs = Environment.TickCount64;
+            }
+        }
+
+        if (session is not null)
+            return EnqueueInputAction(new ManagerInputAction(ManagerInputKind.KeyEvent, Param: keycode));
+
+        RunInputChecked($"input keyevent {keycode}");
+        return true;
+    }
+
+    private void HandleManagerKeyUp(JsonObject ev)
+    {
+        int vk = -1;
+        if (ev["vk"] is JsonValue vkv && TryIntValue(vkv, out int parsedVk))
+            vk = parsedVk;
+
+        bool hasKeycode = TryResolveAndroidKeyCode(ev, out int keycode);
+        string? label = hasKeycode ? ResolveKeyLabel(ev, keycode) : null;
+        lock (_stateLock)
+        {
+            if (vk is 0x10 or 0xA0 or 0xA1)
+                _mgrShiftDown = false;
+            if (label is not null)
+                _heldKeys.Remove(label);
+            if (vk >= 0 && vk == _mgrLastKeyDownVk)
+                _mgrLastKeyDownVk = -1;
+        }
+    }
+
+    private bool HandleManagerChar(JsonObject ev, IAndroidInputSession? session)
+    {
+        int lastKeyDownVk = -1;
+        lock (_stateLock)
+        {
+            if (_mgrLastKeyDownVk >= 0 && Environment.TickCount64 - _mgrLastKeyDownTickMs <= CharDedupWindowMs)
+                lastKeyDownVk = _mgrLastKeyDownVk;
+            _mgrLastKeyDownVk = -1;
+        }
+
+        int codePoint;
+        if (ev["c"] is JsonValue cv && TryIntValue(cv, out int ci))
+        {
+            codePoint = ci;
+        }
+        else if (ev["text"] is JsonValue tv && tv.TryGetValue(out string? ts) && !string.IsNullOrEmpty(ts))
+        {
+            string escapedText = AdbClient.EscapeInputText(ts);
+            if (escapedText.Length == 0)
+                return false;
+            if (session is not null)
+                return EnqueueInputAction(new ManagerInputAction(ManagerInputKind.Text, Text: escapedText));
+            RunInputChecked($"input text {escapedText}");
+            return true;
+        }
+        else
+        {
+            return false;
+        }
+
+        if (codePoint < 0x20 || codePoint == 0x7F || codePoint > 0xFFFF)
+            return false;
+
+        char ch = (char)codePoint;
+        if (lastKeyDownVk >= 0)
+        {
+            char upper = char.ToUpperInvariant(ch);
+            if ((lastKeyDownVk == 0x20 && ch == ' ') ||
+                (lastKeyDownVk is >= 0x30 and <= 0x39 && upper == (char)lastKeyDownVk) ||
+                (lastKeyDownVk is >= 0x41 and <= 0x5A && upper == (char)lastKeyDownVk))
+            {
+                return false;
+            }
+        }
+
+        if (ch == ' ')
+        {
+            if (session is not null)
+                return EnqueueInputAction(new ManagerInputAction(ManagerInputKind.KeyEvent, Param: 62));
+            RunInputChecked("input keyevent 62");
+            return true;
+        }
+
+        string escaped = AdbClient.EscapeInputText(ch.ToString());
+        if (escaped.Length == 0)
+            return false;
+        if (session is not null)
+            return EnqueueInputAction(new ManagerInputAction(ManagerInputKind.Text, Text: escaped));
+        RunInputChecked($"input text {escaped}");
+        return true;
+    }
+
+    private void RunInputChecked(string shellCmd)
+    {
+        var (exit, _, stderr) = _adb.Shell(Serial, shellCmd, 15000);
+        if (exit != 0)
+            throw new InvalidOperationException($"adb shell '{shellCmd}' failed (exit {exit}): {stderr.Trim()}");
+        Interlocked.Increment(ref _syntheticCount);
+    }
+
+    private static JsonObject Error(string code, string message) => new()
+    {
+        ["ok"] = false,
+        ["code"] = code,
+        ["error"] = message,
+    };
+
+    private static string ResolveKeyLabel(JsonObject req, int keycode)
+    {
+        if (req["key"] is JsonValue kv && kv.TryGetValue(out string? s) && !string.IsNullOrWhiteSpace(s))
+            return s.Trim().ToUpperInvariant();
+        return keycode.ToString(CultureInfo.InvariantCulture);
+    }
+
+    private static bool TryGetBool(JsonObject obj, string name, out bool value)
+    {
+        if (obj[name] is JsonValue jv && jv.TryGetValue(out bool b))
+        {
+            value = b;
+            return true;
+        }
+        value = false;
+        return false;
+    }
+
+    private static bool TryGetDouble(JsonObject obj, string name, out double value)
+    {
+        if (obj[name] is JsonValue jv)
+        {
+            if (jv.TryGetValue(out double d))
+            {
+                value = d;
+                return true;
+            }
+            if (jv.TryGetValue(out int i))
+            {
+                value = i;
+                return true;
+            }
+            if (jv.TryGetValue(out long l))
+            {
+                value = l;
+                return true;
+            }
+            if (jv.TryGetValue(out float f))
+            {
+                value = f;
+                return true;
+            }
+            if (jv.TryGetValue(out decimal m))
+            {
+                value = (double)m;
+                return true;
+            }
+        }
+        value = 0;
+        return false;
+    }
+
+    private static bool TryGetCoord(JsonObject obj, string name, out int value)
+    {
+        if (obj[name] is JsonValue jv)
+        {
+            if (jv.TryGetValue(out int i))
+            {
+                value = i;
+                return true;
+            }
+            if (jv.TryGetValue(out long l))
+            {
+                value = (int)l;
+                return true;
+            }
+            if (jv.TryGetValue(out double d))
+            {
+                value = (int)Math.Round(d);
+                return true;
+            }
+        }
+        value = 0;
+        return false;
+    }
+
+    internal static bool TryResolveAndroidKeyCode(JsonObject req, out int keycode)
+    {
+        if (req["code"] is JsonValue cv && TryIntValue(cv, out keycode))
+            return keycode >= 0;
+
+        if (req["vk"] is JsonValue vkv && TryIntValue(vkv, out int vk) && TryMapVkToAndroidKeyCode(vk, out keycode))
+            return true;
+
+        if (req["key"] is JsonValue kv)
+        {
+            if (TryIntValue(kv, out keycode))
+                return keycode >= 0;
+            if (kv.TryGetValue(out string? s) && !string.IsNullOrWhiteSpace(s))
+                return TryMapKeyNameToAndroidKeyCode(s, out keycode);
+        }
+
+        keycode = 0;
+        return false;
+    }
+
+    private static bool TryIntValue(JsonValue v, out int result)
+    {
+        if (v.TryGetValue(out result))
+            return true;
+        if (v.TryGetValue(out long l) && l is >= int.MinValue and <= int.MaxValue)
+        {
+            result = (int)l;
+            return true;
+        }
+        if (v.TryGetValue(out double d) && d == Math.Floor(d) && d is >= int.MinValue and <= int.MaxValue)
+        {
+            result = (int)d;
+            return true;
+        }
+        return false;
+    }
+
+    internal static bool TryMapKeyNameToAndroidKeyCode(string raw, out int keycode)
+    {
+        string s = raw.Trim();
+        if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out keycode) && keycode >= 0)
+            return true;
+
+        string upper = s.ToUpperInvariant();
+        if (upper.StartsWith("KEYCODE_", StringComparison.Ordinal))
+            upper = upper[8..];
+        else if (upper.StartsWith("VK_", StringComparison.Ordinal))
+            upper = upper[3..];
+
+        if (upper.Length == 1)
+        {
+            char c = upper[0];
+            if (c is >= '0' and <= '9')
+            {
+                keycode = 7 + (c - '0'); // KEYCODE_0 .. KEYCODE_9
+                return true;
+            }
+            if (c is >= 'A' and <= 'Z')
+            {
+                keycode = 29 + (c - 'A'); // KEYCODE_A .. KEYCODE_Z
+                return true;
+            }
+        }
+
+        keycode = upper switch
+        {
+            "HOME" => 3,
+            "BACK" => 4,
+            "UP" or "DPAD_UP" or "ARROWUP" => 19,
+            "DOWN" or "DPAD_DOWN" or "ARROWDOWN" => 20,
+            "LEFT" or "DPAD_LEFT" or "ARROWLEFT" => 21,
+            "RIGHT" or "DPAD_RIGHT" or "ARROWRIGHT" => 22,
+            "CENTER" or "DPAD_CENTER" => 23,
+            "VOLUME_UP" or "VOLUMEUP" => 24,
+            "VOLUME_DOWN" or "VOLUMEDOWN" => 25,
+            "POWER" => 26,
+            "ALT" or "LALT" or "ALT_LEFT" => 57,
+            "RALT" or "ALT_RIGHT" => 58,
+            "SHIFT" or "LSHIFT" or "SHIFT_LEFT" => 59,
+            "RSHIFT" or "SHIFT_RIGHT" => 60,
+            "TAB" => 61,
+            "SPACE" => 62,
+            "ENTER" or "RETURN" => 66,
+            "BACKSPACE" or "BS" or "DEL" => 67,
+            "MENU" => 82,
+            "ESC" or "ESCAPE" => 111,
+            "DELETE" or "FORWARD_DEL" => 112,
+            "CTRL" or "CONTROL" or "LCTRL" or "CTRL_LEFT" => 113,
+            "RCTRL" or "CTRL_RIGHT" => 114,
+            "F1" => 131,
+            "F2" => 132,
+            "F3" => 133,
+            "F4" => 134,
+            "F5" => 135,
+            "F6" => 136,
+            "F7" => 137,
+            "F8" => 138,
+            "F9" => 139,
+            "F10" => 140,
+            "F11" => 141,
+            "F12" => 142,
+            _ => -1,
+        };
+        return keycode >= 0;
+    }
+
+    internal static bool TryMapVkToAndroidKeyCode(int vk, out int keycode)
+    {
+        if (vk is >= 0x30 and <= 0x39)
+        {
+            keycode = 7 + (vk - 0x30);
+            return true;
+        }
+        if (vk is >= 0x41 and <= 0x5A)
+        {
+            keycode = 29 + (vk - 0x41);
+            return true;
+        }
+        if (vk is >= 0x70 and <= 0x7B)
+        {
+            keycode = 131 + (vk - 0x70);
+            return true;
+        }
+        keycode = vk switch
+        {
+            0x08 => 67,  // VK_BACK -> KEYCODE_DEL
+            0x09 => 61,  // VK_TAB
+            0x0D => 66,  // VK_RETURN
+            0x10 => 59,  // VK_SHIFT
+            0x11 => 113, // VK_CONTROL
+            0x12 => 57,  // VK_MENU (Alt)
+            0x1B => 111, // VK_ESCAPE
+            0x20 => 62,  // VK_SPACE
+            0x21 => 92,  // VK_PRIOR -> KEYCODE_PAGE_UP
+            0x22 => 93,  // VK_NEXT -> KEYCODE_PAGE_DOWN
+            0x23 => 123, // VK_END -> KEYCODE_MOVE_END
+            0x24 => 3,   // VK_HOME
+            0x25 => 21,  // VK_LEFT
+            0x26 => 19,  // VK_UP
+            0x27 => 22,  // VK_RIGHT
+            0x28 => 20,  // VK_DOWN
+            0x2E => 112, // VK_DELETE -> KEYCODE_FORWARD_DEL
+            0xA0 => 59,  // VK_LSHIFT
+            0xA1 => 60,  // VK_RSHIFT
+            0xA2 => 113, // VK_LCONTROL
+            0xA3 => 114, // VK_RCONTROL
+            0xA4 => 57,  // VK_LMENU
+            0xA5 => 58,  // VK_RMENU
+            0xA6 => 4,   // VK_BROWSER_BACK -> KEYCODE_BACK
+            _ => -1,
+        };
+        return keycode >= 0;
+    }
+
+    internal static bool TryParsePngSize(byte[] data, out int width, out int height) =>
+        TryParsePngSize(data.AsSpan(), out width, out height);
+
+    internal static bool TryParsePngSize(ReadOnlySpan<byte> data, out int width, out int height)
+    {
+        if (data.Length >= 24 &&
+            data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 &&
+            data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A &&
+            data[12] == (byte)'I' && data[13] == (byte)'H' && data[14] == (byte)'D' && data[15] == (byte)'R')
+        {
+            width = BinaryPrimitives.ReadInt32BigEndian(data.Slice(16, 4));
+            height = BinaryPrimitives.ReadInt32BigEndian(data.Slice(20, 4));
+            if (width > 0 && height > 0)
+                return true;
+        }
+        width = 0;
+        height = 0;
+        return false;
+    }
+
+    internal static string ParseFocusFromDumpsys(string output)
+    {
+        if (string.IsNullOrWhiteSpace(output))
+            return "";
+
+        // mCurrentFocus=Window{1234abcd u0 com.mojang.minecraftpe/com.mojang.minecraftpe.MainActivity}
+        var m = Regex.Match(output, @"mCurrentFocus=Window\{[^\}]*\s([^\s\}]+)\}");
+        if (m.Success)
+            return m.Groups[1].Value;
+
+        // mFocusedApp=ActivityRecord{... u0 com.pkg/.MainActivity t12}
+        m = Regex.Match(output, @"(?:mFocusedApp|topResumedActivity|mResumedActivity)[^\n]*?\s([a-zA-Z0-9_.]+\/[a-zA-Z0-9_.$]+)");
+        if (m.Success)
+            return m.Groups[1].Value;
+
+        return "";
+    }
+
+    internal static (int Width, int Height) ParseDisplaySizeFromDumpsys(string output) =>
+        AdbClient.ParseDisplaySizeFromDumpsys(output);
+}

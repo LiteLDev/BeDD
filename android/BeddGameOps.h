@@ -1,0 +1,58 @@
+#pragma once
+
+#include "GameAnchors.h"
+
+#include <cstdint>
+#include <functional>
+#include <string>
+
+#include <nlohmann/json.hpp>
+
+namespace bedd::android {
+
+struct GameOpsHookBackend {
+    bool (*hook)(void* target, void* detour, void** originalOut) = nullptr;
+    void (*unhook)(void* target, void* detour)                   = nullptr;
+};
+
+struct GameOpsStatus {
+    bool        initialized  = false;
+    bool        updateHooked = false;
+    bool        inputHooked  = false;
+    bool        canJsonUi    = false;
+    bool        canInput     = false;
+    bool        hasClient    = false;
+    uint64_t    updateTicks  = 0;
+    uint64_t    inputTicks   = 0;
+    std::string reason;
+};
+
+class BeddGameOps {
+public:
+    bool init(GameOpsHookBackend backend);
+    void shutdown();
+    void releaseOverrides();
+
+    [[nodiscard]] bool           isReady() const;
+    [[nodiscard]] GameOpsStatus  getStatus() const;
+    [[nodiscard]] GameAnchors    getAnchors() const;
+    [[nodiscard]] nlohmann::json getAnchorsJson() const;
+    [[nodiscard]] nlohmann::json getAnchorsSummaryJson() const;
+
+    [[nodiscard]] bool runOnGameThread(std::function<void(void* ci)> fn, int timeoutMs, std::string& outError);
+
+    [[nodiscard]] nlohmann::json opWorld(nlohmann::json const& req);
+    [[nodiscard]] nlohmann::json opSlot(nlohmann::json const& req);
+    [[nodiscard]] nlohmann::json opLook(nlohmann::json const& req);
+    [[nodiscard]] nlohmann::json opTimeScale(nlohmann::json const& req);
+    [[nodiscard]] nlohmann::json opJoin(nlohmann::json const& req);
+    [[nodiscard]] nlohmann::json opUi(nlohmann::json const& req, int clientWidth, int clientHeight);
+    [[nodiscard]] nlohmann::json opSettings(nlohmann::json const& req);
+    [[nodiscard]] nlohmann::json opInput(nlohmann::json const& req);
+    [[nodiscard]] nlohmann::json opAction(nlohmann::json const& req);
+    [[nodiscard]] nlohmann::json opButton(nlohmann::json const& req);
+};
+
+BeddGameOps& gameOps();
+
+} // namespace bedd::android

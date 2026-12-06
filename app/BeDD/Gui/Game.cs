@@ -37,8 +37,23 @@ internal sealed class Game(GameEndpoint endpoint)
     public bool Grabbed;
     // The user controls this game (the window's keyboard and mouse go to it).
     public bool Controlled;
+    // Android / frame-stream preview state (Track B fallback when Hwnd == 0).
+    public bool IsAndroid;
+    public string AndroidMode = "";
+    public string PreviewMode = "";
+    public string BridgeMode = "";
+    public bool UpstreamConnected;
+    public bool TileVisible = true;
+    public byte[]? FrameBgra;
+    public byte[]? PaintedFrameBgra;
+    public int FrameW;
+    public int FrameH;
+    public long FrameSeq;
     public KillJob? Job;
     public string JobNote = "";
+
+    public bool HasFrame => FrameBgra is { Length: > 0 } && FrameW > 0 && FrameH > 0;
+    public bool UsesFrameStream => Hwnd == 0 && (IsAndroid || string.Equals(PreviewMode, "frame", StringComparison.OrdinalIgnoreCase));
 
     // UI thread only
     public nint Thumb;
@@ -65,9 +80,27 @@ internal sealed class Game(GameEndpoint endpoint)
     {
         if (reply["hwnd"] is JsonValue h && h.TryGetValue(out long hwnd))
             Hwnd = (nint)hwnd;
-        if (reply["client"] is JsonObject c && c["w"] is JsonValue w && c["h"] is JsonValue hh &&
-            w.TryGetValue(out int cw) && hh.TryGetValue(out int ch))
-            ClientSize = new Size(cw, ch);
+        if (reply["platform"] is JsonValue plat && plat.TryGetValue(out string? p) &&
+            string.Equals(p, "android", StringComparison.OrdinalIgnoreCase))
+            IsAndroid = true;
+        if (reply["androidMode"] is JsonValue am && am.TryGetValue(out string? mode) && !string.IsNullOrWhiteSpace(mode))
+            AndroidMode = mode.Trim();
+        if (reply["previewMode"] is JsonValue pm && pm.TryGetValue(out string? pmode) && !string.IsNullOrWhiteSpace(pmode))
+            PreviewMode = pmode.Trim();
+        if (reply["bridgeMode"] is JsonValue bm && bm.TryGetValue(out string? bmode) && !string.IsNullOrWhiteSpace(bmode))
+            BridgeMode = bmode.Trim();
+        if (reply["upstreamConnected"] is JsonValue uc && uc.TryGetValue(out bool upstreamConnected))
+            UpstreamConnected = upstreamConnected;
+        if (reply["client"] is JsonObject c)
+        {
+            int cw = 0, ch = 0;
+            bool hasW = (c["w"] is JsonValue w && w.TryGetValue(out cw)) ||
+                        (c["width"] is JsonValue w2 && w2.TryGetValue(out cw));
+            bool hasH = (c["h"] is JsonValue hh && hh.TryGetValue(out ch)) ||
+                        (c["height"] is JsonValue h2 && h2.TryGetValue(out ch));
+            if (hasW && hasH && cw > 0 && ch > 0)
+                ClientSize = new Size(cw, ch);
+        }
         if (reply["audio"] is JsonValue a && a.TryGetValue(out bool audio))
             Audio = audio;
         if (reply["grabbed"] is JsonValue gr && gr.TryGetValue(out bool grabbed))
@@ -93,7 +126,8 @@ internal sealed class Game(GameEndpoint endpoint)
             return ("not attached", GameStatusKind.Bad);
         if (Failures >= 3)
             return ("not answering", GameStatusKind.Bad);
-        if (Hwnd == 0)
+        bool ready = Hwnd != 0 || (UsesFrameStream && ((ClientSize.Width > 0 && ClientSize.Height > 0) || HasFrame));
+        if (!ready)
             return ("starting", GameStatusKind.Idle);
         if (Controlled)
             return (Extras("controlled"), GameStatusKind.Active);
@@ -107,15 +141,48 @@ internal sealed class Game(GameEndpoint endpoint)
 
     private string Extras(string status) => Audio ? status + "  ·  sound on" : status;
 
+    // Effective logical game dimensions, swapping width/height if a frame stream rotated relative to ClientSize/Source.
+    private Size EffectiveGameSize()
+    {
+        var size = ClientSize.Width > 0 && ClientSize.Height > 0 ? ClientSize : Source;
+        if (size.Width <= 0 || size.Height <= 0)
+            return Size.Empty;
+        if (UsesFrameStream && HasFrame && FrameW != FrameH && size.Width != size.Height &&
+            (FrameW > FrameH) != (size.Width > size.Height))
+        {
+            return new Size(size.Height, size.Width);
+        }
+        return size;
+    }
+
+    private Point MapToGamePixels(Point p, Size size)
+    {
+        int gx = Math.Clamp((int)((long)(p.X - Dest.Left) * size.Width / Dest.Width), 0, size.Width - 1);
+        int gy = Math.Clamp((int)((long)(p.Y - Dest.Top) * size.Height / Dest.Height), 0, size.Height - 1);
+        return new Point(gx, gy);
+    }
+
     // A point of the picture (window client coordinates) in game client pixels; null outside it.
     public Point? ToGame(Point p)
     {
         if (Dest.Width <= 0 || Dest.Height <= 0 || !Dest.Contains(p))
             return null;
-        var size = ClientSize.Width > 0 && ClientSize.Height > 0 ? ClientSize : Source;
-        if (size.Width <= 0 || size.Height <= 0)
+        var size = EffectiveGameSize();
+        return size.IsEmpty ? null : MapToGamePixels(p, size);
+    }
+
+    // Maps a window client coordinate to game client pixels, clamping to Dest edges (e.g. drags released at the edge).
+    public Point? ToGameClamped(Point p)
+    {
+        if (Dest.Width <= 0 || Dest.Height <= 0)
             return null;
-        return new Point((int)((long)(p.X - Dest.Left) * size.Width / Dest.Width), (int)((long)(p.Y - Dest.Top) * size.Height / Dest.Height));
+        var size = EffectiveGameSize();
+        if (size.IsEmpty)
+            return null;
+        var clamped = new Point(
+            Math.Clamp(p.X, Dest.Left, Dest.Right - 1),
+            Math.Clamp(p.Y, Dest.Top, Dest.Bottom - 1));
+        return MapToGamePixels(clamped, size);
     }
 
     public static string Ago(TimeSpan d)

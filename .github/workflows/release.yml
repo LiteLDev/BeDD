@@ -9,7 +9,89 @@ permissions:
   contents: write
 
 jobs:
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check Android manifest version
+        shell: bash
+        run: |
+          set -euo pipefail
+          android_ver=$(jq -r .version android/manifest.json)
+          if ! [[ "$android_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error file=android/manifest.json::android/manifest.json version '$android_ver' is not valid semver"
+            exit 1
+          fi
+          echo "ANDROID_MOD_VERSION=$android_ver" >> "$GITHUB_ENV"
+          echo "Android mod version: $android_ver"
+
+      - name: Locate Android NDK and Ninja
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          ndk=$(ls -d "$sdk"/ndk/28.* "$sdk"/ndk/27.* 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$ndk" ] || [ ! -f "$ndk/build/cmake/android.toolchain.cmake" ]; then
+            ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          fi
+          if [ -z "$ndk" ] || [ ! -f "$ndk/build/cmake/android.toolchain.cmake" ]; then
+            ndk=$(ls -d "$sdk"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -z "$ndk" ] || [ ! -f "$ndk/build/cmake/android.toolchain.cmake" ]; then
+            sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+            [ -x "$sdkmanager" ] || { echo "::error::Android NDK not found and sdkmanager unavailable"; exit 1; }
+            { yes || true; } | "$sdkmanager" "ndk;27.2.12479018" >/dev/null
+            ndk="$sdk/ndk/27.2.12479018"
+          fi
+          [ -f "$ndk/build/cmake/android.toolchain.cmake" ] || { echo "::error::android.toolchain.cmake not found under $ndk"; exit 1; }
+          echo "ANDROID_NDK_DIR=$ndk" >> "$GITHUB_ENV"
+          echo "Using Android NDK: $ndk"
+          if ! command -v ninja >/dev/null 2>&1; then
+            sudo apt-get update -y
+            sudo apt-get install -y ninja-build
+          fi
+
+      - name: Configure Android native mod
+        shell: bash
+        run: |
+          cmake -S android -B build-android \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_DIR/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26
+
+      - name: Build Android native mod
+        shell: bash
+        run: |
+          cmake --build build-android \
+            --target bedd_android bedd_android_selftest bedd_android_levipack \
+            -j"$(nproc)"
+
+      - name: Verify .levipack and generate SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected_pack="bedd_android-${ANDROID_MOD_VERSION}-arm64-v8a.levipack"
+          if [ ! -f "build-android/$expected_pack" ]; then
+            echo "::error::Expected build-android/$expected_pack matching android/manifest.json version $ANDROID_MOD_VERSION"
+            ls -la build-android/
+            exit 1
+          fi
+          mkdir -p bin/android
+          cp "build-android/$expected_pack" "bin/android/$expected_pack"
+          (cd bin/android && sha256sum "$expected_pack" > "${expected_pack}.sha256" && cat "${expected_pack}.sha256")
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-levipack
+          path: |
+            bin/android/*.levipack
+            bin/android/*.levipack.sha256
+
   release:
+    needs: [android]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -110,10 +192,18 @@ jobs:
           ' CHANGELOG.md > RELEASE_NOTES.md || { echo "::error file=CHANGELOG.md::CHANGELOG.md has no section for $version"; exit 1; }
           cat RELEASE_NOTES.md
 
+      - name: Download Android mod assets
+        uses: actions/download-artifact@v7
+        with:
+          name: android-levipack
+          path: bin/android
+
       - uses: softprops/action-gh-release@v3
         with:
           files: |
             bedd-windows-x64.zip
             bedd-windows-x64.msi
             bedd-windows-x64-setup.exe
+            bin/android/bedd_android-*-arm64-v8a.levipack
+            bin/android/bedd_android-*-arm64-v8a.levipack.sha256
           body_path: RELEASE_NOTES.md

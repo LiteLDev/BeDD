@@ -106,7 +106,12 @@ BeDD.exe launch --slot 2 --json
 - **客户端与服务端**：`BeDD.exe server init|start|stop s1` 在游戏旁运行装有 BeDD 服务端模块的基岩版专用服务器，
   游戏速度以它为准（[世界模式](https://levimc.org/zh-Hans/BeDD/guide/modes)）。
 - **管理窗口**：不带参数的 `BeDD.exe`（第一次 `launch` 会启动它）是游戏唯一显示的地方；它从不抢焦点。关掉它会关掉里面所有游戏
-  （先确认）；30 秒内没被它接管或失去它的游戏会自行关闭。`BeDD.exe manager status|stop`。
+  （先确认）；30 秒内没被它接管或失去它的游戏会自行关闭。`BeDD.exe manager open|status|stop`。
+- **Android（模拟器与真机）**：`BeDD.exe android` 通过 ADB 和本机 WebSocket 代理以同一套协议驱动 Android 端 Minecraft 基岩版。
+  `android vm setup` 使用纯 C# 自动下载 `platform-tools`、模拟器及带 Google Play 的系统镜像（无需 Android Studio 或 Java）；
+  `android vm create|config|auth|start|stop|remove` 管理 AVD 与正版 Google 账号认证；`android mod install` 自动部署/更新原生
+  ARM64 PreLoader 模组（`android/`）；`android launch --avd <name> --version <ver> --json` 一步完成账号校验、模组同步、
+  LeviLauncher 实例直启与管理窗口预览（模拟器默认离屏 DWM 零拷贝预览，`--headless` 与真机走 GLES 3.0 三 PBO `BDFR` JPEG 推流）。
 - **测试框架**：
 
   ```

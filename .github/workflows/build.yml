@@ -120,3 +120,70 @@ jobs:
           name: ${{ github.event.repository.name }}-${{ github.sha }}-installer-windows-x64
           path: |
             bin/installer/
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Locate Android NDK and Ninja
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          ndk=$(ls -d "$sdk"/ndk/28.* "$sdk"/ndk/27.* 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$ndk" ] || [ ! -f "$ndk/build/cmake/android.toolchain.cmake" ]; then
+            ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          fi
+          if [ -z "$ndk" ] || [ ! -f "$ndk/build/cmake/android.toolchain.cmake" ]; then
+            ndk=$(ls -d "$sdk"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
+          if [ -z "$ndk" ] || [ ! -f "$ndk/build/cmake/android.toolchain.cmake" ]; then
+            sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+            [ -x "$sdkmanager" ] || { echo "::error::Android NDK not found and sdkmanager unavailable"; exit 1; }
+            { yes || true; } | "$sdkmanager" "ndk;27.2.12479018" >/dev/null
+            ndk="$sdk/ndk/27.2.12479018"
+          fi
+          [ -f "$ndk/build/cmake/android.toolchain.cmake" ] || { echo "::error::android.toolchain.cmake not found under $ndk"; exit 1; }
+          echo "ANDROID_NDK_DIR=$ndk" >> "$GITHUB_ENV"
+          echo "Using Android NDK: $ndk"
+          if ! command -v ninja >/dev/null 2>&1; then
+            sudo apt-get update -y
+            sudo apt-get install -y ninja-build
+          fi
+
+      - name: Configure Android native mod
+        shell: bash
+        run: |
+          cmake -S android -B build-android \
+            -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_DIR/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26
+
+      - name: Build Android native mod
+        shell: bash
+        run: |
+          cmake --build build-android \
+            --target bedd_android bedd_android_selftest bedd_android_levipack \
+            -j"$(nproc)"
+
+      - name: Package checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packs=(build-android/bedd_android-*-arm64-v8a.levipack)
+          [ "${#packs[@]}" -eq 1 ] || { echo "::error::Expected 1 .levipack in build-android/, found ${#packs[@]}"; exit 1; }
+          mkdir -p bin/android
+          pack_name=$(basename "${packs[0]}")
+          cp "${packs[0]}" "bin/android/$pack_name"
+          (cd bin/android && sha256sum "$pack_name" > "${pack_name}.sha256" && cat "${pack_name}.sha256")
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ github.event.repository.name }}-${{ github.sha }}-android-arm64-v8a
+          path: |
+            bin/android/*.levipack
+            bin/android/*.levipack.sha256
