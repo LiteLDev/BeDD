@@ -16,10 +16,12 @@ namespace bedd {
 
 namespace {
 
-std::atomic<HWND>  gWindow{nullptr};
-std::atomic<DWORD> gGameThread{0};
-WNDPROC            gOrigProc = nullptr;
-UINT               gInputMsg = 0;
+std::atomic<HWND>    gWindow{nullptr};
+std::atomic<HWND>    gSubclassedWindow{nullptr};
+std::atomic<DWORD>   gGameThread{0};
+std::atomic<WNDPROC> gOrigProc{nullptr};
+std::atomic<bool>    gSubclassActive{false};
+UINT                 gInputMsg = 0;
 // Hiding the window again runs on the game thread: from another thread the style change would
 // wait for the game thread, which may be waiting for that thread.
 UINT gSyncMsg = 0;
@@ -34,7 +36,7 @@ std::mutex                              gRawMutex;
 std::unordered_map<uintptr_t, RAWMOUSE> gRaw;
 uintptr_t                               gNextRaw = 0x7E5D'0000'0000ull;
 
-thread_local bool tSynthetic = false;
+thread_local int tSyntheticDepth = 0;
 
 Stats gStats;
 // Per-message counters for trace mode (index = message id, 0x400 = anything at or above WM_USER).
@@ -56,6 +58,8 @@ bool isClientInput(UINT m) {
         || m == WM_INPUT;
 }
 
+LRESULT CALLBACK subclassProc(HWND h, UINT m, WPARAM w, LPARAM l);
+
 void dispatchOne(HWND h) {
     Event e;
     {
@@ -75,10 +79,20 @@ void dispatchOne(HWND h) {
         lp              = static_cast<LPARAM>(rawHandle);
     }
     if (e.msg) {
-        tSynthetic = true;
-        gStats.synthetic.fetch_add(1, std::memory_order_relaxed);
-        CallWindowProcW(gOrigProc, h, e.msg, e.wp, lp);
-        tSynthetic = false;
+        WNDPROC orig = gOrigProc.load(std::memory_order_acquire);
+        WNDPROC head = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(h, GWLP_WNDPROC));
+        // Dispatch from the head of the WndProc chain so mods that subclassed after BeDD (e.g.
+        // ImGui overlays) observe synthetic messages too; subclassProc passes them through while
+        // tSyntheticDepth > 0.
+        WNDPROC target = (head && head != &subclassProc) ? head : orig;
+        if (target) {
+            struct Guard {
+                Guard() { ++tSyntheticDepth; }
+                ~Guard() { --tSyntheticDepth; }
+            } guard;
+            gStats.synthetic.fetch_add(1, std::memory_order_relaxed);
+            CallWindowProcW(target, h, e.msg, e.wp, lp);
+        }
     }
     if (rawHandle) {
         std::lock_guard lock(gRawMutex);
@@ -94,6 +108,10 @@ void dispatchOne(HWND h) {
 void keepHidden(HWND h);
 
 LRESULT CALLBACK subclassProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    WNDPROC orig = gOrigProc.load(std::memory_order_acquire);
+    if (!gSubclassActive.load(std::memory_order_acquire)) {
+        return orig ? CallWindowProcW(orig, h, m, w, l) : DefWindowProcW(h, m, w, l);
+    }
     if (m == gInputMsg) {
         dispatchOne(h);
         return 0;
@@ -102,38 +120,39 @@ LRESULT CALLBACK subclassProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         keepHidden(h);
         return 0;
     }
+    if (tSyntheticDepth > 0) {
+        return orig ? CallWindowProcW(orig, h, m, w, l) : DefWindowProcW(h, m, w, l);
+    }
     if (options().trace) gMsgCounts[m < 0x400 ? m : 0x400].fetch_add(1, std::memory_order_relaxed);
-    if (!tSynthetic) {
-        switch (m) {
-        case WM_ACTIVATEAPP:
-            if (!w) {
-                gStats.swallowedFocus.fetch_add(1, std::memory_order_relaxed);
-                return 0;
-            }
-            break;
-        case WM_ACTIVATE:
-            if (LOWORD(w) == WA_INACTIVE) {
-                gStats.swallowedFocus.fetch_add(1, std::memory_order_relaxed);
-                return 0;
-            }
-            break;
-        case WM_KILLFOCUS:
-        case WM_CAPTURECHANGED: gStats.swallowedFocus.fetch_add(1, std::memory_order_relaxed); return 0;
-        case WM_NCACTIVATE:
-            // Let Windows draw the inactive caption, but don't tell the game.
-            if (!w) return DefWindowProcW(h, m, w, l);
-            break;
-        default: break;
-        }
-        if (isClientInput(m)) {
-            gStats.swallowedInput.fetch_add(1, std::memory_order_relaxed);
-            // Real raw input still needs DefWindowProc for the system's cleanup.
-            if (m == WM_INPUT) return DefWindowProcW(h, m, w, l);
+    switch (m) {
+    case WM_ACTIVATEAPP:
+        if (!w) {
+            gStats.swallowedFocus.fetch_add(1, std::memory_order_relaxed);
             return 0;
         }
+        break;
+    case WM_ACTIVATE:
+        if (LOWORD(w) == WA_INACTIVE) {
+            gStats.swallowedFocus.fetch_add(1, std::memory_order_relaxed);
+            return 0;
+        }
+        break;
+    case WM_KILLFOCUS:
+    case WM_CAPTURECHANGED: gStats.swallowedFocus.fetch_add(1, std::memory_order_relaxed); return 0;
+    case WM_NCACTIVATE:
+        // Let Windows draw the inactive caption, but don't tell the game.
+        if (!w) return DefWindowProcW(h, m, w, l);
+        break;
+    default: break;
+    }
+    if (isClientInput(m)) {
+        gStats.swallowedInput.fetch_add(1, std::memory_order_relaxed);
+        // Real raw input still needs DefWindowProc for the system's cleanup.
+        if (m == WM_INPUT) return DefWindowProcW(h, m, w, l);
+        return 0;
     }
     gStats.passed.fetch_add(1, std::memory_order_relaxed);
-    return CallWindowProcW(gOrigProc, h, m, w, l);
+    return orig ? CallWindowProcW(orig, h, m, w, l) : DefWindowProcW(h, m, w, l);
 }
 
 DWORD processOf(HWND h) {
@@ -287,10 +306,37 @@ void traceTick() {
 
 void subclass(HWND h) {
     gGameThread = GetWindowThreadProcessId(h, nullptr);
-    gOrigProc   = reinterpret_cast<WNDPROC>(
+    if (gSubclassedWindow.load(std::memory_order_acquire) == h) {
+        gWindow.store(h, std::memory_order_release);
+        gSubclassActive.store(true, std::memory_order_release);
+        RECT c{};
+        GetClientRect(h, &c);
+        log().info(
+            "game window {} [{}] re-activated in existing WndProc chain (client {}x{}, thread {})",
+            static_cast<void*>(h),
+            narrow(classOf(h)),
+            c.right,
+            c.bottom,
+            gGameThread.load()
+        );
+        return;
+    }
+    // Seed gOrigProc before installing subclassProc so a message arriving on the game thread
+    // before SetWindowLongPtrW returns already has a valid next WndProc.
+    auto cur = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(h, GWLP_WNDPROC));
+    if (cur && cur != &subclassProc) gOrigProc.store(cur, std::memory_order_release);
+    SetLastError(0);
+    WNDPROC prev = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrW(h, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&subclassProc))
     );
-    gWindow = h;
+    if (!prev && GetLastError() != 0) {
+        log().warn("failed to subclass game window {} (err={})", static_cast<void*>(h), GetLastError());
+        return;
+    }
+    if (prev && prev != &subclassProc) gOrigProc.store(prev, std::memory_order_release);
+    gSubclassedWindow.store(h, std::memory_order_release);
+    gSubclassActive.store(true, std::memory_order_release);
+    gWindow.store(h, std::memory_order_release);
     RECT c{};
     GetClientRect(h, &c);
     log().info(
@@ -313,7 +359,11 @@ void watch(std::stop_token stop) {
         if (!h || !IsWindow(h)) {
             if (h) {
                 log().warn("game window {} is gone", static_cast<void*>(h));
-                gWindow = nullptr;
+                gWindow       = nullptr;
+                HWND expected = h;
+                if (gSubclassedWindow.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
+                    gOrigProc.store(nullptr, std::memory_order_release);
+                }
             }
             if (HWND found = findGameWindow()) {
                 subclass(found);
@@ -348,7 +398,7 @@ HWND gameWindow() { return gWindow.load(std::memory_order_relaxed); }
 
 bool gameThreadIsCurrent() { return GetCurrentThreadId() == gGameThread.load(std::memory_order_relaxed); }
 
-bool inSyntheticDispatch() { return tSynthetic; }
+bool inSyntheticDispatch() { return tSyntheticDepth > 0; }
 
 Stats& stats() { return gStats; }
 
@@ -466,8 +516,41 @@ void stopWindowWatcher() {
         gWatcher.request_stop();
         gWatcher.join();
     }
-    HWND h = gWindow.exchange(nullptr);
-    if (h && gOrigProc && IsWindow(h)) SetWindowLongPtrW(h, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(gOrigProc));
+    gSubclassActive.store(false, std::memory_order_release);
+    HWND    h      = gWindow.exchange(nullptr);
+    HWND    sub    = gSubclassedWindow.load(std::memory_order_acquire);
+    HWND    target = h ? h : sub;
+    WNDPROC orig   = gOrigProc.load(std::memory_order_acquire);
+    if (!target) return;
+    if (!IsWindow(target)) {
+        gSubclassedWindow.store(nullptr, std::memory_order_release);
+        gOrigProc.store(nullptr, std::memory_order_release);
+        return;
+    }
+    auto cur = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(target, GWLP_WNDPROC));
+    if (orig && cur == &subclassProc) {
+        SetLastError(0);
+        if (SetWindowLongPtrW(target, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig)) != 0 || GetLastError() == 0) {
+            gSubclassedWindow.store(nullptr, std::memory_order_release);
+            gOrigProc.store(nullptr, std::memory_order_release);
+            return;
+        }
+    }
+    // Another mod sits at the head of target's WndProc chain (or restoring failed), so
+    // subclassProc must stay in the chain in pass-through mode; pin our module so FreeLibrary
+    // cannot unmap subclassProc while target still references it.
+    gSubclassedWindow.store(target, std::memory_order_release);
+    HMODULE pinned = nullptr;
+    GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        reinterpret_cast<LPCWSTR>(&subclassProc),
+        &pinned
+    );
+    log().warn(
+        "game window {} WndProc was subclassed by another mod; leaving chain intact in pass-through mode (module "
+        "pinned)",
+        static_cast<void*>(target)
+    );
 }
 
 } // namespace bedd
