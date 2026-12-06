@@ -259,35 +259,59 @@ public sealed class LauncherTests : IDisposable
             }
         }
     }
+}
 
-    private static readonly object StdHandleGate = new();
+[CollectionDefinition("ProcessStdHandles", DisableParallelization = true)]
+public sealed class ProcessStdHandlesCollection;
+
+[Collection("ProcessStdHandles")]
+public sealed class LauncherStdioTests : IDisposable
+{
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "bedd-tests-" + Guid.NewGuid().ToString("N"));
+
+    public LauncherStdioTests() => Directory.CreateDirectory(_dir);
+
+    public void Dispose()
+    {
+        try
+        {
+            Directory.Delete(_dir, recursive: true);
+        }
+        catch (IOException)
+        {
+        }
+    }
 
     [Fact]
     public void StartIsolatesStdioWhileKeepingInheritedLock()
     {
-        var held = SignalingLock.TryAcquire(false, _dir)!;
+        using var held = SignalingLock.TryAcquire(false, _dir)!;
         using var outPipe = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
         using var errPipe = new AnonymousPipeServerStream(PipeDirection.In, HandleInheritability.Inheritable);
 
         int pid;
         SafeProcessHandle process;
-        lock (StdHandleGate)
+        HANDLE origOut = PInvoke.GetStdHandle(STD_HANDLE.STD_OUTPUT_HANDLE);
+        HANDLE origErr = PInvoke.GetStdHandle(STD_HANDLE.STD_ERROR_HANDLE);
+        bool outSwapped = false;
+        bool errSwapped = false;
+        try
         {
-            HANDLE origOut = PInvoke.GetStdHandle(STD_HANDLE.STD_OUTPUT_HANDLE);
-            HANDLE origErr = PInvoke.GetStdHandle(STD_HANDLE.STD_ERROR_HANDLE);
             Assert.True(PInvoke.SetStdHandle(STD_HANDLE.STD_OUTPUT_HANDLE, new HANDLE(outPipe.ClientSafePipeHandle.DangerousGetHandle())));
+            outSwapped = true;
             Assert.True(PInvoke.SetStdHandle(STD_HANDLE.STD_ERROR_HANDLE, new HANDLE(errPipe.ClientSafePipeHandle.DangerousGetHandle())));
-            try
-            {
-                string ping = Path.Combine(Environment.SystemDirectory, "PING.EXE");
-                (pid, process) = Launcher.Start(ping, "-n 10 127.0.0.1", _dir,
-                    new Dictionary<string, string> { ["BEDD_LABEL"] = "test" }, [held.Handle], detached: false);
-            }
-            finally
-            {
-                PInvoke.SetStdHandle(STD_HANDLE.STD_OUTPUT_HANDLE, origOut);
+            errSwapped = true;
+
+            string ping = Path.Combine(Environment.SystemDirectory, "PING.EXE");
+            (pid, process) = Launcher.Start(ping, "-n 10 127.0.0.1", _dir,
+                new Dictionary<string, string> { ["BEDD_LABEL"] = "test" }, [held.Handle], detached: false);
+        }
+        finally
+        {
+            if (errSwapped)
                 PInvoke.SetStdHandle(STD_HANDLE.STD_ERROR_HANDLE, origErr);
-            }
+            if (outSwapped)
+                PInvoke.SetStdHandle(STD_HANDLE.STD_OUTPUT_HANDLE, origOut);
         }
 
         using (process)
@@ -318,7 +342,6 @@ public sealed class LauncherTests : IDisposable
             }
             finally
             {
-                held.Dispose();
                 Assert.True(Launcher.Kill(pid, TimeSpan.FromSeconds(10), runDir: _dir));
             }
         }
