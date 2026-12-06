@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-06
+
 ### Added
 
 - **Multi-version support for Minecraft Bedrock 1.26.10–1.26.60**:
@@ -216,7 +218,8 @@ The entries below that name PowerShell scripts or pipes describe changes made be
 - `Start-HeadlessGame.ps1` (start an instance without activating it) and `clone-instance.ps1` (cheap clone instances for parallel games).
 - Trace mode: message, API-hook and GameInput statistics, and every input event that reaches the game, marked synthetic or real.
 
-[Unreleased]: https://github.com/LiteLDev/BeDD/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/LiteLDev/BeDD/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/LiteLDev/BeDD/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/LiteLDev/BeDD/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/LiteLDev/BeDD/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/LiteLDev/BeDD/compare/v0.2.0...v0.3.0
