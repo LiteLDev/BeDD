@@ -34,12 +34,16 @@ administrator rights, into `%LOCALAPPDATA%\Programs\BeDD`, `BeDD.exe` on `PATH`,
 | `BeDD/BeDD.exe` | the app: manager window and command line |
 | `BeDD/mod/BeDD/` | the default (`1.26.60`) client module `BeDD.exe` puts into a game for a run |
 | `BeDD/mod/BeDD-server/` | the default (`1.26.60`) module for a Bedrock Dedicated Server (client and server mode) |
-| `BeDD/mod/versions/<game>/` | optional per-version client/server modules (not bundled in prebuilt releases; build from source for `1.26.10`–`1.26.51`) |
 | `BeDD/spec/` | `bedd.asyncapi.yaml`, the WebSocket protocol |
 
-Supports Minecraft Bedrock **1.26.10** through **1.26.60** (GDK; prebuilt release installers and zips ship the default **1.26.60** module with LeviLamina **26.60.x**), installed as instances of
-[LeviLauncher](https://github.com/LiteLDev/LeviLauncher) **1.1 or newer**. Additional lines (**1.26.10**–**1.26.51**) can be built from source (e.g. `xmake f -y --mc_version=26.40 && xmake -y`) into `mod/versions/<game>/` (or used from a checkout's `bin/versions/<game>/`); pass `--mc-version <ver>` (e.g. `1.26.40` or `26.40`) to `launch`, `instance clone`, `instance list --bases`, or `server init` to target a specific version line. Not a lip package, not on LeviMC Mods;
-only the test PC needs it.
+For Android, `bedd_android-<version>-arm64-v8a.levipack` (with its `.sha256` checksum) is the native ARM64
+PreLoader module for Android LeviLauncher, downloaded automatically by `BeDD.exe android mod install --download`.
+
+Supports Minecraft Bedrock **1.26.10**–**1.26.60** (GDK) as [LeviLauncher](https://github.com/LiteLDev/LeviLauncher)
+**1.1 or newer** instances. Prebuilt Windows releases ship the default **1.26.60** (LeviLamina **26.60.x**) module;
+**1.26.10**–**1.26.51** can be built from source (`xmake f -y --mc_version=26.40 && xmake -y`) into
+`mod/versions/<game>/` or `bin/versions/<game>/` and targeted with `--mc-version <ver>`. Not a lip package, not on
+LeviMC Mods; only the test PC needs it.
 
 `BeDD.exe` only reads your LeviLauncher instance (`LeviLauncher.exe instance list --json`; set `BEDD_LEVILAUNCHER`
 when it is elsewhere) and never writes into it. Every game, slot 1 included, runs in a clone
@@ -116,14 +120,12 @@ non-zero with a hint on failure. `BeDD.exe ps` lists running games (`--json`: wi
 - **Manager window**: `BeDD.exe` without arguments (the first `launch` starts it) is the only place games show up;
   it never takes the focus. Closing it closes every game in it (it asks first); a game it does not attach within
   30 s, or loses, closes itself. `BeDD.exe manager open|status|stop`.
-- **Android (VM and physical devices)**: `BeDD.exe android` drives Minecraft Bedrock on Android emulators and
-  physical devices over ADB and a local WebSocket proxy with the same protocol. `android vm setup` downloads
-  `platform-tools`, the emulator, and a Google Play system image in pure C# (no Android Studio or Java needed);
-  `android vm create|config|auth|start|stop|remove` manages AVDs and Google Play sign-in; `android mod install`
-  deploys or updates the native ARM64 PreLoader mod (`android/`); and
-  `android launch --avd <name> --version <ver> --json` checks Google sign-in, syncs the mod, launches the
-  LeviLauncher instance directly, and opens it in the manager window (zero-copy DWM thumbnail by default for VMs,
-  or GLES 3.0 PBO `BDFR` JPEG stream for `--headless` VMs and physical devices).
+- **Android (VM and physical devices)**: `BeDD.exe android` drives emulators and devices over ADB with the same
+  WebSocket protocol: `android devices`, `android attach`, `android vm setup|list|create|config|auth|start|stop|remove`
+  (pure-C# SDK, emulator, and Play Store image setup; no Android Studio or Java), `android mod install [--download]`
+  (local build or GitHub Releases), and `android launch --avd <name> --version <ver> --json` (checks Google sign-in,
+  syncs the mod, launches LeviLauncher directly, and previews in the manager via DWM thumbnail or GLES 3.0 triple-PBO
+  `BDFR` JPEG stream for `--headless` VMs and physical devices).
 - **Harness**:
 
   ```

@@ -61,7 +61,7 @@ a Bedrock Dedicated Server) and the app `BeDD.exe` (C# in `app/`), which sets up
 App: `app/BeDD.slnx` = `app/BeDD/BeDD.csproj` (.NET 10, `WinExe`, NativeAOT, Win32 via CsWin32 and
 `app/BeDD/NativeMethods.txt`) + `app/BeDD.Tests` (xunit v3). `Program.cs` opens the manager window without
 arguments, else runs the command line attached to the parent console. `app/BeDD/Cli/`: `Dispatcher`, `Registry`,
-`Help`, `Ctx` (output), one file per command or small group (including `AndroidCommands.cs` for `BeDD.exe android`).
+`Help`, `Ctx` (output), one file per command or small group (including `Android*Commands.cs` for `BeDD.exe android`).
 `app/BeDD/Core/`: shared by commands and window (`Paths`, `Discovery`, `Instances`, the WebSocket client, launching,
 mod install, servers, `BuildInfo`), plus the Android subsystem (`AdbClient`, `AndroidSdkInstaller`, `AndroidVmManager`,
 `AndroidGoogleAuth`, `AndroidModDeploy`, `AndroidProxyServer`, `AndroidEmulatorWindow`).
@@ -152,9 +152,6 @@ cmake --build build-android --target bedd_android bedd_android_selftest bedd_and
   `libpreloader.so`), and `bedd_android_levipack` (`bedd_android-<version>-arm64-v8a.levipack` packaging
   `bedd_android/manifest.json` + `bedd_android/libbedd_android.so`).
 - `android/manifest.json` carries its own semver version independently of `app/BeDD/BeDD.csproj`.
-- Android C# code lives in `app/BeDD/Cli/AndroidCommands.cs`, `app/BeDD/Core/AdbClient.cs`,
-  `AndroidSdkInstaller.cs`, `AndroidVmManager.cs`, `AndroidGoogleAuth.cs`, `AndroidModDeploy.cs`,
-  `AndroidProxyServer.cs`, `AndroidEmulatorWindow.cs`, and `app/BeDD/Gui/WicImageDecoder.cs`.
 
 ### Testing
 
@@ -204,7 +201,7 @@ cmake --build build-android --target bedd_android bedd_android_selftest bedd_and
   identical.
 - CLI (`app/BeDD/Cli/Command.cs` has the details), after LeviLauncher's:
   - `BeDD.exe <noun> <verb> [arguments] [flags]`, or one word (`launch`, `dev`, `version`; `ps`/`stop` alias
-    `process list|stop`). Nouns: `instance`, `mod`, `world`, `server`, `manager`, `process`.
+    `process list|stop`). Nouns: `instance`, `mod`, `world`, `server`, `manager`, `process`, `android`.
   - Each command registers itself from a `[ModuleInitializer]` in its own file and touches no other file.
   - stdout carries only the result. `--json`: one document (array for lists, else object; camelCase, RFC 3339
     times, sizes in bytes). `-q`: identifiers only. Notices, warnings, `-v` go to stderr.

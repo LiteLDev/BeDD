@@ -31,12 +31,16 @@ Be.D.D.（Bedrock Deep Dive，得名自《绝区零》的 H.D.D.）让 [LeviLami
 | `BeDD/BeDD.exe` | 应用本身：管理窗口和命令行 |
 | `BeDD/mod/BeDD/` | `BeDD.exe` 每次运行时放进游戏的默认（`1.26.60`）客户端模块 |
 | `BeDD/mod/BeDD-server/` | 基岩版专用服务器用的默认（`1.26.60`）模块（客户端与服务端模式） |
-| `BeDD/mod/versions/<game>/` | 可选的按版本线存放的客户端/服务端模块（预编译发行版未内置；`1.26.10`–`1.26.51` 可从源码构建后放入） |
 | `BeDD/spec/` | `bedd.asyncapi.yaml`，WebSocket 协议 |
 
-支持 Minecraft 基岩版 **1.26.10** 至 **1.26.60**（GDK；预编译安装包与压缩包默认内置 **1.26.60** 模块，对应 LeviLamina **26.60.x**），装成
-[LeviLauncher](https://github.com/LiteLDev/LeviLauncher) **1.1 或更新版本**的实例。其他版本线（**1.26.10**–**1.26.51**）可从源码构建对应模块（如 `xmake f -y --mc_version=26.40 && xmake -y`）并放入 `mod/versions/<game>/`（或在源码目录中使用 `bin/versions/<game>/`），再向 `launch`、`instance clone`、`instance list --bases` 或 `server init` 传入 `--mc-version <ver>`（如 `1.26.40` 或 `26.40`）指定目标版本线。不是 lip 包，不在 LeviMC 模组上架；
-只有测试机需要它。
+Android 端另行发布 `bedd_android-<version>-arm64-v8a.levipack`（附 `.sha256` 校验文件），即 Android
+LeviLauncher 的原生 ARM64 PreLoader 模块，可通过 `BeDD.exe android mod install --download` 自动下载。
+
+支持 Minecraft 基岩版 **1.26.10**–**1.26.60**（GDK），装成
+[LeviLauncher](https://github.com/LiteLDev/LeviLauncher) **1.1 或更新版本**的实例。预编译 Windows 发行版内置默认
+**1.26.60**（LeviLamina **26.60.x**）模块；**1.26.10**–**1.26.51** 可从源码构建
+（`xmake f -y --mc_version=26.40 && xmake -y`）到 `mod/versions/<game>/` 或 `bin/versions/<game>/`，并通过
+`--mc-version <ver>` 指定。不是 lip 包，不在 LeviMC 模组上架；只有测试机需要它。
 
 `BeDD.exe` 只读取你的 LeviLauncher 实例（`LeviLauncher.exe instance list --json`；LeviLauncher 在别处时设
 `BEDD_LEVILAUNCHER`），从不往里写。每个游戏（包括 1 号槽位）都在克隆
@@ -107,11 +111,12 @@ BeDD.exe launch --slot 2 --json
   游戏速度以它为准（[世界模式](https://levimc.org/zh-Hans/BeDD/guide/modes)）。
 - **管理窗口**：不带参数的 `BeDD.exe`（第一次 `launch` 会启动它）是游戏唯一显示的地方；它从不抢焦点。关掉它会关掉里面所有游戏
   （先确认）；30 秒内没被它接管或失去它的游戏会自行关闭。`BeDD.exe manager open|status|stop`。
-- **Android（模拟器与真机）**：`BeDD.exe android` 通过 ADB 和本机 WebSocket 代理以同一套协议驱动 Android 端 Minecraft 基岩版。
-  `android vm setup` 使用纯 C# 自动下载 `platform-tools`、模拟器及带 Google Play 的系统镜像（无需 Android Studio 或 Java）；
-  `android vm create|config|auth|start|stop|remove` 管理 AVD 与正版 Google 账号认证；`android mod install` 自动部署/更新原生
-  ARM64 PreLoader 模组（`android/`）；`android launch --avd <name> --version <ver> --json` 一步完成账号校验、模组同步、
-  LeviLauncher 实例直启与管理窗口预览（模拟器默认离屏 DWM 零拷贝预览，`--headless` 与真机走 GLES 3.0 三 PBO `BDFR` JPEG 推流）。
+- **Android（模拟器与真机）**：`BeDD.exe android` 通过 ADB 以同一套 WebSocket 协议驱动模拟器和真机：
+  `android devices`、`android attach`、`android vm setup|list|create|config|auth|start|stop|remove`
+  （纯 C# 下载 SDK、模拟器与 Play Store 镜像，无需 Android Studio 或 Java）、`android mod install [--download]`
+  （本地构建或 GitHub Releases），以及 `android launch --avd <name> --version <ver> --json`
+  （校验 Google 登录、同步模组、直启 LeviLauncher 实例，并在管理窗口以 DWM 缩略图或面向 `--headless`
+  模拟器与真机的 GLES 3.0 三 PBO `BDFR` JPEG 推流预览）。
 - **测试框架**：
 
   ```
