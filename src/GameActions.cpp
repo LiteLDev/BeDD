@@ -19,6 +19,7 @@
 // RayTracingViewDistance), not saved to options.txt, and calls ClientInstance::updateChunkRadius, so
 // the client sends request_chunk_radius itself.
 #include "BeDD.h"
+#include "VersionCompat.h"
 
 #include <algorithm>
 #include <array>
@@ -37,13 +38,19 @@
 
 #include "mc/client/game/ClientInputCallbacks.h"
 #include "mc/client/game/ClientInstance.h"
+#if BEDD_MC_AT_LEAST(26, 32)
 #include "mc/client/options/IOptionRegistry.h"
+#elif BEDD_MC_BEFORE(26, 20)
+#include "mc/client/options/IOptions.h"
+#endif
 #include "mc/client/player/LocalPlayer.h"
+#if BEDD_MC_AT_LEAST(26, 51)
 #include "mc/options/option_types/IntOption.h"
 #include "mc/options/option_types/OptionID.h"
 #include "mc/options/option_types/OptionType.h"
-#include "mc/world/actor/ActorSwingSource.h"
 #include "mc/world/item/HandSlot.h"
+#endif
+#include "mc/world/actor/ActorSwingSource.h"
 #include "mc/world/level/BlockSource.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/block/Block.h"
@@ -68,6 +75,7 @@ constexpr std::array<ButtonDef, 3> kButtons{
 
 constexpr std::array<char const*, 6> kActions{"drop", "dropAll", "inventory", "perspective", "pause", "swing"};
 
+#if BEDD_MC_AT_LEAST(26, 51)
 // The "Render Distance" options, one per renderer; the client uses the one of its graphics mode.
 constexpr std::array<OptionID, 3> kViewDistanceOptions{OptionID::ViewDistance, OptionID::DeferredViewDistance, OptionID::RayTracingViewDistance};
 
@@ -77,9 +85,17 @@ IntOption* intOption(ClientInstance& client, OptionID id) {
     if (!opt || !*opt || !(*opt)->mImpl.get() || (*opt)->mImpl->mOptionType != OptionType::Int) return nullptr;
     return static_cast<IntOption*>(*opt);
 }
+#endif
 
 // {renderDistance}: the chunks the client uses now.
-json renderDistance(ClientInstance& client) { return {{"renderDistance", client.getOptions().getViewDistanceChunks()}}; }
+json renderDistance(ClientInstance& client) {
+#if BEDD_MC_AT_LEAST(26, 32) || BEDD_MC_BEFORE(26, 20)
+    return {{"renderDistance", client.getOptions().getViewDistanceChunks()}};
+#else
+    (void)client;
+    return json::object();
+#endif
+}
 
 struct Held {
     bool        down        = false;
@@ -174,7 +190,11 @@ bool targetChanged(Held const& h, LocalPlayer& player) {
     HitResult const& hit = player.getLevel().getHitResult();
     if (hit.mType != HitResultType::Tile || hit.mBlock.x != h.pos.x || hit.mBlock.y != h.pos.y || hit.mBlock.z != h.pos.z)
         return true;
+#if BEDD_MC_AT_LEAST(26, 40)
     Block const& now = player.getDimensionBlockSourceConst().getBlock(h.pos);
+#else
+    Block const& now = player.getDimensionBlockSource().getBlock(h.pos);
+#endif
     return &now != h.block || now.isAir();
 }
 
@@ -201,10 +221,15 @@ json apply(Command& c, ClientInstance& client, LocalPlayer& player) {
     } else if (c.op == "action") {
         std::string name = c.req["name"].get<std::string>();
         if (name == "swing") { // no key: it works with a screen open too
+#if BEDD_MC_AT_LEAST(26, 51)
             bool off = c.req.value("hand", "main") == "off";
             player.swing(ActorSwingSource::None, off ? HandSlot::Offhand : HandSlot::Mainhand);
-            r["name"] = name;
             r["hand"] = off ? "off" : "main";
+#else
+            player.swing(ActorSwingSource::None);
+            r["hand"] = "main";
+#endif
+            r["name"] = name;
             return r;
         }
         // (Escape would close a screen instead of pausing, so pause waits for the world too)
@@ -216,6 +241,7 @@ json apply(Command& c, ClientInstance& client, LocalPlayer& player) {
         else if (name == "pause") pressKeys({VK_ESCAPE});
         r["name"] = name;
     } else if (c.op == "settings") {
+#if BEDD_MC_AT_LEAST(26, 51)
         int  want = c.req["renderDistance"].get<int>();
         bool any  = false;
         for (OptionID id : kViewDistanceOptions) {
@@ -229,6 +255,9 @@ json apply(Command& c, ClientInstance& client, LocalPlayer& player) {
         gRenderDistance = renderDistance(client);
         r.update(gRenderDistance);
         r["requested"] = want;
+#else
+        return fail("unavailable", "setting renderDistance requires Minecraft 1.26.51 or newer");
+#endif
     } else { // button
         size_t      b      = buttonIndex(c.req["button"].get<std::string>());
         std::string action = c.req["action"].get<std::string>(); // down or click (up never queues)
@@ -245,7 +274,11 @@ json apply(Command& c, ClientInstance& client, LocalPlayer& player) {
             if (hit.mType != HitResultType::Tile) return fail("refused", "releaseOn blockChange: no block is targeted");
             next.onBlockChange = true;
             next.pos           = hit.mBlock;
+#if BEDD_MC_AT_LEAST(26, 40)
             next.block         = &player.getDimensionBlockSourceConst().getBlock(hit.mBlock);
+#else
+            next.block         = &player.getDimensionBlockSource().getBlock(hit.mBlock);
+#endif
             r["block"]         = {
                 {"x", hit.mBlock.x},
                 {"y", hit.mBlock.y},

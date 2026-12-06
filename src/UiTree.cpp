@@ -3,6 +3,7 @@
 // timeout). This file holds that job queue and the node fields every reply uses; UiView.cpp builds
 // the replies, UiActions.cpp acts on refs.
 #include "UiTree.h"
+#include "VersionCompat.h"
 
 #include "BeDD.h"
 
@@ -190,11 +191,19 @@ void drainJobs() {
 } // namespace ui
 
 // Outside the anonymous namespace: the macro's static members would be unused there.
+#if BEDD_MC_AT_LEAST(26, 60)
 LL_TYPE_INSTANCE_HOOK(UiFrameHook, ll::memory::HookPriority::Normal, ClientInstance, &ClientInstance::$update, bool, bool isInitFinished, bool allowGameUpdate) {
     bool r = origin(isInitFinished, allowGameUpdate);
     if (isInitFinished) ui::drainJobs();
     return r;
 }
+#else
+LL_TYPE_INSTANCE_HOOK(UiFrameHook, ll::memory::HookPriority::Normal, ClientInstance, &ClientInstance::$update, bool, bool isInitFinished) {
+    bool r = origin(isInitFinished);
+    if (isInitFinished) ui::drainJobs();
+    return r;
+}
+#endif
 
 void startUi() {
     if (!options().ui || ui::gHooked) return;

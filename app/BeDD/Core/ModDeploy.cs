@@ -29,23 +29,66 @@ public static class ModDeploy
     public static string ModDir(InstanceInfo i) => Path.Combine(i.ModsDir, ModName);
     public static string ConfigPath(InstanceInfo i) => Path.Combine(ModDir(i), "config", "config.json");
 
-    // Where the mod's files come from: from, else BEDD_MOD_DIR, else mod\BeDD next to BeDD.exe (a
-    // release), else the nearest bin\BeDD up from the current folder (a development checkout).
-    public static string FindSource(string? from, string? cwd = null, string? appDir = null)
+    // Where the mod's files come from: from, else BEDD_MOD_DIR, else mod\[versions\<line>\]BeDD next to
+    // BeDD.exe (a release), else the nearest bin\[versions\<line>\]BeDD up from the current folder (a
+    // development checkout).
+    public static string FindSource(string? from, string? cwd = null, string? appDir = null, string? gameVersion = null)
     {
         if (!string.IsNullOrWhiteSpace(from))
             return Checked(Path.GetFullPath(from), "--from");
+        string? line = BuildInfo.GameLine(gameVersion);
+        bool allowDefaultFallback = line is null || string.Equals(line, BuildInfo.GameVersion, StringComparison.Ordinal);
         var env = Environment.GetEnvironmentVariable("BEDD_MOD_DIR");
         if (!string.IsNullOrWhiteSpace(env))
-            return Checked(Path.GetFullPath(env.Trim()), "BEDD_MOD_DIR");
-        string release = Path.Combine(appDir ?? AppContext.BaseDirectory, "mod", ModName);
-        if (File.Exists(Path.Combine(release, "BeDD.dll")))
-            return release;
+        {
+            string envRoot = Path.GetFullPath(env.Trim());
+            if (line is not null)
+            {
+                foreach (var dir in new[] { Path.Combine(envRoot, "versions", line, ModName), Path.Combine(envRoot, line, ModName) })
+                {
+                    if (File.Exists(Path.Combine(dir, "BeDD.dll")))
+                        return Checked(dir, "BEDD_MOD_DIR");
+                }
+            }
+            return Checked(envRoot, "BEDD_MOD_DIR");
+        }
+        string baseApp = appDir ?? AppContext.BaseDirectory;
+        if (line is not null)
+        {
+            string versionedRelease = Path.Combine(baseApp, "mod", "versions", line, ModName);
+            if (File.Exists(Path.Combine(versionedRelease, "BeDD.dll")))
+                return versionedRelease;
+        }
+        if (allowDefaultFallback)
+        {
+            string release = Path.Combine(baseApp, "mod", ModName);
+            if (File.Exists(Path.Combine(release, "BeDD.dll")))
+                return release;
+        }
         for (var d = new DirectoryInfo(cwd ?? Environment.CurrentDirectory); d is not null; d = d.Parent)
         {
-            string dev = Path.Combine(d.FullName, "bin", ModName);
-            if (File.Exists(Path.Combine(dev, "BeDD.dll")))
-                return dev;
+            if (line is not null)
+            {
+                string versionedDev = Path.Combine(d.FullName, "bin", "versions", line, ModName);
+                if (File.Exists(Path.Combine(versionedDev, "BeDD.dll")))
+                    return versionedDev;
+            }
+            if (allowDefaultFallback)
+            {
+                string dev = Path.Combine(d.FullName, "bin", ModName);
+                if (File.Exists(Path.Combine(dev, "BeDD.dll")))
+                    return dev;
+            }
+        }
+        if (line is not null)
+        {
+            string xmakeMc = line.StartsWith("1.", StringComparison.Ordinal) ? line[2..] : line;
+            string locations = allowDefaultFallback
+                ? $"mod\\versions\\{line}\\{ModName}, mod\\{ModName}, bin\\versions\\{line}\\{ModName} or bin\\{ModName}"
+                : $"mod\\versions\\{line}\\{ModName} or bin\\versions\\{line}\\{ModName}";
+            throw CliError.NotFound("ERR_MOD_SOURCE",
+                $"found no build of the BeDD mod for Minecraft {line} ({locations})",
+                $"xmake f -y --mc_version={xmakeMc} && xmake -y, or {Dispatcher.ProgramName} mod install <instance> --from <folder with BeDD.dll>");
         }
         throw CliError.NotFound("ERR_MOD_SOURCE", "found no build of the BeDD mod (mod\\BeDD next to BeDD.exe, or bin\\BeDD of a checkout)",
             $"{Dispatcher.ProgramName} mod install <instance> --from <folder with BeDD.dll>");
@@ -105,9 +148,9 @@ public static class ModDeploy
     private static readonly string[] ModFiles = ["BeDD.dll", "BeDD.pdb", "manifest.json"];
 
     // What EnsureCurrent did: "installed", "updated", "current", "running" (left alone, its game
-    // runs), "no-source" (no build of the mod to compare with) or "pinned-missing" (the folder of
-    // the PinFile has no build any more: left alone; From is that folder).
-    public sealed record EnsureResult(string Action, string? From, string? To);
+    // runs), "no-source" (no build of the mod to compare with; Error holds the FindSource CliError)
+    // or "pinned-missing" (the folder of the PinFile has no build any more: left alone; From is that folder).
+    public sealed record EnsureResult(string Action, string? From, string? To, CliError? Error = null);
 
     // Keeps the mod of a BeDD clone the build that comes with this BeDD.exe, so a clone made before
     // BeDD was upgraded does not run the old mod: installs it when missing (with the mod's default
@@ -128,11 +171,11 @@ public static class ModDeploy
         {
             try
             {
-                source = FindSource(null, cwd, appDir);
+                source = FindSource(null, cwd, appDir, i.GameVersion);
             }
-            catch (CliError)
+            catch (CliError e)
             {
-                return new EnsureResult("no-source", null, null);
+                return new EnsureResult("no-source", null, null, e);
             }
         }
         string? to = Cloner.ModVersion(source);

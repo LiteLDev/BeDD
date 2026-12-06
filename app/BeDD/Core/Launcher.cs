@@ -223,8 +223,10 @@ public static class Launcher
 
     // Starts exe without activating it, in workDir, outside the caller's job when the job allows it.
     // env adds to (or replaces in) this process's environment for the child only. inherit: the
-    // handles the child gets (made inheritable for the call; nothing else is inherited). detached:
-    // no console, own process group (for the manager window).
+    // handles the child gets via PROC_THREAD_ATTRIBUTE_HANDLE_LIST (made inheritable for the call).
+    // STARTF_USESTDHANDLES with null std handles plus CREATE_NO_WINDOW (or DETACHED_PROCESS when
+    // detached) and CREATE_NEW_PROCESS_GROUP keep CreateProcessW from implicitly duplicating the
+    // caller's console or redirected stdin/stdout/stderr pipes into the child.
     public static unsafe (int Pid, SafeProcessHandle Process) Start(string exe, string? arguments, string workDir,
         IReadOnlyDictionary<string, string>? env, IReadOnlyList<SafeHandle> inherit, bool detached)
     {
@@ -232,13 +234,13 @@ public static class Launcher
         char[] cmd = (commandLine + "\0").ToCharArray();
         char[]? envBlock = env is null ? null : EnvironmentBlock(env);
 
-        var flags = PROCESS_CREATION_FLAGS.CREATE_UNICODE_ENVIRONMENT;
-        if (detached)
-            flags |= PROCESS_CREATION_FLAGS.DETACHED_PROCESS | PROCESS_CREATION_FLAGS.CREATE_NEW_PROCESS_GROUP;
+        var flags = PROCESS_CREATION_FLAGS.CREATE_UNICODE_ENVIRONMENT
+            | PROCESS_CREATION_FLAGS.CREATE_NEW_PROCESS_GROUP
+            | (detached ? PROCESS_CREATION_FLAGS.DETACHED_PROCESS : PROCESS_CREATION_FLAGS.CREATE_NO_WINDOW);
 
         var si = new STARTUPINFOEXW();
         si.StartupInfo.cb = (uint)sizeof(STARTUPINFOW);
-        si.StartupInfo.dwFlags = STARTUPINFOW_FLAGS.STARTF_USESHOWWINDOW;
+        si.StartupInfo.dwFlags = STARTUPINFOW_FLAGS.STARTF_USESHOWWINDOW | STARTUPINFOW_FLAGS.STARTF_USESTDHANDLES;
         si.StartupInfo.wShowWindow = SwShowNoActivate;
 
         void* attrs = null;

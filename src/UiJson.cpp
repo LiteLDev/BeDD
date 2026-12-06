@@ -19,10 +19,12 @@
 // Every read is under SEH: an unexpected layout makes the walk fail (code "unsupported"), it never
 // takes the game down. Nothing from the game outlives the walk: the result is plain data.
 #include "UiTree.h"
+#include "VersionCompat.h"
 
 #include "BeDD.h"
 
 #include <algorithm>
+#include <cstring>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -31,6 +33,8 @@
 #include "ll/api/service/TargetedBedrock.h"
 
 #include "mc/client/game/ClientInstance.h"
+#include "mc/client/game/IClientInstance.h"
+#include "mc/client/gui/SceneType.h"
 #include "mc/client/gui/controls/ButtonComponent.h"
 #include "mc/client/gui/controls/SliderComponent.h"
 #include "mc/client/gui/controls/ScrollViewComponent.h"
@@ -67,8 +71,9 @@ char const* kindName(Kind k) {
     }
 }
 
-// vtable pointer -> component type, learned (client thread only).
-std::unordered_map<void const*, Kind> gKinds;
+// vtable pointer -> component type / scene kind, learned (client thread only).
+std::unordered_map<void const*, Kind>        gKinds;
+std::unordered_map<void const*, char const*> gSceneKinds;
 
 struct Probe {
     unsigned    slot;
@@ -108,15 +113,46 @@ void const* gameCode(void const* p) {
     return p;
 }
 
+#if BEDD_MC_BEFORE(26, 20)
+// LeviLamina 26.10 lacks ll::memory::getVtableIndex; decode the MSVC x64 vcall thunk directly.
+template <class T>
+std::optional<uint32_t> vtableIndexOf(T virt) noexcept {
+    if constexpr (sizeof(T) != sizeof(void*)) return std::nullopt;
+    auto* p = static_cast<uint8_t const*>(ll::memory::toFuncPtr(virt));
+    for (int i = 0; i < 4 && p && p[0] == 0xE9; ++i) {
+        int32_t rel = 0;
+        std::memcpy(&rel, p + 1, sizeof(rel));
+        p += 5 + rel;
+    }
+    if (!p || p[0] != 0x48 || p[1] != 0x8B || p[2] != 0x01) return std::nullopt; // mov rax, [rcx]
+    if (p[3] == 0xFF && p[4] == 0x20) return 0;                                   // jmp [rax]
+    if (p[3] == 0xFF && p[4] == 0x60) {                                           // jmp [rax+disp8]
+        int8_t disp = static_cast<int8_t>(p[5]);
+        return (disp >= 0 && (disp % 8) == 0) ? std::optional<uint32_t>(static_cast<uint32_t>(disp / 8)) : std::nullopt;
+    }
+    if (p[3] == 0xFF && p[4] == 0xA0) {                                           // jmp [rax+disp32]
+        int32_t disp = 0;
+        std::memcpy(&disp, p + 5, sizeof(disp));
+        return (disp >= 0 && (disp % 8) == 0) ? std::optional<uint32_t>(static_cast<uint32_t>(disp / 8)) : std::nullopt;
+    }
+    return std::nullopt;
+}
+#else
+template <class T>
+auto vtableIndexOf(T virt) noexcept {
+    return ll::memory::getVtableIndex(virt);
+}
+#endif
+
 template <class V, class I>
 void addProbe(std::vector<Probe>& to, V virt, I impl) {
-    if (auto slot = ll::memory::getVtableIndex(virt)) to.push_back({*slot, gameCode(ll::memory::toFuncPtr(impl))});
+    if (auto slot = vtableIndexOf(virt)) to.push_back({*slot, gameCode(ll::memory::toFuncPtr(impl))});
 }
 
 Probes const& probes() {
     static Probes const p = [] {
         Probes r;
-        r.textRender     = ll::memory::getVtableIndex(&TextComponent::render);
+        r.textRender     = vtableIndexOf(&TextComponent::render);
         r.textRenderImpl = gameCode(ll::memory::toFuncPtr(&TextComponent::$render));
         addProbe(r.uiScene, &AbstractScene::render, &UIScene::$render);
         addProbe(r.uiScene, &AbstractScene::onFocusLost, &UIScene::$onFocusLost);
@@ -136,6 +172,24 @@ void const* vptrOf(void const* obj) { return *static_cast<void const* const*>(ob
 bool vtableHas(void const* vptr, std::vector<Probe> const& ps) {
     auto slots = static_cast<void const* const*>(vptr);
     return std::any_of(ps.begin(), ps.end(), [&](Probe const& p) { return slots[p.slot] == p.impl; });
+}
+
+// On PreLoader < 1.16 (Minecraft < 1.26.60), imported MCAPI addresses point to generated proxy
+// stubs outside the game image, so direct vtable-slot comparison never matches. In that case fall
+// back to AbstractScene::getSceneType() (OreUi bit) and UIScene::mClientInstance pointer identity.
+char const* sceneKindOf(AbstractScene const* a, IClientInstance const* ci, Probes const& pr) {
+    void const* vt = vptrOf(a);
+    if (auto it = gSceneKinds.find(vt); it != gSceneKinds.end()) return it->second;
+    if (vtableHas(vt, pr.uiScene)) return gSceneKinds[vt] = "jsonui";
+    if (vtableHas(vt, pr.oreScene)) return gSceneKinds[vt] = "oreui";
+    bool hasDirectProbe = std::any_of(pr.uiScene.begin(), pr.uiScene.end(), [](Probe const& p) { return inGameImage(p.impl); });
+    if (!hasDirectProbe) {
+        if ((static_cast<uint32_t>(a->getSceneType()) & static_cast<uint32_t>(::ui::SceneType::OreUi)) != 0)
+            return gSceneKinds[vt] = "oreui";
+        auto const* u = static_cast<UIScene const*>(a);
+        if (ci && u->mClientInstance.get().get() == ci) return gSceneKinds[vt] = "jsonui";
+    }
+    return gSceneKinds[vt] = "unknown";
 }
 
 // The raw pointer of a std::weak_ptr field ({T* ptr, control block*} in the MSVC STL).
@@ -193,7 +247,19 @@ Kind kindOf(SceneWalk const& w, UIComponent const* comp, int i) {
     void const* vt = vptrOf(comp);
     if (auto it = gKinds.find(vt); it != gKinds.end()) return it->second;
     auto const& pr = probes();
-    if (pr.textRender && static_cast<void const* const*>(vt)[*pr.textRender] == pr.textRenderImpl) return gKinds[vt] = Kind::Text;
+    if (pr.textRender && static_cast<void const* const*>(vt)[*pr.textRender] == pr.textRenderImpl)
+        return gKinds[vt] = Kind::Text;
+    if (!inGameImage(pr.textRenderImpl) && comp->isRenderableComponent()) {
+        auto const* tc = static_cast<TextComponent const*>(comp);
+        if (tc->mFontScaleFactor > 0.0f && tc->mFontScaleFactor <= 100.0f
+            && looksLikeString(&tc->mLabel) && looksLikeString(&tc->mLabelTTS)
+            && looksLikeString(&tc->mFilteredText) && looksLikeString(&tc->mMeasuredText)
+            && looksLikeString(&tc->mCachedText) && looksLikeString(&tc->mLOCCachedText)
+            && looksLikeString(&tc->mCachedLangCode)
+            && (!tc->mLabel.get().empty() || !tc->mCachedText.get().empty() || !tc->mLOCCachedText.get().empty())) {
+            return gKinds[vt] = Kind::Text;
+        }
+    }
     UIControl const* c = w.ctls[static_cast<size_t>(i)].c;
     if (w.textEdit.contains(c)) {
         int n = w.descendantRefs(
@@ -303,7 +369,11 @@ void walkUiScene(Tree& t, Screen& s, UIScene& scene, WalkOptions const& opt) {
     ScreenView* view = scene.mScreenView.get();
     VisualTree* tree = view ? view->mVisualTree.get() : nullptr;
     UIControl*  root = tree ? tree->mRootControl.get() : nullptr;
+#if BEDD_MC_AT_LEAST(26, 20)
     if (!root || !tree->mRootControlWasInitialized) {
+#else
+    if (!root) {
+#endif
         s.ready = false;
         return;
     }
@@ -391,8 +461,12 @@ void walkUiScene(Tree& t, Screen& s, UIScene& scene, WalkOptions const& opt) {
         n.selected   = c->mSelected;
         n.focused    = c == selected;
         n.interactive = w.input.contains(c);
+#if BEDD_MC_AT_LEAST(26, 20)
         if (c->mCachedPositionDirty) c->_setCachedPosition();
         glm::vec2 pos  = c->mCachedPosition.get();
+#else
+        glm::vec2 pos  = c->getPosition();
+#endif
         glm::vec2 size = c->mSize.get();
         n.bounds       = {pos.x * sx, pos.y * sy, size.x * sx, size.y * sy};
 
@@ -565,7 +639,7 @@ void walkInner(WalkCtx* ctx) {
         s.absorbsInput = a->absorbsInput();
         s.modal        = a->isModal();
         void const* vt = vptrOf(a);
-        s.kind         = vtableHas(vt, pr.uiScene) ? "jsonui" : vtableHas(vt, pr.oreScene) ? "oreui" : "unknown";
+        s.kind         = sceneKindOf(a, static_cast<IClientInstance const*>(&*ci), pr);
         if (opt.debug) {
             json d{{"vtable", hex(reinterpret_cast<uintptr_t>(vt) - gameBase())}, {"probes", json::array()}};
             for (auto const* ps : {&pr.uiScene, &pr.oreScene})

@@ -3,6 +3,7 @@
 // the player's pose on the client thread every tick, a ClientInstance::update hook the screen state
 // every frame; the op only copies the last snapshot and never touches the game from the pipe thread.
 #include "BeDD.h"
+#include "VersionCompat.h"
 
 #include <atomic>
 #include <mutex>
@@ -90,7 +91,11 @@ void takePose() {
     if (LocalPlayer* p = ci->getLocalPlayer()) {
         s.hasPlayer = true;
         s.runtimeId = p->getRuntimeID().rawID;
+#if BEDD_MC_AT_LEAST(26, 20)
         s.eye       = p->getEyePos();
+#else
+        s.eye       = p->getHeadPos();
+#endif
         s.rot       = p->getRotation();
         s.slot      = p->getSelectedItemSlot();
     }
@@ -106,11 +111,19 @@ void takePose() {
 } // namespace
 
 // Outside the anonymous namespace: the macro's static members would be unused there.
+#if BEDD_MC_AT_LEAST(26, 60)
 LL_TYPE_INSTANCE_HOOK(ClientUpdateHook, ll::memory::HookPriority::Normal, ClientInstance, &ClientInstance::$update, bool, bool isInitFinished, bool allowGameUpdate) {
     bool r = origin(isInitFinished, allowGameUpdate);
     if (isInitFinished) takeScreen(*this);
     return r;
 }
+#else
+LL_TYPE_INSTANCE_HOOK(ClientUpdateHook, ll::memory::HookPriority::Normal, ClientInstance, &ClientInstance::$update, bool, bool isInitFinished) {
+    bool r = origin(isInitFinished);
+    if (isInitFinished) takeScreen(*this);
+    return r;
+}
+#endif
 
 
 void startGameState() {

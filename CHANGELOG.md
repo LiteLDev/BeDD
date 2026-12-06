@@ -7,12 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Multi-version support for Minecraft Bedrock 1.26.10–1.26.60**:
+  - `xmake.lua` accepts `--mc_version=26.10|26.20|26.32|26.40|26.51|26.60` (default `26.60`, preserving `xmake-requires.lock`) and `--ll_version=<ver>`, staging versioned outputs under `bin/versions/1.<mc_version>/{BeDD,BeDD-server}` while adapting C++ SDK differences across versions via `src/VersionCompat.h`.
+  - `BeDD.exe` recognizes all supported LeviLauncher base versions (`1.26.10`–`1.26.60`), adds `--mc-version` (and `--base` on `launch`, `--ll-version` on `server init`), reports `supportedVersions` in `version --json`, and resolves version-matched `BeDD` / `BeDD-server` builds under `mod/versions/<game>/` and `bin/versions/<game>/` without mixing DLLs across game lines.
+  - Added an `IGameRuntime` / `WindowsGdkRuntime` abstraction seam in `app/BeDD/Core/GameRuntime.cs` for future runtime backends.
+
 ### Changed
 
 - The documentation moved to the levimc.org repository ([`docs/BeDD/`](https://github.com/LiteLDev/liteldev.github.io/tree/main/docs/BeDD)); this repository no longer builds a docs site. English stays at <https://levimc.org/BeDD/>, Chinese moves to <https://levimc.org/zh-Hans/BeDD/>.
 
 ### Fixed
 
+- Isolate child process stdout, stderr, and console handles in `Launcher.Start` so `BeDD.exe launch --json` output is not corrupted and parent pipes close cleanly.
 - Window subclassing now dispatches synthetic messages from the head of the `GWLP_WNDPROC` chain (so mods that subclass the window after Be.D.D., such as ImGui overlays, still observe synthetic input), seeds `gOrigProc` before installing `subclassProc`, and leaves the chain intact in pass-through mode on shutdown when another mod sits ahead of Be.D.D.
 - `Audio.cpp` now hooks `FMOD::System::close` and `FMOD::System::release` to untrack closed or destroyed FMOD systems, preventing stale `master` channel group pointers on later audio toggles.
 - `op: "key"` now validates `vk` (integer `1..254`, non-mouse-button) consistently with manager input forwarding.
