@@ -16,6 +16,17 @@ runs:
           mkdir -p "$stage/mod/$mod"
           cp -r "bin/$mod/." "$stage/mod/$mod/"
         done
+        default_ver=$(grep -oP 'GameVersion = "\K[^"]+' app/BeDD/Core/BuildInfo.cs || true)
+        default_ver="${default_ver:-1.26.60}"
+        if [ -d bin/versions ]; then
+          for ver_dir in bin/versions/*; do
+            [ -d "$ver_dir" ] || continue
+            ver=$(basename "$ver_dir")
+            [ "$ver" = "$default_ver" ] && continue
+            mkdir -p "$stage/mod/versions/$ver"
+            cp -r "$ver_dir/." "$stage/mod/versions/$ver/"
+          done
+        fi
         cp spec/bedd.asyncapi.yaml "$stage/spec/"
         cp COPYING* README*.md "$stage/"
         find "$stage" -name '*.pdb' -delete

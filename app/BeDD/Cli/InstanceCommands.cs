@@ -8,6 +8,7 @@ namespace BeDD.Cli;
 internal static class InstanceCommands
 {
     private static readonly Flag SlotFlag = Flag.Int("slot", "", "<n>", "the instance of this slot (the clone of the base instance)");
+    private static readonly Flag McVersionPickFlag = Flag.String("mc-version", "", "<ver>", "Minecraft version line when picking by --slot");
 
     [ModuleInitializer]
     internal static void Register()
@@ -23,6 +24,7 @@ internal static class InstanceCommands
             [
                 Flag.Bool("bases", "", "list the LeviLauncher instances clones can be made from"),
                 Flag.Bool("all", "", "with --bases: also the instances that cannot be cloned, and why"),
+                Flag.String("mc-version", "", "<ver>", "filter by Minecraft version line (e.g. 1.26.40 or 26.40)"),
             ],
             Examples = ["instance list", "instance list --bases", "instance list --json"],
             Run = ctx => ctx.Bool("bases") ? ListBases(ctx) : List(ctx),
@@ -33,7 +35,7 @@ internal static class InstanceCommands
             Summary = "show an instance and what it still lacks",
             Args = "[<name>]",
             MaxArgs = 1,
-            Flags = [SlotFlag],
+            Flags = [SlotFlag, McVersionPickFlag],
             Examples = ["instance show 1.26.60.05-2", "instance show --slot 2 --json"],
             Run = Show,
         });
@@ -49,6 +51,7 @@ internal static class InstanceCommands
             [
                 Flag.Int("slot", "", "<n>", "the slot (one game per slot)", 1),
                 Flag.String("base", "", "<name>", "the LeviLauncher instance to clone"),
+                Flag.String("mc-version", "", "<ver>", "Minecraft version line to clone (e.g. 1.26.40 or 26.40)"),
                 Flag.Bool("force", "f", "remove the clone and make it again"),
             ],
             Examples = ["instance clone", "instance clone --slot 2", "instance clone --slot 2 --base \"My instance\" --force"],
@@ -60,7 +63,7 @@ internal static class InstanceCommands
             Summary = "bring clones up to date with their LeviLauncher instance",
             Args = "[<name>]",
             MaxArgs = 1,
-            Flags = [SlotFlag, Flag.Bool("all", "", "every instance (those with a game running are skipped)")],
+            Flags = [SlotFlag, McVersionPickFlag, Flag.Bool("all", "", "every instance (those with a game running are skipped)")],
             Examples = ["instance refresh 1.26.60.05-2", "instance refresh --all"],
             Run = Refresh,
         });
@@ -71,7 +74,7 @@ internal static class InstanceCommands
             Summary = "delete an instance (the LeviLauncher instance stays as it is)",
             Args = "[<name>]",
             MaxArgs = 1,
-            Flags = [SlotFlag, Flag.Bool("yes", "y", "do not ask")],
+            Flags = [SlotFlag, McVersionPickFlag, Flag.Bool("yes", "y", "do not ask")],
             Examples = ["instance remove 1.26.60.05-2", "instance remove --slot 2 --yes"],
             Run = Remove,
         });
@@ -98,7 +101,8 @@ internal static class InstanceCommands
             throw CliError.Usage("give an instance name or --slot, not both");
         if (name is null && slot is null)
             throw CliError.Usage($"{ctx.Command.Path} needs an instance name or --slot", $"{Dispatcher.ProgramName} instance list");
-        return InstanceStore.Require(name, slot ?? 1);
+        string? mcVersion = ctx.Command.Flags.Any(f => f.Name == "mc-version") ? ctx.String("mc-version") : null;
+        return InstanceStore.Require(name, slot ?? 1, mcVersion);
     }
 
     private static JsonObject Describe(InstanceInfo i)
@@ -112,7 +116,10 @@ internal static class InstanceCommands
 
     private static int List(Ctx ctx)
     {
-        var all = InstanceStore.List();
+        var target = BuildInfo.ResolveTarget(ctx.String("mc-version"));
+        IReadOnlyList<InstanceInfo> all = InstanceStore.List();
+        if (target is not null)
+            all = all.Where(i => BaseSelection.MatchesGame(i.GameVersion, target.GameVersion)).ToList();
         var json = new JsonArray(all.Select(i => (JsonNode?)Describe(i)).ToArray());
         return ctx.Render(json, all.Select(i => i.Name), w =>
         {
@@ -129,18 +136,19 @@ internal static class InstanceCommands
 
     private static int ListBases(Ctx ctx)
     {
+        var target = BuildInfo.ResolveTarget(ctx.String("mc-version"));
         var cli = LeviLauncherCli.Find(ctx.Verbose);
         var all = cli.ListInstances();
         string? picked = null;
         try
         {
-            picked = BaseSelection.Select(all, null, cli.Command).Name;
+            picked = BaseSelection.Select(all, null, cli.Command, gameVersion: target?.GameVersion).Name;
         }
         catch (CliError e)
         {
             ctx.Verbose(e.Message);
         }
-        var rows = all.Select(i => (Instance: i, Why: BaseSelection.Unusable(i)))
+        var rows = all.Select(i => (Instance: i, Why: BaseSelection.Unusable(i, target?.GameVersion)))
             .Where(x => x.Why is null || ctx.Bool("all"))
             .ToList();
         var json = new JsonArray(rows.Select(x => (JsonNode?)new JsonObject
@@ -167,7 +175,7 @@ internal static class InstanceCommands
             Ctx.Table(w, ["", "NAME", "GAME", "TYPE", "CHANNEL", "LEVILAMINA", "NOTE"],
                 rows.Select(x => (IReadOnlyList<string>)[x.Instance.Name == picked ? "*" : "", x.Instance.Name, x.Instance.GameVersion,
                     x.Instance.Type, x.Instance.Channel, x.Instance.LoaderVersion ?? "-",
-                    x.Why ?? (BaseSelection.LoaderOlder(x.Instance) ? $"LeviLamina older than {BuildInfo.LeviLaminaVersion}" : "")]));
+                    x.Why ?? (BaseSelection.LoaderOlder(x.Instance) ? $"LeviLamina older than {BaseSelection.ExpectedLoaderVersion(x.Instance)}" : "")]));
             ctx.Notice("* = the one 'instance clone' uses (--base or BEDD_INSTANCE pick another)");
         });
     }
@@ -199,6 +207,7 @@ internal static class InstanceCommands
         {
             Slot = ctx.Int("slot") ?? 1,
             Base = ctx.String("base"),
+            GameVersion = ctx.String("mc-version"),
             Force = ctx.Bool("force"),
             Progress = ctx.Notice,
             Warn = ctx.Warn,
