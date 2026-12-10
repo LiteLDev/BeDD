@@ -193,7 +193,7 @@ jobs:
           cat RELEASE_NOTES.md
 
       - name: Download Android mod assets
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: android-levipack
           path: bin/android
