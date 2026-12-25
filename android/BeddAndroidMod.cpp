@@ -1491,7 +1491,6 @@ public:
 
         installEglHook(log);
         installOreUiHooks(log);
-        installGameOpsHooks(log);
         startStreamEncoderThread();
 
         int const   requestedPort = readConfiguredPort(ctx.configDir());
@@ -1529,9 +1528,26 @@ public:
         state->callbacks.runOreUi       = [](std::string const& urlFilter, int timeoutMs, int maxNodes, int maxText) {
             return bedd::android::oreUi().run(urlFilter, timeoutMs, maxNodes, maxText);
         };
-        state->callbacks.getGameOpsStatus  = []() { return bedd::android::gameOps().getStatus(); };
-        state->callbacks.getAnchorsSummary = []() { return bedd::android::gameOps().getAnchorsSummaryJson(); };
-        state->callbacks.getAnchorsDetail  = []() { return bedd::android::gameOps().getAnchorsJson(); };
+        state->callbacks.getGameOpsStatus = [this]() {
+            if (!mGameOpsInitDone.load(std::memory_order_acquire)) {
+                bedd::android::GameOpsStatus st;
+                st.reason = "initializing";
+                return st;
+            }
+            return bedd::android::gameOps().getStatus();
+        };
+        state->callbacks.getAnchorsSummary = [this]() {
+            if (!mGameOpsInitDone.load(std::memory_order_acquire)) {
+                return nlohmann::json{{"initialized", false}, {"reason", "initializing"}};
+            }
+            return bedd::android::gameOps().getAnchorsSummaryJson();
+        };
+        state->callbacks.getAnchorsDetail = [this]() {
+            if (!mGameOpsInitDone.load(std::memory_order_acquire)) {
+                return nlohmann::json{{"initialized", false}, {"reason", "initializing"}};
+            }
+            return bedd::android::gameOps().getAnchorsJson();
+        };
         state->callbacks.runWorld     = [](nlohmann::json const& req) { return bedd::android::gameOps().opWorld(req); };
         state->callbacks.runSlot      = [](nlohmann::json const& req) { return bedd::android::gameOps().opSlot(req); };
         state->callbacks.runLook      = [](nlohmann::json const& req) { return bedd::android::gameOps().opLook(req); };
@@ -1618,6 +1634,25 @@ public:
             boundPort,
             mRunFilePath.string()
         );
+
+        {
+            std::lock_guard lock(mInitMutex);
+            if (mInitThread.joinable()) {
+                mInitStop.store(true, std::memory_order_release);
+                mInitThread.join();
+            }
+            mInitStop.store(false, std::memory_order_release);
+            mGameOpsInitDone.store(false, std::memory_order_release);
+            mInitThread = std::thread([this, &log]() {
+                if (mInitStop.load(std::memory_order_acquire) || !gEnabled.load(std::memory_order_acquire)) {
+                    return;
+                }
+                installGameOpsHooks(log);
+                if (!mInitStop.load(std::memory_order_acquire)) {
+                    mGameOpsInitDone.store(true, std::memory_order_release);
+                }
+            });
+        }
         return true;
     }
 
@@ -1741,6 +1776,9 @@ private:
                 st.inputHooked,
                 anchors.errors.size()
             );
+            if (mInitStop.load(std::memory_order_acquire)) {
+                return;
+            }
             bool const netOk = bedd::android::netOps().init(backend);
             log.info(
                 "BeDD NetOps init={} (status={})",
@@ -1789,10 +1827,18 @@ private:
 
     void shutdownAll() {
         gEnabled.store(false, std::memory_order_release);
+        mInitStop.store(true, std::memory_order_release);
         gCapturePending.store(false, std::memory_order_release);
         gFrameCv.notify_all();
         gCaptureCv.notify_all();
         stopStreamEncoderThread();
+        {
+            std::lock_guard lock(mInitMutex);
+            if (mInitThread.joinable()) {
+                mInitThread.join();
+            }
+        }
+        mGameOpsInitDone.store(false, std::memory_order_release);
         bedd::android::netOps().shutdown();
         bedd::android::gameOps().shutdown();
         bedd::android::oreUi().shutdown();
@@ -1816,6 +1862,10 @@ private:
     std::filesystem::path  mRunFilePath;
     std::filesystem::path  mSharedRunFilePath;
     std::atomic<int>       mBoundPort{0};
+    std::mutex             mInitMutex;
+    std::atomic<bool>      mInitStop{false};
+    std::atomic<bool>      mGameOpsInitDone{false};
+    std::thread            mInitThread;
     std::mutex             mStopMutex;
     std::atomic<bool>      mStopRequested{false};
     std::thread            mStopThread;
