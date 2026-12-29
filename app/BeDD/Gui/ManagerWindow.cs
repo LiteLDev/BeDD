@@ -891,7 +891,8 @@ internal sealed unsafe class ManagerWindow
 
     // --- painting ----------------------------------------------------------------------------------
 
-    private readonly record struct FramePaintItem(Game Game, byte[] Bgra, int SrcW, int SrcH, Rectangle Dest);
+    private readonly record struct FramePaintItem(Game Game, byte[] Bgra, long FrameSeq, int SrcW, int SrcH, Rectangle Dest,
+        bool Drawn = false);
 
     private void InvalidateFrameTiles()
     {
@@ -984,7 +985,7 @@ internal sealed unsafe class ManagerWindow
                                 g.FrameBgra is { } bgra)
                             {
                                 g.PaintedFrameBgra = bgra;
-                                framesToDraw.Add(new FramePaintItem(g, bgra, g.FrameW, g.FrameH, g.Dest));
+                                framesToDraw.Add(new FramePaintItem(g, bgra, g.FrameSeq, g.FrameW, g.FrameH, g.Dest));
                             }
                         }
                         _pendingFramePaint.Clear();
@@ -997,7 +998,7 @@ internal sealed unsafe class ManagerWindow
                             if (g.Thumb == 0 && g.HasFrame && !g.Dest.IsEmpty && g.Dest.Contains(dirty) && g.FrameBgra is { } singleBgra)
                             {
                                 g.PaintedFrameBgra = singleBgra;
-                                framesToDraw.Add(new FramePaintItem(g, singleBgra, g.FrameW, g.FrameH, g.Dest));
+                                framesToDraw.Add(new FramePaintItem(g, singleBgra, g.FrameSeq, g.FrameW, g.FrameH, g.Dest));
                                 break;
                             }
                         }
@@ -1007,11 +1008,26 @@ internal sealed unsafe class ManagerWindow
                 for (int i = 0; i < framesToDraw.Count; i++)
                 {
                     var item = framesToDraw[i];
-                    DrawFrame(_backDc, item.Bgra, item.SrcW, item.SrcH, item.Dest);
+                    if (DrawFrame(_backDc, item.Bgra, item.SrcW, item.SrcH, item.Dest) && item.Dest.IntersectsWith(dirty))
+                    {
+                        var rect = new RECT(item.Dest.Left, item.Dest.Top, item.Dest.Right, item.Dest.Bottom);
+                        // rcPaint bounds the update region, which can have gaps between invalidated tiles.
+                        if (PInvoke.RectVisible(hdc, &rect))
+                            framesToDraw[i] = item with { Drawn = true };
+                    }
                 }
 
-                PInvoke.BitBlt(hdc, dirty.Left, dirty.Top, dirty.Width, dirty.Height,
+                bool copied = PInvoke.BitBlt(hdc, dirty.Left, dirty.Top, dirty.Width, dirty.Height,
                     _backDc, dirty.Left, dirty.Top, ROP_CODE.SRCCOPY);
+                if (copied && framesToDraw.Count > 0)
+                {
+                    lock (_monitor.Sync)
+                    {
+                        foreach (var item in framesToDraw)
+                            if (item.Drawn)
+                                item.Game.RecordPaintedFrame(item.FrameSeq);
+                    }
+                }
             }
             finally
             {
@@ -1095,7 +1111,7 @@ internal sealed unsafe class ManagerWindow
                     if (dest.Width > 0 && dest.Height > 0)
                     {
                         g.PaintedFrameBgra = bgra;
-                        framesToDraw.Add(new FramePaintItem(g, bgra, g.FrameW, g.FrameH, dest));
+                        framesToDraw.Add(new FramePaintItem(g, bgra, g.FrameSeq, g.FrameW, g.FrameH, dest));
                     }
                 }
                 else
@@ -1109,10 +1125,10 @@ internal sealed unsafe class ManagerWindow
         }
     }
 
-    private static void DrawFrame(HDC dc, byte[] bgra, int srcW, int srcH, Rectangle dest)
+    private static bool DrawFrame(HDC dc, byte[] bgra, int srcW, int srcH, Rectangle dest)
     {
         if (srcW <= 0 || srcH <= 0 || dest.Width <= 0 || dest.Height <= 0 || bgra.Length < srcW * srcH * 4)
-            return;
+            return false;
         var bmi = new BITMAPINFO
         {
             bmiHeader = new BITMAPINFOHEADER
@@ -1126,9 +1142,10 @@ internal sealed unsafe class ManagerWindow
             },
         };
         int oldMode = PInvoke.SetStretchBltMode(dc, STRETCH_BLT_MODE.COLORONCOLOR);
+        int lines;
         fixed (byte* pixels = bgra)
         {
-            PInvoke.StretchDIBits(
+            lines = PInvoke.StretchDIBits(
                 dc,
                 dest.Left, dest.Top, dest.Width, dest.Height,
                 0, 0, srcW, srcH,
@@ -1139,6 +1156,7 @@ internal sealed unsafe class ManagerWindow
         }
         if (oldMode != 0)
             PInvoke.SetStretchBltMode(dc, (STRETCH_BLT_MODE)oldMode);
+        return lines > 0;
     }
 
     private static void Fill(HDC dc, Rectangle r, HBRUSH brush)

@@ -20,7 +20,16 @@ internal sealed class Game(GameEndpoint endpoint)
     public int Pid => Endpoint.Pid;
 
     public GameClient? Client;
-    public bool Connected;
+    public bool Connected
+    {
+        get;
+        set
+        {
+            if (field != value)
+                ResetPreviewSample();
+            field = value;
+        }
+    }
     public bool Attached;
     public string AttachNote = "";
     public nint Hwnd;
@@ -43,17 +52,38 @@ internal sealed class Game(GameEndpoint endpoint)
     public string PreviewMode = "";
     public string BridgeMode = "";
     public bool UpstreamConnected;
-    public bool TileVisible = true;
+    public bool TileVisible
+    {
+        get;
+        set
+        {
+            if (field != value)
+                ResetPreviewSample();
+            field = value;
+        }
+    } = true;
     public byte[]? FrameBgra;
     public byte[]? PaintedFrameBgra;
     public int FrameW;
     public int FrameH;
-    public long FrameSeq;
-    public string FrameMode = "none";
+    public long FrameSeq; // Generation of the latest decoded frame.
+    public long LastPaintedFrameSeq { get; private set; }
+    public long PaintedFrameCount { get; private set; }
+    public string FrameMode
+    {
+        get;
+        set
+        {
+            if (field != value)
+                ResetPreviewSample();
+            field = value;
+        }
+    } = "none";
     public string PreviewNote = "waiting for stream";
-    public double? MeasuredFps;
-    private long _sampleAt = Environment.TickCount64;
-    private long _sampleSeq;
+    public double? MeasuredFps { get; private set; }
+    private string? _sampleMode;
+    private long _sampleAt;
+    private long _samplePaintedCount;
 
     public string ActivePreview => !Connected || !TileVisible ? "none" :
         Thumb != 0 ? "thumbnail" : HasFrame && UsesFrameStream ? FrameMode : "none";
@@ -66,21 +96,40 @@ internal sealed class Game(GameEndpoint endpoint)
         var mode => MeasuredFps is double fps ? $"{mode} {fps:0.#} fps" : mode,
     };
 
-    // Sample decoded frames, never present the requested rate as a measured DWM rate.
+    // Called under the monitor lock with the generation captured when painting began.
+    public void RecordPaintedFrame(long sequence)
+    {
+        if (sequence <= LastPaintedFrameSeq)
+            return;
+        LastPaintedFrameSeq = sequence;
+        PaintedFrameCount++;
+    }
+
+    // A transition can begin and end between samples. Keep the lifetime paint counters intact.
+    private void ResetPreviewSample()
+    {
+        _sampleMode = null;
+        MeasuredFps = null;
+    }
+
+    // Only stream and poll frames pass through the manager's paint path.
     public JsonObject SamplePreview(long now)
     {
         long elapsed = now - _sampleAt;
         string mode = ActivePreview;
-        if (elapsed >= 500)
+        if (mode != _sampleMode || elapsed >= 500)
         {
-            MeasuredFps = mode is "stream" or "poll" ? Math.Round(1000.0 * (FrameSeq - _sampleSeq) / elapsed, 1) : null;
+            MeasuredFps = mode == _sampleMode && (mode is "stream" or "poll")
+                ? Math.Round(1000.0 * (PaintedFrameCount - _samplePaintedCount) / elapsed, 1)
+                : null;
+            _sampleMode = mode;
             _sampleAt = now;
-            _sampleSeq = FrameSeq;
+            _samplePaintedCount = PaintedFrameCount;
         }
         return new JsonObject
         {
             ["pid"] = Pid, ["mode"] = mode,
-            ["fps"] = mode is "stream" or "poll" ? MeasuredFps : null,
+            ["fps"] = MeasuredFps,
             ["reason"] = mode == "none" ? PreviewReason : null,
         };
     }
@@ -114,6 +163,7 @@ internal sealed class Game(GameEndpoint endpoint)
     // Takes the window fields of a ping or state reply (hwnd, client {w,h}) and the input counter.
     public void Apply(JsonObject reply, DateTime now)
     {
+        bool wasFrameStream = UsesFrameStream;
         if (reply["hwnd"] is JsonValue h && h.TryGetValue(out long hwnd))
             Hwnd = (nint)hwnd;
         if (reply["platform"] is JsonValue plat && plat.TryGetValue(out string? p) &&
@@ -123,6 +173,8 @@ internal sealed class Game(GameEndpoint endpoint)
             AndroidMode = mode.Trim();
         if (reply["previewMode"] is JsonValue pm && pm.TryGetValue(out string? pmode) && !string.IsNullOrWhiteSpace(pmode))
             PreviewMode = pmode.Trim();
+        if (wasFrameStream != UsesFrameStream)
+            ResetPreviewSample();
         if (reply["bridgeMode"] is JsonValue bm && bm.TryGetValue(out string? bmode) && !string.IsNullOrWhiteSpace(bmode))
             BridgeMode = bmode.Trim();
         if (reply["upstreamConnected"] is JsonValue uc && uc.TryGetValue(out bool upstreamConnected))

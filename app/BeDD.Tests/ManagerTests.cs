@@ -61,6 +61,100 @@ public class GameTileTests
     private static Game NewGame(string label = "e2e", string instance = "base-3") =>
         new(new GameEndpoint { Pid = 42, Url = "ws://127.0.0.1:5000/v1", Token = "ab", Label = label, Instance = instance });
 
+    private static Game StreamingGame()
+    {
+        var g = NewGame();
+        g.Connected = g.IsAndroid = true;
+        g.FrameMode = "stream";
+        g.FrameBgra = new byte[4];
+        g.FrameW = g.FrameH = 1;
+        g.FrameSeq = 1;
+        return g;
+    }
+
+    [Fact]
+    public void RepaintingACapturedGenerationCountsOncePerGame()
+    {
+        var g = StreamingGame();
+        var other = StreamingGame();
+        long captured = g.FrameSeq;
+        g.FrameSeq = 8; // A newer decode completed while the captured frame was being drawn.
+        g.RecordPaintedFrame(captured);
+        g.RecordPaintedFrame(captured);
+        other.RecordPaintedFrame(captured);
+        Assert.Equal(1, g.LastPaintedFrameSeq);
+        Assert.Equal(1, g.PaintedFrameCount);
+        Assert.Equal(1, other.PaintedFrameCount);
+        Assert.Equal(8, g.FrameSeq);
+    }
+
+    [Fact]
+    public void PreviewFpsCountsOnlyPaintedGenerationsAndDropsToZeroWhenIdle()
+    {
+        var g = StreamingGame();
+        Assert.Null(g.SamplePreview(0)["fps"]);
+        g.RecordPaintedFrame(g.FrameSeq);
+        Assert.Equal(1d, (double)g.SamplePreview(1000)["fps"]!);
+
+        g.FrameSeq = 8;
+        Assert.Equal(0d, (double)g.SamplePreview(2000)["fps"]!);
+        g.RecordPaintedFrame(g.FrameSeq);
+        Assert.Equal(2, g.PaintedFrameCount);
+        Assert.Equal(1d, (double)g.SamplePreview(3000)["fps"]!);
+        g.RecordPaintedFrame(g.FrameSeq);
+        Assert.Equal(0d, (double)g.SamplePreview(4000)["fps"]!);
+    }
+
+    [Fact]
+    public void HiddenThumbnailDisconnectedAndUnavailablePreviewsHaveNoFps()
+    {
+        var g = StreamingGame();
+        g.SamplePreview(0);
+        g.RecordPaintedFrame(g.FrameSeq);
+        Assert.Equal(1d, (double)g.SamplePreview(1000)["fps"]!);
+
+        g.TileVisible = false;
+        Assert.Null(g.SamplePreview(1100)["fps"]);
+        g.TileVisible = true;
+        g.Thumb = 1;
+        var thumbnail = g.SamplePreview(2100);
+        Assert.Equal("thumbnail", (string?)thumbnail["mode"]);
+        Assert.Null(thumbnail["fps"]);
+        g.Thumb = 0;
+        g.Connected = false;
+        Assert.Null(g.SamplePreview(3100)["fps"]);
+        g.Connected = true;
+        g.FrameBgra = null;
+        Assert.Null(g.SamplePreview(4100)["fps"]);
+    }
+
+    [Fact]
+    public void ModeAndVisibilityChangesStartFreshPaintSamples()
+    {
+        var g = StreamingGame();
+        g.SamplePreview(0);
+        g.RecordPaintedFrame(g.FrameSeq);
+        g.FrameMode = "poll";
+        Assert.Null(g.SamplePreview(1000)["fps"]);
+        g.RecordPaintedFrame(++g.FrameSeq);
+        Assert.Equal(1d, (double)g.SamplePreview(2000)["fps"]!);
+
+        g.RecordPaintedFrame(++g.FrameSeq);
+        g.TileVisible = false;
+        g.TileVisible = true;
+        Assert.Null(g.SamplePreview(3000)["fps"]);
+        g.RecordPaintedFrame(g.FrameSeq);
+        Assert.Equal(0d, (double)g.SamplePreview(4000)["fps"]!);
+
+        g.RecordPaintedFrame(++g.FrameSeq);
+        g.Connected = false;
+        g.Connected = true;
+        Assert.Null(g.SamplePreview(5000)["fps"]);
+        g.FrameMode = "stream";
+        Assert.Null(g.SamplePreview(6000)["fps"]);
+        Assert.Equal(0d, (double)g.SamplePreview(7000)["fps"]!);
+    }
+
     [Fact]
     public void TitleIsTheLabelThenTheInstance()
     {

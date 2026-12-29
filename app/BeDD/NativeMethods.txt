@@ -71,6 +71,7 @@ MessageBox
 SetProcessDpiAwarenessContext
 GetDpiForWindow
 FillRect
+RectVisible
 CreateSolidBrush
 DeleteObject
 SelectObject

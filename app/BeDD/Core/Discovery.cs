@@ -81,14 +81,26 @@ public static class Discovery
     {
         if (ep.ProcessStartUtcTicks is not long ticks)
             return IsAlive(ep.Pid);
+        return MatchProcessIdentity(ep.Pid, ticks) == true;
+    }
+
+    // A query failure is insufficient evidence either to trust an endpoint or to drop a live
+    // registration. Callers that only need positive confirmation require an explicit true.
+    internal static bool? MatchProcessIdentity(int pid, long ticks, int? sessionId = null)
+    {
         try
         {
-            using var process = System.Diagnostics.Process.GetProcessById(ep.Pid);
-            return process.StartTime.ToUniversalTime().Ticks == ticks && !process.HasExited;
+            using var process = System.Diagnostics.Process.GetProcessById(pid);
+            return process.StartTime.ToUniversalTime().Ticks == ticks && !process.HasExited &&
+                (sessionId is null || process.SessionId == sessionId);
         }
-        catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException)
         {
             return false;
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            return null;
         }
     }
 

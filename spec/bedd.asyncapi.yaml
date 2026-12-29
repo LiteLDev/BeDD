@@ -662,7 +662,10 @@ components:
         - `stale_ref`: no such ref (its screen closed), or its control is gone or is another control now; `candidates` lists look-alike controls with their refs.
         - `occluded`: the control is hidden, outside the window, or covered at the point an action would hit (`occludedBy`).
         - `not_ready`: no UI to read yet (the game is loading, no scene), or the Ore UI page did not answer in time.
-        - `unsupported`: the target cannot do that (a whole Ore UI page), or this game version's UI could not be read.
+        - `unsupported`: the target cannot do that (a whole Ore UI page), this game version's UI could not be read, or Android `keycombination` failed.
+        - `invalid_arg`: invalid Android request. For `manager input` the proxy rejects the entire malformed batch before dispatch.
+        - `input_busy`: Android input queue full. Retry the entire batch after a short delay.
+        - `batch_too_large`: split Android `manager input` into ordered batches of at most 512 events.
         - `upstream_unavailable`: the Android hybrid proxy is not currently connected to the in-game native mod WebSocket.
       enum:
         - disabled
@@ -684,6 +687,9 @@ components:
         - occluded
         - not_ready
         - unsupported
+        - invalid_arg
+        - input_busy
+        - batch_too_large
         - upstream_unavailable
     FeatureKey:
       type: string
@@ -957,10 +963,24 @@ components:
         - `audio` (attached manager connection on Windows): plays the game's sound (`on: true`) or
           silences it (`on: false`, default; also when the manager's connection drops). Android also
           accepts the inverse compatibility flag `muted` (`true` = silent).
-        - `input` (attached manager connection on Windows): the user's keyboard and mouse while they
-          control the game in the manager window, as `events` in order. Nothing waits (no flush, no
-          hold); keys and buttons stay down until their up event, a `release` event, or the
-          connection dropping. Replies `{ok, grabbed, audio}`.
+        - `input`: an ordered `events` array of keyboard and mouse input. On Windows only the
+          attached manager may send it. Windows posts events without waiting, supports all five
+          mouse buttons, and holds keys and buttons until up, `release` or disconnect. Windows
+          replies `{ok, grabbed, audio}`. Ctrl+Left Alt releases control locally in the Manager.
+
+        Android accepts up to 512 events per batch. On `input_busy`, retry the entire batch after
+        a short delay; on `batch_too_large`, split it into smaller batches in order. On `invalid_arg`,
+        correct the malformed event or pointer sequence. None of these errors dispatches any part
+        of the batch. A successful reply counts dispatched events, ignored raw motion and ignored
+        button events. Android usually queues input; Ctrl chords wait for `keycombination`. If that
+        command fails, `unsupported` is returned and other events may already have run. Do not
+        automatically replay that batch.
+
+        Android requires integer `x` and `y` together on `move` and whenever a position is supplied
+        for a button or wheel. A left press needs its own coordinates or a known pointer from a
+        previous move or left-button event. Only one touch may be active: a second left press or
+        an unmatched left release rejects the batch. `release`, detach and attached-manager
+        disconnect clear held keys and modifiers and cancel an active touch.
       tags: [{ $ref: '#/components/tags/system' }]
       payload:
         type: object
@@ -973,30 +993,47 @@ components:
           muted: { type: boolean, description: 'audio: Android compatibility alias, inverse of `on` (`true` silences audio, `false` enables audio).' }
           events:
             type: array
-            description: 'input: the events, in order.'
+            description: 'Required for input, in order. Android only: maximum 512 events.'
             items:
               type: object
               required: [t]
               properties:
                 t:
                   type: string
-                  enum: [key, char, move, raw, button, wheel, release]
+                  enum: [key, char, move, raw, button, wheel, release, down, up, keydown, keyup]
                   description: |
-                    key: `vk` (left/right-specific for Shift, Ctrl, Alt), `down`, optional `repeat`.
-                    char: `c`, a UTF-16 code unit (WM_CHAR). move: `x`, `y` in client pixels.
-                    raw: `dx`, `dy` relative movement. button: `button` left|right|middle|x1|x2,
-                    `down`, optional `x`/`y` client coordinates. wheel: `notches` (positive = away
-                    from the user), optional `x`/`y` client coordinates. release: let go of
-                    everything this connection holds.
+                    - `key`: `vk` (side-specific for Shift, Ctrl, Alt), `down`, optional `repeat`.
+                    - `char`: `c`, one UTF-16 code unit (WM_CHAR).
+                    - `move`: `x` and `y` in client pixels. Android moves an active touch.
+                    - `raw`: `dx`, `dy` relative motion. Android counts it in `ignoredRaw`.
+                    - `button`: `button`, `down`, optional `x`/`y` client coordinates.
+                    - `wheel`: integer `notches` (positive = away from user), optional `x`/`y`.
+                      Android requires nonzero movement; it uses the supplied position, the last
+                      pointer or the display center, in that order.
+                    - `release`: let go of held keys and buttons.
+                    - Android aliases: `down`/`up` imply a button press/release (default left);
+                      `keydown`/`keyup` imply a key press/release. Both pairs imply `down` by type.
                 vk: { type: integer, minimum: 1, maximum: 254 }
-                down: { type: boolean, default: true }
+                down:
+                  type: boolean
+                  description: |
+                    Send explicitly for portability. Windows defaults to true for `key` and
+                    `button`. Android treats an omitted `key.down` as up (false) and requires
+                    an explicit boolean for `button.down`.
                 repeat: { type: boolean, default: false, description: 'key: true for OS auto-repeat keydown events.' }
                 c: { type: integer, minimum: 1, maximum: 65535 }
                 x: { type: integer, description: 'Client-area X coordinate (for `move`, and optionally `button`/`wheel`).' }
                 y: { type: integer, description: 'Client-area Y coordinate (for `move`, and optionally `button`/`wheel`).' }
                 dx: { type: integer }
                 dy: { type: integer }
-                button: { type: string, enum: [left, right, middle, x1, x2] }
+                button:
+                  type: string
+                  enum: [left, right, middle, x1, x2]
+                  description: |
+                    Windows forwards all five. Android maps left to touch DOWN/MOVE/UP, right and
+                    x1 to BACK (4), x2 to FORWARD (125). Navigation fires on press only; releases
+                    are accepted. Middle is unsupported on Android: each edge adds one to
+                    `ignoredButtons` without affecting other events. Unknown names are invalid.
                 notches: { type: integer }
       examples:
         - name: attach
@@ -1024,6 +1061,9 @@ components:
               audioMuted: { type: boolean, description: 'Android: inverse of `audio` (`true` when muted).' }
               muted: { type: boolean, description: 'Android native mod `audio` reply: whether audio is muted.' }
               grabbed: { type: boolean, description: '`input` only: the game holds the mouse.' }
+              dispatched: { type: integer, minimum: 0, description: 'Android input events dispatched or queued in this batch.' }
+              ignoredRaw: { type: integer, minimum: 0, description: 'Android raw motion events ignored in this batch.' }
+              ignoredButtons: { type: integer, minimum: 0, description: 'Android middle-button events ignored in this batch, counting both presses and releases.' }
               platform: { type: string, enum: [windows, android] }
               androidMode: { type: string, enum: [vm, device] }
               hwnd: { type: integer, description: 'Game or emulator window handle (0 when headless or frame-streamed).' }

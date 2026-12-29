@@ -54,6 +54,11 @@ public sealed class AndroidTests : IDisposable
         public List<string> ShellCommands { get; } = [];
         public List<(string Serial, int LocalPort, int RemotePort)> Forwards { get; } = [];
         public List<(string Serial, int LocalPort)> RemovedForwards { get; } = [];
+        public List<AdbForward> Mappings { get; } = [];
+        public bool FailListForwards { get; set; }
+        public bool FailRemoveForward { get; set; }
+        public int ListForwardCalls { get; private set; }
+        private int _nextPort = 55123;
         public List<string> KilledEmulators { get; } = [];
         public List<(string Serial, string Package)> ForceStoppedApps { get; } = [];
         public List<(string Serial, string Package)> StartedApps { get; } = [];
@@ -76,15 +81,41 @@ public sealed class AndroidTests : IDisposable
 
         public List<AdbDevice> ListDevices() => [.. Devices];
 
+        public List<AdbForward> ListForwards()
+        {
+            ListForwardCalls++;
+            if (FailListForwards)
+                throw new IOException("forward listing failed");
+            return [.. Mappings];
+        }
+
         public int Forward(string serial, int localPort, int remotePort)
         {
-            int chosen = ForwardReturnPort > 0 ? ForwardReturnPort : (localPort > 0 ? localPort : 55123);
+            int chosen = localPort;
+            if (chosen == 0)
+            {
+                chosen = ForwardReturnPort;
+                if (chosen == 0)
+                {
+                    while (Mappings.Any(f => f.LocalPort == _nextPort))
+                        _nextPort++;
+                    chosen = _nextPort++;
+                }
+                if (Mappings.Any(f => f.LocalPort == chosen))
+                    throw new InvalidOperationException("ephemeral listener already occupied");
+            }
+            Mappings.Add(new AdbForward(serial, chosen, $"tcp:{remotePort}"));
             Forwards.Add((serial, chosen, remotePort));
             return chosen;
         }
 
-        public void RemoveForward(string serial, int localPort) =>
+        public void RemoveForward(string serial, int localPort)
+        {
             RemovedForwards.Add((serial, localPort));
+            if (FailRemoveForward)
+                throw new IOException("forward removal failed");
+            Mappings.RemoveAll(f => f.LocalPort == localPort);
+        }
 
         public (int ExitCode, string Stdout, string Stderr) Shell(string serial, string args, int timeoutMs = 15000)
         {
@@ -302,6 +333,7 @@ public sealed class AndroidTests : IDisposable
 
         public bool SupportsMotionEvent { get; set; } = true;
         public bool SupportsMouseScroll { get; set; } = true;
+        public bool SupportsKeyCombination { get; init; } = true;
         public bool Disposed { get; private set; }
         public ManualResetEventSlim? Gate { get; init; }
 
@@ -311,7 +343,7 @@ public sealed class AndroidTests : IDisposable
             lock (_lock)
                 _commands.Add(command);
             _signal.Release();
-            return true;
+            return SupportsKeyCombination || !command.StartsWith("cmd input keycombination ", StringComparison.Ordinal);
         }
 
         public string[] SnapshotCommands()
@@ -945,6 +977,259 @@ public sealed class AndroidTests : IDisposable
         Assert.True(GameClient.IsOk(close));
         await server.WaitForShutdownAsync(ct).WaitAsync(Wait, ct);
         Assert.Empty(Discovery.List(runDir: _dir));
+    }
+
+    [Fact]
+    public void ParsesForwardTargetsWithoutCollapsingNonTcpOrDuplicateListeners()
+    {
+        var forwards = AdbClient.ParseForwardsOutput(
+            "* daemon started successfully *\r\n" +
+            "emulator-5554  tcp:40123\ttcp:19135\r\n" +
+            "other tcp:40123 localabstract:socket\n" +
+            "other tcp:40124 jdwp:19135\n" +
+            "invalid tcp:70000 tcp:42\ninvalid tcp:-1 tcp:1\n");
+        Assert.Collection(forwards,
+            f =>
+            {
+                Assert.Equal(new AdbForward("emulator-5554", 40123, "tcp:19135"), f);
+                Assert.Equal(19135, f.RemotePort);
+            },
+            f =>
+            {
+                Assert.Equal(new AdbForward("other", 40123, "localabstract:socket"), f);
+                Assert.Null(f.RemotePort);
+            },
+            f => Assert.Equal(new AdbForward("other", 40124, "jdwp:19135"), f));
+    }
+
+    private static async Task WaitForUpstreamAsync(AndroidProxyServer server, bool connected, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(Wait);
+        while (server.UpstreamConnected != connected)
+            await Task.Delay(10, timeout.Token);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("changed")]
+    [InlineData("other-device")]
+    [InlineData("non-tcp")]
+    [InlineData("ambiguous")]
+    [InlineData("listing-failed")]
+    public async Task ExplicitRemotePortReconnectSkipsUnverifiedListener(string change)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var original = new FakeGameServer(_ => new JsonObject { ["ok"] = true });
+        await using var replacement = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "replacement", Token = original.Token, RunDir = Path.Combine(_dir, "replacement"), Adb = new MockAdbClient(),
+        });
+        await replacement.StartAsync(ct);
+        var adb = new MockAdbClient { ForwardReturnPort = original.Port };
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "device", RemotePort = 19135, RemoteToken = original.Token, RunDir = _dir, Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        Assert.True(GameClient.IsOk(await client.CallAsync("custom", Wait, ct)));
+        Assert.Equal(0, adb.ListForwardCalls);
+
+        var owned = Assert.Single(adb.Mappings);
+        switch (change)
+        {
+            case "missing": adb.Mappings.Clear(); break;
+            case "changed": adb.Mappings[0] = owned with { Remote = "tcp:19136" }; break;
+            case "other-device": adb.Mappings[0] = owned with { Serial = "DEVICE" }; break;
+            case "non-tcp": adb.Mappings[0] = owned with { Remote = "jdwp:19135" }; break;
+            case "ambiguous": adb.Mappings.Add(owned with { Serial = "other" }); break;
+            case "listing-failed": adb.FailListForwards = true; break;
+        }
+        adb.Mappings.Add(owned with { LocalPort = 1234 }); // Another proxy to the same remote.
+        var preserved = adb.Mappings.ToArray();
+        adb.ForwardReturnPort = replacement.Port;
+        await original.CloseAllAsync();
+        await WaitForUpstreamAsync(server, false, ct);
+
+        var reply = await client.CallAsync("ping", Wait, ct);
+        Assert.True((bool?)reply["upstreamConnected"]);
+        Assert.Equal(replacement.Port, server.ForwardedLocalPort);
+        Assert.Equal(1, Volatile.Read(ref original.Connections));
+        Assert.Empty(adb.RemovedForwards);
+        Assert.Equal(1, adb.ListForwardCalls);
+        adb.FailListForwards = false;
+        await server.StopAsync().WaitAsync(Wait, ct);
+        Assert.Equal(("device", replacement.Port), Assert.Single(adb.RemovedForwards));
+        Assert.Equal(preserved, adb.Mappings);
+    }
+
+    [Fact]
+    public async Task VerifiedForwardIsReusedOnceAcrossConcurrentReconnects()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var upstream = new FakeGameServer(_ => new JsonObject { ["ok"] = true });
+        var adb = new MockAdbClient { ForwardReturnPort = upstream.Port };
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "device", RemotePort = 19135, RemoteToken = upstream.Token, RunDir = _dir, Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        Assert.True(GameClient.IsOk(await client.CallAsync("custom", Wait, ct)));
+        await upstream.CloseAllAsync();
+        await WaitForUpstreamAsync(server, false, ct);
+        var results = await Task.WhenAll(client.CallAsync("custom", Wait, ct), client.CallAsync("custom", Wait, ct));
+        Assert.All(results, reply => Assert.True(GameClient.IsOk(reply)));
+        Assert.Equal(2, Volatile.Read(ref upstream.Connections));
+        Assert.Single(adb.Forwards);
+        Assert.Equal(1, adb.ListForwardCalls);
+        Assert.Empty(adb.RemovedForwards);
+    }
+
+    [Fact]
+    public async Task AutoDiscoveryReleasesPreviousRemoteAndConnectsToNewEndpoint()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var first = new FakeGameServer(_ => new JsonObject { ["ok"] = true });
+        await using var next = new FakeGameServer(_ => new JsonObject { ["ok"] = true });
+        var adb = new MockAdbClient
+        {
+            ForwardReturnPort = first.Port,
+            DiscoveredEndpoint = new NativeModEndpoint(19135, first.Token, 1, "logcat", "android"),
+        };
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "device", AutoDiscover = true, RunDir = _dir, Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        Assert.True(GameClient.IsOk(await client.CallAsync("custom", Wait, ct)));
+        adb.ForwardReturnPort = next.Port;
+        adb.DiscoveredEndpoint = new NativeModEndpoint(19136, next.Token, 2, "runfile", "android");
+        await first.CloseAllAsync();
+        await WaitForUpstreamAsync(server, false, ct);
+        await WaitForUpstreamAsync(server, true, ct);
+        Assert.Equal(("device", first.Port), Assert.Single(adb.RemovedForwards));
+        Assert.Equal(new AdbForward("device", next.Port, "tcp:19136"), Assert.Single(adb.Mappings));
+        Assert.Equal("runfile", server.DiscoverySource);
+        Assert.True(GameClient.IsOk(await client.CallAsync("custom", Wait, ct)));
+    }
+
+    [Fact]
+    public async Task FailedReconnectRetriesOnceReleasesBothVerifiedListenersAndCanRecover()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var original = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "initial", RunDir = Path.Combine(_dir, "initial"), Adb = new MockAdbClient(),
+        });
+        await original.StartAsync(ct);
+        await using var rejected = new FakeGameServer(_ => null); // Deliberately different token.
+        var adb = new MockAdbClient { ForwardReturnPort = original.Port };
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "device", RemotePort = 19135, RemoteToken = original.Token, RunDir = _dir, Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        Assert.True(server.UpstreamConnected);
+        await original.StopAsync().WaitAsync(Wait, ct);
+        await WaitForUpstreamAsync(server, false, ct);
+        adb.ForwardReturnPort = rejected.Port;
+        var reply = await client.CallAsync("custom", Wait, ct);
+        Assert.Equal("upstream_unavailable", (string?)reply["code"]);
+        Assert.Equal(0, server.ForwardedLocalPort);
+        Assert.Empty(adb.Mappings);
+        Assert.Collection(adb.RemovedForwards,
+            f => Assert.Equal(("device", original.Port), f),
+            f => Assert.Equal(("device", rejected.Port), f));
+        Assert.Equal(3, adb.ListForwardCalls); // Preflight plus a fresh check before each removal.
+
+        await using var recovered = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "recovered", Token = original.Token, RunDir = Path.Combine(_dir, "recovered"), Adb = new MockAdbClient(),
+        });
+        await recovered.StartAsync(ct);
+        adb.ForwardReturnPort = recovered.Port;
+        Assert.True((bool?)(await client.CallAsync("ping", Wait, ct))["upstreamConnected"]);
+        Assert.Equal(recovered.Port, server.ForwardedLocalPort);
+    }
+
+    [Theory]
+    [InlineData("list")]
+    [InlineData("remove")]
+    [InlineData("changed")]
+    [InlineData("ambiguous")]
+    public async Task ShutdownClearsOwnershipAndDiscoveryEvenIfForwardCannotBeRemoved(string failure)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var upstream = new FakeGameServer(_ => null);
+        var adb = new MockAdbClient { ForwardReturnPort = upstream.Port };
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "device", RemotePort = 19135, RemoteToken = upstream.Token, RunDir = _dir, Adb = adb,
+        });
+        await server.StartAsync(ct);
+        string path = server.DiscoveryFile!;
+        var owned = Assert.Single(adb.Mappings);
+        switch (failure)
+        {
+            case "list": adb.FailListForwards = true; break;
+            case "remove": adb.FailRemoveForward = true; break;
+            case "changed": adb.Mappings[0] = owned with { Remote = "tcp:19136" }; break;
+            case "ambiguous": adb.Mappings.Add(owned); break;
+        }
+        var preserved = adb.Mappings.ToArray();
+        await server.StopAsync().WaitAsync(Wait, ct);
+        await server.WaitForShutdownAsync(ct).WaitAsync(Wait, ct);
+        Assert.False(File.Exists(path));
+        Assert.Equal(0, server.ForwardedLocalPort);
+        Assert.Equal(preserved, adb.Mappings);
+        if (failure == "remove")
+            Assert.Single(adb.RemovedForwards);
+        else
+            Assert.Empty(adb.RemovedForwards);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ConcurrentShutdownSendsNormalCloseAndBoundsClientDrain(bool acknowledge)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var adb = new MockAdbClient();
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554", RunDir = _dir, Adb = adb, StopVmOnClose = true,
+        });
+        await server.StartAsync(ct);
+        string path = server.DiscoveryFile!;
+        using var partial = new TcpClient();
+        await partial.ConnectAsync("127.0.0.1", server.Port, ct);
+        var stream = partial.GetStream();
+        await stream.WriteAsync("GET /v1 HTTP/1.1\r\n"u8.ToArray(), ct);
+        using var ws = new ClientWebSocket();
+        ws.Options.Proxy = null;
+        await ws.ConnectAsync(new Uri($"{server.Url}?token={server.Token}"), ct);
+        var stop = server.StopAsync();
+        Assert.Same(stop, server.StopAsync());
+        Assert.Same(stop, server.DisposeAsync().AsTask());
+        Assert.Same(stop, server.DisposeAsync().AsTask());
+        var received = await ws.ReceiveAsync(new ArraySegment<byte>(new byte[64]), ct).WaitAsync(Wait, ct);
+        Assert.Equal(WebSocketMessageType.Close, received.MessageType);
+        Assert.Equal(WebSocketCloseStatus.NormalClosure, received.CloseStatus);
+        if (acknowledge)
+            await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", ct);
+        await stop.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        await server.WaitForShutdownAsync(ct).WaitAsync(Wait, ct);
+        Assert.False(File.Exists(path));
+        Assert.Equal("emulator-5554", Assert.Single(adb.KilledEmulators));
+        try
+        {
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], ct).AsTask().WaitAsync(TimeSpan.FromSeconds(1), ct));
+        }
+        catch (IOException) { } // Windows may reset a TCP connection with unread header bytes.
     }
 
     [Fact]
@@ -5255,6 +5540,7 @@ public sealed class AndroidTests : IDisposable
         Assert.Contains("input swipe 1390 632 1390 632 120", adb.ShellCommands);
 
         // 5. Re-poison via a fresh server instance to verify OreUI landscape viewport 2780x1264 too.
+        await server.StopAsync().WaitAsync(Wait, ct); // Release the mock's fixed upstream port before reusing it.
         useOreUi = true;
         await using var server2 = new AndroidProxyServer(new AndroidProxyOptions
         {
@@ -5476,6 +5762,8 @@ public sealed class AndroidTests : IDisposable
                 Serial = "emulator-5554",
                 RemotePort = 19135,
                 RemoteToken = upstream.Token,
+                StopVmOnClose = true,
+                StopAppOnClose = "test.pkg",
                 RunDir = _dir,
                 Adb = adb,
             });
@@ -5494,8 +5782,13 @@ public sealed class AndroidTests : IDisposable
             Assert.True(GameClient.IsOk(closeReply));
             Assert.True((bool?)closeReply["proxyOnly"]);
 
-            await server.WaitForShutdownAsync(ct);
+            await server.DisposeAsync().AsTask().WaitAsync(Wait, ct);
+            await server.WaitForShutdownAsync(ct).WaitAsync(Wait, ct);
             Assert.Equal(0, Volatile.Read(ref upstreamCloseCalls));
+            Assert.Empty(adb.KilledEmulators);
+            Assert.Empty(adb.ForceStoppedApps);
+            Assert.Empty(adb.Mappings);
+            Assert.Null(server.DiscoveryFile);
         }
 
         // 2) Standard op: "close" (without proxyOnly) still forwards close to upstream.
@@ -5661,6 +5954,8 @@ public sealed class AndroidTests : IDisposable
         Assert.Equal("invalid_arg", (string?)(await Send(invalid))["code"]);
         Assert.Equal("batch_too_large", (string?)(await Send(new JsonArray(new JsonNode?[513])))["code"]);
         Assert.Equal(256, (int?)(await Send(clicks))["dispatched"]);
+        // Each tap has a minimum hold. Drain the burst before timing the chord acknowledgement.
+        await session.WaitForCommandsAsync(256, TimeSpan.FromSeconds(20), ct);
         var keys = JsonNode.Parse("""[{"t":"keydown","vk":162},{"t":"keydown","vk":65},{"t":"keyup","vk":162},{"t":"keydown","vk":97},{"t":"char","c":49}]""")!.AsArray();
         Assert.True(GameClient.IsOk(await Send(keys)));
         string[] commands = await session.WaitForCommandsAsync(258, Wait, ct);
@@ -5671,6 +5966,184 @@ public sealed class AndroidTests : IDisposable
         }
         Assert.Equal("cmd input keycombination 113 29", commands[256]);
         Assert.Equal("cmd input text 1", commands[257]);
+    }
+
+    private static Task<JsonObject> SendManagerInput(GameClient client, string events, CancellationToken ct) =>
+        client.CallAsync(new JsonObject
+        {
+            ["op"] = "manager", ["action"] = "input", ["events"] = JsonNode.Parse(events),
+        }, Wait, ct);
+
+    [Fact]
+    public async Task ManagerInputMapsFiveButtonsAndIgnoresOnlyMiddleEdges()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var session = new FakeAndroidInputSession();
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "test-device", RunDir = _dir, Adb = new MockAdbClient { InputSessionFactory = _ => session },
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        var reply = await SendManagerInput(client, """
+            [
+              {"t":"button","button":"right","down":true}, {"t":"button","button":"right","down":false},
+              {"t":"down","button":"x1"}, {"t":"up","button":"x1"},
+              {"t":"button","button":"x2","down":true}, {"t":"button","button":"x2","down":false},
+              {"t":"button","button":"left","down":true,"x":20,"y":40},
+              {"t":"button","button":"middle","down":true,"x":50,"y":60}, {"t":"up","button":"middle"},
+              {"t":"button","button":"left","down":false}, {"t":"raw","dx":1,"dy":2}
+            ]
+            """, ct);
+        Assert.True(GameClient.IsOk(reply));
+        Assert.Equal(5, (int?)reply["dispatched"]);
+        Assert.Equal(2, (int?)reply["ignoredButtons"]);
+        Assert.Equal(1, (int?)reply["ignoredRaw"]);
+        Assert.Equal(new[]
+        {
+            "cmd input keyevent --async 4", "cmd input keyevent --async 4", "cmd input keyevent --async 125",
+            "cmd input touchscreen motionevent DOWN 20 40", "cmd input touchscreen motionevent UP 20 40",
+        }, await session.WaitForCommandsAsync(5, Wait, ct));
+    }
+
+    [Fact]
+    public async Task ManagerInputRejectsMalformedBatchesBeforeAnyStateOrDeviceChange()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var adb = new MockAdbClient();
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "test-device", RunDir = _dir, Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        adb.ShellCommands.Clear();
+        string[] malformed =
+        [
+            """{"t":"button","button":"x3","down":true}""", """{"t":"up","button":"unknown"}""",
+            """{"t":"button","button":"middle"}""", """{"t":"button","button":"right","down":1}""",
+            """{"t":"key"}""", """{"t":"keydown","vk":"65"}""", """{"t":"keyup","vk":255}""",
+            """{"t":"key","vk":65,"down":"true"}""", """{"t":"key","vk":65,"repeat":1}""",
+            """{"t":"keydown","key":"unknown"}""", """{"t":"keyup","code":-1}""",
+            """{"t":"char"}""", """{"t":"char","c":0}""", """{"t":"char","c":65536}""",
+            """{"t":"char","text":""}""", """{"t":"char","c":"A"}""",
+            """{"t":"wheel"}""", """{"t":"wheel","notches":"1"}""", """{"t":"wheel","notches":0}""",
+            """{"t":"wheel","notches":0.5}""", """{"t":"wheel","deltaY":-2147483648}""",
+            """{"t":"wheel","x":30,"notches":1}""", """{"t":"wheel","notches":2147483647}""",
+        ];
+        foreach (string tail in malformed)
+        {
+            var reply = await SendManagerInput(client, $$"""
+                [{"t":"move","x":10,"y":20},{"t":"keydown","vk":65},{"t":"keydown","vk":162},{{tail}}]
+                """, ct);
+            Assert.Equal("invalid_arg", (string?)reply["code"]);
+        }
+        Assert.Equal("invalid_arg", (string?)(await SendManagerInput(client, """[{"t":"down"}]""", ct))["code"]);
+        Assert.DoesNotContain(adb.ShellCommands, s => s.StartsWith("input ", StringComparison.Ordinal));
+        var valid = await SendManagerInput(client, """
+            [{"t":"keydown","vk":66},{"t":"down","button":"x2"},{"t":"up","button":"x2"}]
+            """, ct);
+        Assert.Equal(2, (int?)valid["dispatched"]);
+        Assert.Equal(new[] { "input keyevent 30", "input keyevent 125" },
+            adb.ShellCommands.Where(s => s.StartsWith("input ", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task ManagerInputDuplicateDownPreservesActiveGesture()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var session = new FakeAndroidInputSession();
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "test-device", RunDir = _dir, Adb = new MockAdbClient { InputSessionFactory = _ => session },
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        Task<JsonObject> Send(string events) => SendManagerInput(client, events, ct);
+        Assert.Equal("invalid_arg", (string?)(await Send("""[{"t":"down","x":1,"y":2},{"t":"down"}]"""))["code"]);
+        Assert.True(GameClient.IsOk(await Send("""[{"t":"down","x":10,"y":20}]""")));
+        var duplicate = await Send("""
+            [{"t":"move","x":30,"y":40},{"t":"button","button":"left","down":true,"x":50,"y":60}]
+            """);
+        Assert.Equal("invalid_arg", (string?)duplicate["code"]);
+        Assert.True(GameClient.IsOk(await Send("""[{"t":"up"}]""")));
+        Assert.Equal(new[]
+        {
+            "cmd input touchscreen motionevent DOWN 10 20", "cmd input touchscreen motionevent UP 10 20",
+        }, await session.WaitForCommandsAsync(2, Wait, ct));
+    }
+
+    [Fact]
+    public async Task ManagerInputModifiersAndTouchResetOnReleaseAndAttachedDisconnect()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var session = new FakeAndroidInputSession();
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "test-device", RunDir = _dir, Adb = new MockAdbClient { InputSessionFactory = _ => session },
+        });
+        await server.StartAsync(ct);
+        await using (var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct))
+        {
+            Assert.True(GameClient.IsOk(await client.CallAsync(new JsonObject
+            {
+                ["op"] = "manager", ["action"] = "attach",
+            }, Wait, ct)));
+            var reply = await SendManagerInput(client, """
+                [
+                  {"t":"keydown","vk":162},{"t":"keydown","vk":65},{"t":"char","c":1},{"t":"key","vk":162},
+                  {"t":"keydown","vk":161},{"t":"keydown","vk":50},{"t":"char","c":64},{"t":"keyup","vk":161},
+                  {"t":"key","vk":163,"down":true},{"t":"key","vk":65,"down":true},
+                  {"t":"down","x":11,"y":22},{"t":"release"},
+                  {"t":"keydown","vk":99},{"t":"char","c":51},
+                  {"t":"keydown","vk":163},{"t":"keydown","vk":160},{"t":"down","x":33,"y":44}
+                ]
+                """, ct);
+            Assert.True(GameClient.IsOk(reply));
+            Assert.Equal(6, (int?)reply["dispatched"]);
+        }
+        await session.WaitForCommandsAsync(8, Wait, ct); // CANCEL follows the attached socket closing.
+        await using var next = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        Assert.Empty((await next.CallAsync("state", Wait, ct))["held"]!["keys"]!.AsArray());
+        Assert.True(GameClient.IsOk(await SendManagerInput(next, """[{"t":"keydown","vk":65}]""", ct)));
+        Assert.Equal(new[]
+        {
+            "cmd input keycombination 113 29", "cmd input text @", "cmd input keycombination 114 29",
+            "cmd input touchscreen motionevent DOWN 11 22", "cmd input touchscreen motionevent CANCEL 11 22",
+            "cmd input text 3", "cmd input touchscreen motionevent DOWN 33 44",
+            "cmd input touchscreen motionevent CANCEL 33 44", "cmd input keyevent --async 29",
+        }, await session.WaitForCommandsAsync(9, Wait, ct));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ManagerInputReportsFailedKeyCombinationWithoutInjectingPlainKey(bool persistent)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var session = new FakeAndroidInputSession { SupportsKeyCombination = false };
+        var adb = new MockAdbClient
+        {
+            InputSessionFactory = _ => persistent ? session : null,
+            CustomShell = cmd => cmd.StartsWith("input keycombination ", StringComparison.Ordinal) ? (1, "", "unsupported") : null,
+        };
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "test-device", RunDir = _dir, Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        var reply = await SendManagerInput(client, """
+            [{"t":"keydown","vk":162},{"t":"keydown","vk":65},{"t":"release"}]
+            """, ct);
+        Assert.False(GameClient.IsOk(reply));
+        Assert.Equal("unsupported", (string?)reply["code"]);
+        Assert.Contains("keycombination", (string?)reply["error"]);
+        if (persistent)
+            Assert.Equal(new[] { "cmd input keycombination 113 29" }, session.SnapshotCommands());
+        else
+            Assert.Equal(new[] { "input keycombination 113 29" },
+                adb.ShellCommands.Where(s => s.StartsWith("input ", StringComparison.Ordinal)));
     }
 
     [Fact]

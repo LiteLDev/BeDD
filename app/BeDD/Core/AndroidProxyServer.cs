@@ -52,7 +52,10 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     private readonly IEmulatorWindowController _emulatorWindow;
     private readonly string _runDir;
     private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+    private readonly object _lifecycleLock = new();
     private readonly CancellationTokenSource _stop = new();
+    private readonly CancellationTokenSource _abortClients = new();
+    private readonly ConcurrentDictionary<TcpClient, Task> _clientTasks = new();
     private readonly TaskCompletionSource _shutdownTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly List<WebSocket> _clients = [];
     private readonly ConcurrentDictionary<WebSocket, SemaphoreSlim> _clientSendGates = new();
@@ -128,7 +131,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         int X2 = 0,
         int Y2 = 0,
         int Param = 0,
-        string? Text = null);
+        string? Text = null,
+        TaskCompletionSource<bool>? ChordResult = null);
 
     private long _syntheticCount;
     private int _mgrPointerX;
@@ -160,16 +164,17 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     private Task _tapPumpLoop = Task.CompletedTask;
     private Task _frameStreamPumpLoop = Task.CompletedTask;
     private Task _autoDiscoverLoop = Task.CompletedTask;
-    private GameClient? _upstream;
+    private volatile GameClient? _upstream;
     private bool _initialRenderDistanceSent;
     private int _effectiveRemotePort;
     private volatile string? _effectiveRemoteToken;
     private volatile string? _discoverySource;
-    private int _forwardedLocalPort;
+    private volatile AdbForward? _ownedForward;
     private string? _discoveryFile;
     private long _idleSince;
     private bool _started;
     private int _stopped;
+    private volatile bool _retireOnly;
     private int _lastDownX;
     private int _lastDownY;
     private bool _hasDown;
@@ -209,35 +214,30 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     public bool IsHybrid => Volatile.Read(ref _effectiveRemotePort) > 0;
     public string BridgeMode => IsHybrid ? "hybrid" : "adb";
     public string? DiscoverySource => _discoverySource;
-    public int ForwardedLocalPort => Volatile.Read(ref _forwardedLocalPort);
+    public int ForwardedLocalPort => _ownedForward?.LocalPort ?? 0;
     public bool UpstreamConnected => _upstream?.IsOpen == true;
     public string? DiscoveryFile => _discoveryFile;
     public GameEndpoint? Endpoint { get; private set; }
 
     public async Task StartAsync(CancellationToken cancel = default)
     {
-        _listener.Start();
-        Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        lock (_lifecycleLock)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _stopped) != 0, this);
+            _listener.Start();
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+        }
 
         try
         {
-            if (Volatile.Read(ref _effectiveRemotePort) <= 0 && _options.AutoDiscover)
+            NativeModEndpoint? discovered = null;
+            if (!IsHybrid && _options.AutoDiscover)
             {
                 try
                 {
-                    var discovered = _adb.DiscoverNativeEndpoint(Serial);
-                    if (discovered is { Port: > 0 })
-                    {
-                        Volatile.Write(ref _effectiveRemotePort, discovered.Port);
-                        _effectiveRemoteToken = string.IsNullOrEmpty(discovered.Token) ? _options.RemoteToken : discovered.Token;
-                        _discoverySource = discovered.Source;
-                        _options.Log?.Invoke(
-                            $"auto-discovered native BeDD endpoint on port {discovered.Port} (source: {discovered.Source}, pid: {discovered.Pid})");
-                    }
-                    else
-                    {
+                    discovered = _adb.DiscoverNativeEndpoint(Serial);
+                    if (discovered is not { Port: > 0 })
                         _options.Log?.Invoke("no native BeDD endpoint auto-discovered; staying in adb mode");
-                    }
                 }
                 catch (Exception e)
                 {
@@ -245,33 +245,32 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 }
             }
 
-            if (IsHybrid)
-            {
-                int remotePort = Volatile.Read(ref _effectiveRemotePort);
-                int localPort = _adb.Forward(Serial, 0, remotePort);
-                Volatile.Write(ref _forwardedLocalPort, localPort);
-                _options.Log?.Invoke($"adb forward tcp:{localPort} -> tcp:{remotePort}");
-                await TryConnectUpstreamAsync(cancel).ConfigureAwait(false);
-            }
+            if (IsHybrid || discovered is { Port: > 0 })
+                await TryConnectUpstreamAsync(cancel, discovered).ConfigureAwait(false);
 
-            _idleSince = Environment.TickCount64;
-            _tapPumpLoop = Task.Run(() => TapPumpLoopAsync(_stop.Token));
-            _frameStreamPumpLoop = Task.Run(() => FrameStreamPumpLoopAsync(_stop.Token));
-            _acceptLoop = Task.Run(() => AcceptLoopAsync(_stop.Token));
-            cancel.ThrowIfCancellationRequested();
-            if (_options.ReplaceExisting)
+            // Stop must see all published loops and the discovery file, or none of them.
+            lock (_lifecycleLock)
             {
-                var previous = ProxyRegistration.Publish(_runDir, Serial, () => Endpoint = WriteDiscoveryFile());
-                foreach (var old in previous)
-                    _ = ClosePreviousProxyAsync(old);
+                cancel.ThrowIfCancellationRequested();
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _stopped) != 0, this);
+                _idleSince = Environment.TickCount64;
+                _tapPumpLoop = Task.Run(() => TapPumpLoopAsync(_stop.Token));
+                _frameStreamPumpLoop = Task.Run(() => FrameStreamPumpLoopAsync(_stop.Token));
+                _acceptLoop = Task.Run(() => AcceptLoopAsync(_stop.Token));
+                if (_options.ReplaceExisting)
+                {
+                    var previous = ProxyRegistration.Publish(_runDir, Serial, () => Endpoint = WriteDiscoveryFile());
+                    foreach (var old in previous)
+                        _ = ClosePreviousProxyAsync(old);
+                }
+                else
+                    Endpoint = WriteDiscoveryFile();
+                _started = true;
+                if (_options.IdleTimeout is { } timeout)
+                    _ = ExpireWhenIdleAsync(timeout, _stop.Token);
+                if (_options.AutoDiscover)
+                    _autoDiscoverLoop = Task.Run(() => AutoDiscoverLoopAsync(_stop.Token));
             }
-            else
-                Endpoint = WriteDiscoveryFile();
-            _started = true;
-            if (_options.IdleTimeout is { } timeout)
-                _ = ExpireWhenIdleAsync(timeout, _stop.Token);
-            if (_options.AutoDiscover)
-                _autoDiscoverLoop = Task.Run(() => AutoDiscoverLoopAsync(_stop.Token));
         }
         catch
         {
@@ -322,68 +321,100 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
     public Task StopAsync() => StopInternalAsync(proxyOnly: false);
 
-    private async Task StopInternalAsync(bool proxyOnly)
+    private Task StopInternalAsync(bool proxyOnly, bool closeUpstream = false)
     {
-        if (Interlocked.Exchange(ref _stopped, 1) != 0)
-            return;
+        if (proxyOnly)
+            _retireOnly = true;
+        lock (_lifecycleLock)
+        {
+            if (Volatile.Read(ref _stopped) != 0)
+                return _shutdownTcs.Task;
+            Volatile.Write(ref _stopped, 1);
+        }
+        _ = CompleteShutdownAsync(closeUpstream);
+        return _shutdownTcs.Task;
+    }
 
+    public ValueTask DisposeAsync() => new(StopAsync());
+
+    private async Task CompleteShutdownAsync(bool closeUpstream)
+    {
         try
-        {
-            _stop.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-
-        _tapChannel.Writer.TryComplete();
-
-        try
-        {
-            _listener.Stop();
-        }
-        catch (SocketException)
-        {
-        }
-
-        WebSocket[] active;
-        lock (_clients)
-            active = [.. _clients];
-        foreach (var ws in active)
         {
             try
             {
-                if (ws.State == WebSocketState.Open)
-                {
-                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
-                    if (_clientSendGates.TryGetValue(ws, out var gate))
-                    {
-                        await gate.WaitAsync(cts.Token).ConfigureAwait(false);
-                        try
-                        {
-                            if (ws.State == WebSocketState.Open)
-                                await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "proxy stopping", cts.Token).ConfigureAwait(false);
-                        }
-                        finally
-                        {
-                            try
-                            {
-                                gate.Release();
-                            }
-                            catch (ObjectDisposedException)
-                            {
-                            }
-                        }
-                    }
-                    else
-                    {
-                        await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "proxy stopping", cts.Token).ConfigureAwait(false);
-                    }
-                }
+                await StopCoreAsync(closeUpstream).ConfigureAwait(false);
             }
-            catch (Exception)
+            finally
             {
+                DeleteDiscoveryFile();
+                _stop.Dispose();
+                _abortClients.Dispose();
+                _upstreamGate.Dispose();
+                _frameStreamSignal.Dispose();
+            }
+            _shutdownTcs.TrySetResult();
+        }
+        catch (Exception e)
+        {
+            _shutdownTcs.TrySetException(e);
+        }
+    }
+
+    private static async Task CloseClientOutputAsync(WebSocket ws, SemaphoreSlim gate)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+        try
+        {
+            await gate.WaitAsync(timeout.Token).ConfigureAwait(false);
+            try
+            {
+                if (ws.State is WebSocketState.Open or WebSocketState.CloseReceived)
+                    await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "proxy stopping", timeout.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                gate.Release();
             }
         }
+        catch (Exception e) when (e is OperationCanceledException or WebSocketException or IOException or SocketException or InvalidOperationException)
+        {
+        }
+    }
+
+    private async Task DrainClientsAsync()
+    {
+        // The accept loop has exited. A handshake finishing after this snapshot sends
+        // its own close frame; all accepted TCP connections are included in the drain.
+        var clients = _clientTasks.ToArray();
+        await Task.WhenAll(_clientSendGates.ToArray().Select(pair => CloseClientOutputAsync(pair.Key, pair.Value)))
+            .ConfigureAwait(false);
+        var drained = Task.WhenAll(clients.Select(pair => pair.Value));
+        try
+        {
+            await drained.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            _abortClients.Cancel();
+            foreach (var (tcp, task) in clients)
+            {
+                if (!task.IsCompleted)
+                    tcp.Dispose();
+            }
+            // A synchronous device operation can outlive its transport.
+            try { await drained.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false); }
+            catch (Exception) { }
+        }
+        catch (Exception) { }
+    }
+
+    private async Task StopCoreAsync(bool closeUpstream)
+    {
+        _stop.Cancel();
+        _tapChannel.Writer.TryComplete();
+        try { _listener.Stop(); }
+        catch (SocketException) { }
 
         try
         {
@@ -393,25 +424,11 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         {
         }
 
-        try
-        {
-            await _tapPumpLoop.ConfigureAwait(false);
-        }
-        catch (Exception)
-        {
-        }
+        await DrainClientsAsync().ConfigureAwait(false);
 
         try
         {
-            await _frameStreamPumpLoop.ConfigureAwait(false);
-        }
-        catch (Exception)
-        {
-        }
-
-        try
-        {
-            await _autoDiscoverLoop.ConfigureAwait(false);
+            await Task.WhenAll(_tapPumpLoop, _frameStreamPumpLoop, _autoDiscoverLoop).ConfigureAwait(false);
         }
         catch (Exception)
         {
@@ -469,17 +486,24 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             }
         }
 
-        if (_upstream is not null)
+        await _upstreamGate.WaitAsync().ConfigureAwait(false);
+        try
         {
-            UnhookUpstreamEvents(_upstream);
-            try
+            if (closeUpstream && !_retireOnly && _upstream is { IsOpen: true } up)
             {
-                await _upstream.DisposeAsync().ConfigureAwait(false);
+                try
+                {
+                    await up.CallAsync(new JsonObject { ["op"] = "close" }, TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                }
+                catch (Exception) { }
             }
-            catch (Exception)
-            {
-            }
-            _upstream = null;
+            try { await DisposeUpstreamLockedAsync().ConfigureAwait(false); }
+            catch (Exception) { }
+            ReleaseForwardLocked();
+        }
+        finally
+        {
+            _upstreamGate.Release();
         }
 
         _tapSubscribers.Clear();
@@ -490,13 +514,9 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         }
         _clientSendGates.Clear();
 
-        int fwd = Interlocked.Exchange(ref _forwardedLocalPort, 0);
-        if (fwd > 0)
-            _adb.RemoveForward(Serial, fwd);
-
         RestoreCloakedWindow();
 
-        if (_started && !proxyOnly)
+        if (_started && !_retireOnly)
         {
             if (!string.IsNullOrWhiteSpace(_options.StopAppOnClose))
             {
@@ -522,17 +542,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 }
             }
         }
-
-        DeleteDiscoveryFile();
-        _shutdownTcs.TrySetResult();
-    }
-
-    public async ValueTask DisposeAsync()
-    {
-        await StopAsync().ConfigureAwait(false);
-        _stop.Dispose();
-        _upstreamGate.Dispose();
-        _frameStreamSignal.Dispose();
     }
 
     private string BuildInstanceName()
@@ -586,15 +595,112 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         }
     }
 
-    private async Task<GameClient?> TryConnectUpstreamAsync(CancellationToken cancel)
+    // Forward ownership only changes under _upstreamGate. ADB removes by local port,
+    // so a duplicate listener (even on a different device) is unsafe to remove or reuse.
+    private bool IsCurrentForwardLocked(AdbForward owned)
     {
-        if (!IsHybrid || ForwardedLocalPort <= 0)
+        try
+        {
+            bool found = false;
+            foreach (var entry in _adb.ListForwards())
+            {
+                if (entry.LocalPort != owned.LocalPort)
+                    continue;
+                if (found || entry != owned)
+                    return false;
+                found = true;
+            }
+            return found;
+        }
+        catch (Exception e)
+        {
+            _options.Log?.Invoke($"could not verify adb forward tcp:{owned.LocalPort}: {e.Message}");
+            return false;
+        }
+    }
+
+    private void ReleaseForwardLocked()
+    {
+        var owned = _ownedForward;
+        _ownedForward = null;
+        if (owned is null || !IsCurrentForwardLocked(owned))
+            return;
+        try
+        {
+            _adb.RemoveForward(owned.Serial, owned.LocalPort);
+        }
+        catch (Exception e)
+        {
+            _options.Log?.Invoke($"could not remove adb forward tcp:{owned.LocalPort}: {e.Message}");
+        }
+    }
+
+    private async Task DisposeUpstreamLockedAsync()
+    {
+        var client = _upstream;
+        if (client is null)
+            return;
+        _upstream = null;
+        UnhookUpstreamEvents(client);
+        await client.DisposeAsync().ConfigureAwait(false);
+    }
+
+    private async Task<GameClient?> TryConnectUpstreamAsync(CancellationToken cancel, NativeModEndpoint? discovered = null)
+    {
+        if (Volatile.Read(ref _stopped) != 0 || (!IsHybrid && discovered is null))
             return null;
 
         await _upstreamGate.WaitAsync(cancel).ConfigureAwait(false);
         try
         {
-            return await TryConnectUpstreamLockedAsync(cancel).ConfigureAwait(false);
+            if (Volatile.Read(ref _stopped) != 0)
+                return null;
+            if (_upstream is { IsOpen: true })
+                return _upstream;
+
+            await DisposeUpstreamLockedAsync().ConfigureAwait(false);
+            int previousRemote = Volatile.Read(ref _effectiveRemotePort);
+            int remote = discovered?.Port ?? previousRemote;
+            if (discovered is not null)
+            {
+                if (remote != previousRemote)
+                    ReleaseForwardLocked();
+                Volatile.Write(ref _effectiveRemotePort, remote);
+                _effectiveRemoteToken = string.IsNullOrEmpty(discovered.Token) ? _options.RemoteToken : discovered.Token;
+                _discoverySource = discovered.Source;
+                _options.Log?.Invoke(
+                    $"auto-discovered native BeDD endpoint on port {remote} (source: {discovered.Source}, pid: {discovered.Pid})");
+            }
+
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(cancel, _stop.Token);
+            var token = attempt.Token;
+            if (_ownedForward is { } cached)
+            {
+                if (cached.RemotePort == remote && IsCurrentForwardLocked(cached))
+                {
+                    var connected = await ConnectLockedAsync(cached.LocalPort, token).ConfigureAwait(false);
+                    if (connected is not null)
+                        return connected;
+                    // The target may have changed during the connection attempt. Verify again.
+                    ReleaseForwardLocked();
+                }
+                else
+                    _ownedForward = null;
+            }
+
+            token.ThrowIfCancellationRequested();
+            int local = _adb.Forward(Serial, 0, remote);
+            _ownedForward = new AdbForward(Serial, local, $"tcp:{remote}");
+            try
+            {
+                _options.Log?.Invoke($"adb forward tcp:{local} -> tcp:{remote}");
+                return await ConnectLockedAsync(local, token).ConfigureAwait(false);
+            }
+            finally
+            {
+                if (_upstream is null)
+                    ReleaseForwardLocked();
+            }
         }
         finally
         {
@@ -602,20 +708,9 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         }
     }
 
-    private async Task<GameClient?> TryConnectUpstreamLockedAsync(CancellationToken cancel)
+    private async Task<GameClient?> ConnectLockedAsync(int localPort, CancellationToken cancel)
     {
-        int localPort = ForwardedLocalPort;
-        if (!IsHybrid || localPort <= 0)
-            return null;
-
-        if (_upstream is { IsOpen: true })
-            return _upstream;
-        if (_upstream is not null)
-        {
-            UnhookUpstreamEvents(_upstream);
-            await _upstream.DisposeAsync().ConfigureAwait(false);
-            _upstream = null;
-        }
+        cancel.ThrowIfCancellationRequested();
         _initialRenderDistanceSent = false;
         var ep = new GameEndpoint
         {
@@ -688,76 +783,9 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             if (discovered is not { Port: > 0 })
                 continue;
 
-            bool gateEntered = false;
             try
             {
-                await _upstreamGate.WaitAsync(cancel).ConfigureAwait(false);
-                gateEntered = true;
-
-                if (_upstream is { IsOpen: true } || Volatile.Read(ref _stopped) != 0)
-                    continue;
-
-                int currentRemote = Volatile.Read(ref _effectiveRemotePort);
-                int currentForward = Volatile.Read(ref _forwardedLocalPort);
-                string newToken = string.IsNullOrEmpty(discovered.Token) ? (_options.RemoteToken ?? "") : discovered.Token;
-                bool reusedForward = discovered.Port == currentRemote && currentForward > 0;
-
-                if (!reusedForward)
-                {
-                    int newForward = _adb.Forward(Serial, 0, discovered.Port);
-                    int oldForward = Interlocked.Exchange(ref _forwardedLocalPort, newForward);
-                    if (oldForward > 0 && oldForward != newForward)
-                        _adb.RemoveForward(Serial, oldForward);
-
-                    Volatile.Write(ref _effectiveRemotePort, discovered.Port);
-                    _effectiveRemoteToken = newToken;
-                    _discoverySource = discovered.Source;
-                    _options.Log?.Invoke(
-                        $"auto-discovered native BeDD endpoint on port {discovered.Port} (source: {discovered.Source}, pid: {discovered.Pid}); adb forward tcp:{newForward} -> tcp:{discovered.Port}");
-                }
-                else
-                {
-                    _effectiveRemoteToken = newToken;
-                    _discoverySource = discovered.Source;
-                }
-
-                var connected = await TryConnectUpstreamLockedAsync(cancel).ConfigureAwait(false);
-                if (connected is null && reusedForward)
-                {
-                    int staleForward = Interlocked.Exchange(ref _forwardedLocalPort, 0);
-                    if (staleForward > 0)
-                    {
-                        try
-                        {
-                            _adb.RemoveForward(Serial, staleForward);
-                        }
-                        catch (Exception)
-                        {
-                        }
-                        _options.Log?.Invoke(
-                            $"removed stale adb forward tcp:{staleForward} -> tcp:{discovered.Port}; re-establishing");
-                    }
-
-                    int freshForward = _adb.Forward(Serial, 0, discovered.Port);
-                    Volatile.Write(ref _forwardedLocalPort, freshForward);
-                    _options.Log?.Invoke(
-                        $"re-established adb forward tcp:{freshForward} -> tcp:{discovered.Port}");
-                    var retryConnected = await TryConnectUpstreamLockedAsync(cancel).ConfigureAwait(false);
-                    if (retryConnected is null)
-                    {
-                        int failedForward = Interlocked.Exchange(ref _forwardedLocalPort, 0);
-                        if (failedForward > 0)
-                        {
-                            try
-                            {
-                                _adb.RemoveForward(Serial, failedForward);
-                            }
-                            catch (Exception)
-                            {
-                            }
-                        }
-                    }
-                }
+                await TryConnectUpstreamAsync(cancel, discovered).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -766,19 +794,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             catch (Exception e)
             {
                 _options.Log?.Invoke($"native endpoint auto-discovery loop error: {e.Message}");
-            }
-            finally
-            {
-                if (gateEntered)
-                {
-                    try
-                    {
-                        _upstreamGate.Release();
-                    }
-                    catch (ObjectDisposedException)
-                    {
-                    }
-                }
             }
         }
     }
@@ -897,7 +912,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
     private async Task TapPumpLoopAsync(CancellationToken cancel)
     {
-        using var sendTimeout = new ReusableSendTimeout(cancel);
+        using var sendTimeout = new ReusableSendTimeout(_abortClients.Token);
         try
         {
             while (await _tapChannel.Reader.WaitToReadAsync(cancel).ConfigureAwait(false))
@@ -909,6 +924,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
                     foreach (var (ws, sendGate) in _tapSubscribers)
                     {
+                        cancel.ThrowIfCancellationRequested();
                         bool sent = await TrySendClientFrameAsync(ws, sendGate, item.Payload, item.Type, sendTimeout).ConfigureAwait(false);
                         if (!sent && RemoveTapSubscriber(ws) && Volatile.Read(ref _stopped) == 0 && IsHybrid)
                             _ = Task.Run(UnsubscribeUpstreamBestEffortAsync);
@@ -926,7 +942,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
     private async Task FrameStreamPumpLoopAsync(CancellationToken cancel)
     {
-        using var sendTimeout = new ReusableSendTimeout(cancel);
+        using var sendTimeout = new ReusableSendTimeout(_abortClients.Token);
         try
         {
             while (!cancel.IsCancellationRequested)
@@ -953,6 +969,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                             var payload = frame.AsMemory(0, frameLen);
                             foreach (var (ws, sendGate) in _frameStreamSubscribers)
                             {
+                                cancel.ThrowIfCancellationRequested();
                                 bool sent = await TrySendClientFrameAsync(ws, sendGate, payload, WebSocketMessageType.Binary, sendTimeout).ConfigureAwait(false);
                                 if (!sent && RemoveFrameStreamSubscriber(ws) && Volatile.Read(ref _stopped) == 0 && IsHybrid)
                                     _ = Task.Run(StopUpstreamFrameStreamBestEffortAsync);
@@ -1200,17 +1217,27 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             {
                 return;
             }
-            _ = Task.Run(() => ServeClientAsync(tcp, cancel));
+            var task = Task.Run(() => ServeClientAsync(tcp, cancel));
+            _clientTasks[tcp] = task;
+            _ = ObserveClientAsync(tcp, task);
         }
     }
 
-    private async Task ServeClientAsync(TcpClient tcp, CancellationToken cancel)
+    private async Task ObserveClientAsync(TcpClient tcp, Task task)
+    {
+        try { await task.ConfigureAwait(false); }
+        catch (Exception e) when (e is IOException or SocketException or OperationCanceledException or ObjectDisposedException) { }
+        catch (Exception e) { _options.Log?.Invoke($"client failed: {e.Message}"); }
+        finally { _clientTasks.TryRemove(tcp, out _); }
+    }
+
+    private async Task ServeClientAsync(TcpClient tcp, CancellationToken stopAccepting)
     {
         using var tcpOwner = tcp;
         tcp.NoDelay = true;
         var stream = tcp.GetStream();
 
-        if (!await HandshakeAsync(stream, cancel).ConfigureAwait(false))
+        if (!await HandshakeAsync(stream, stopAccepting).ConfigureAwait(false))
             return;
 
         using var ws = WebSocket.CreateFromStream(stream, new WebSocketCreationOptions
@@ -1220,7 +1247,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         });
         using var sendGate = new SemaphoreSlim(1, 1);
         using var opConcurrency = new SemaphoreSlim(8, 8);
-        using var clientCts = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        using var clientCts = CancellationTokenSource.CreateLinkedTokenSource(_abortClients.Token);
         var clientToken = clientCts.Token;
         var opLock = new object();
         int activeOps = 0;
@@ -1232,9 +1259,11 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             _clients.Add(ws);
         try
         {
+            if (stopAccepting.IsCancellationRequested)
+                await CloseClientOutputAsync(ws, sendGate).ConfigureAwait(false);
             var msgBuf = new ArrayBufferWriter<byte>(4096);
             var chunk = new byte[16384];
-            while (ws.State == WebSocketState.Open && !clientToken.IsCancellationRequested)
+            while ((ws.State is WebSocketState.Open or WebSocketState.CloseSent) && !clientToken.IsCancellationRequested)
             {
                 msgBuf.Clear();
                 ValueWebSocketReceiveResult r;
@@ -1248,7 +1277,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                             await sendGate.WaitAsync(clientToken).ConfigureAwait(false);
                             try
                             {
-                                await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", clientToken).ConfigureAwait(false);
+                                if (ws.State == WebSocketState.CloseReceived)
+                                    await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", clientToken).ConfigureAwait(false);
                             }
                             finally
                             {
@@ -1273,7 +1303,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                     msgBuf.Write(chunk.AsSpan(0, r.Count));
                 } while (!r.EndOfMessage);
 
-                if (r.MessageType != WebSocketMessageType.Text)
+                if (stopAccepting.IsCancellationRequested || r.MessageType != WebSocketMessageType.Text)
                     continue;
 
                 JsonObject? req;
@@ -1307,18 +1337,17 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                         await sendGate.WaitAsync(clientToken).ConfigureAwait(false);
                         try
                         {
+                            // A caller may dispose immediately upon receiving the retirement reply.
+                            if (triggerClose && closeProxyOnly)
+                                _retireOnly = true;
                             if (ws.State == WebSocketState.Open)
                                 await ws.SendAsync(payload, WebSocketMessageType.Text, endOfMessage: true, clientToken).ConfigureAwait(false);
                         }
                         finally
                         {
                             sendGate.Release();
-                        }
-
-                        if (triggerClose)
-                        {
-                            try { clientCts.Cancel(); } catch (ObjectDisposedException) { }
-                            _ = Task.Run(() => ShutdownAfterCloseAsync(closeProxyOnly));
+                            if (triggerClose)
+                                _ = StopInternalAsync(closeProxyOnly, closeUpstream: true);
                         }
                     }
                     catch (Exception e) when (e is WebSocketException or IOException or OperationCanceledException or ObjectDisposedException)
@@ -1404,21 +1433,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             if (shouldStopFrameStream)
                 _ = Task.Run(StopUpstreamFrameStreamBestEffortAsync);
         }
-    }
-
-    private async Task ShutdownAfterCloseAsync(bool proxyOnly = false)
-    {
-        if (!proxyOnly && IsHybrid && _upstream is { IsOpen: true } up)
-        {
-            try
-            {
-                await up.CallAsync(new JsonObject { ["op"] = "close" }, TimeSpan.FromSeconds(2)).ConfigureAwait(false);
-            }
-            catch (Exception)
-            {
-            }
-        }
-        await StopInternalAsync(proxyOnly).ConfigureAwait(false);
     }
 
     private async Task<bool> HandshakeAsync(NetworkStream stream, CancellationToken cancel)
@@ -1550,7 +1564,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             "Connection: Upgrade\r\n" +
             "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
         await stream.WriteAsync(Encoding.ASCII.GetBytes(response), ct).ConfigureAwait(false);
-        await stream.FlushAsync(ct).ConfigureAwait(false);
         return true;
     }
 
@@ -5011,7 +5024,13 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             }
             case "input":
             {
-                return HandleManagerInput(req);
+                // Only chords need device confirmation. Wait outside the batch lock so other
+                // clients can still queue input or release held keys while the worker drains.
+                var chords = new List<Task<bool>>();
+                var reply = HandleManagerInput(req, chords);
+                if (chords.Count != 0 && (await Task.WhenAll(chords).WaitAsync(cancel).ConfigureAwait(false)).Contains(false))
+                    return Error("unsupported", "Android input keycombination failed or is unavailable; other events may have run");
+                return reply;
             }
             case "audio":
             {
@@ -5355,11 +5374,20 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 break;
             }
             case ManagerInputKind.Chord:
-                if (session.TryExecute($"cmd input keycombination {action.X1} {action.Param}"))
-                    Interlocked.Increment(ref _syntheticCount);
-                else
-                    _options.Log?.Invoke("Android input keycombination failed");
+            {
+                bool ok = false;
+                try
+                {
+                    ok = session.TryExecute($"cmd input keycombination {action.X1} {action.Param}");
+                    if (ok)
+                        Interlocked.Increment(ref _syntheticCount);
+                }
+                finally
+                {
+                    action.ChordResult!.TrySetResult(ok);
+                }
                 break;
+            }
             case ManagerInputKind.KeyEvent:
             {
                 bool ok;
@@ -5421,7 +5449,77 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     private static bool IsRepeatableNavigationOrEditVk(int vk) =>
         vk is 0x08 or 0x0D or 0x20 or 0x21 or 0x22 or 0x25 or 0x26 or 0x27 or 0x28 or 0x2E;
 
-    private JsonObject HandleManagerInput(JsonObject req)
+    private enum ManagerButtonAction { Invalid, TouchDown, TouchUp, Back, Forward, NavigationUp, Ignored }
+
+    private readonly record struct ManagerEvent(string Type, JsonObject Data,
+        ManagerButtonAction Button = default, int Notches = 0, int Delta = 0);
+
+    private static ManagerButtonAction ParseManagerButton(JsonObject ev, string type)
+    {
+        bool down = type == "down";
+        if (type == "button" && !TryGetBool(ev, "down", out down))
+            return ManagerButtonAction.Invalid;
+        string name = "left";
+        if (ev.ContainsKey("button"))
+        {
+            if (ev["button"] is not JsonValue value || !value.TryGetValue<string>(out var button))
+                return ManagerButtonAction.Invalid;
+            name = button.Trim().ToLowerInvariant();
+        }
+        return name switch
+        {
+            "left" => down ? ManagerButtonAction.TouchDown : ManagerButtonAction.TouchUp,
+            "right" or "x1" => down ? ManagerButtonAction.Back : ManagerButtonAction.NavigationUp,
+            "x2" => down ? ManagerButtonAction.Forward : ManagerButtonAction.NavigationUp,
+            "middle" => ManagerButtonAction.Ignored,
+            _ => ManagerButtonAction.Invalid,
+        };
+    }
+
+    private static bool TryManagerInt(JsonObject ev, string field, out int value)
+    {
+        value = 0;
+        return ev[field] is JsonValue v && TryIntValue(v, out value);
+    }
+
+    private static bool ValidManagerKey(JsonObject ev)
+    {
+        if ((ev.ContainsKey("down") && !TryGetBool(ev, "down", out _)) ||
+            (ev.ContainsKey("repeat") && !TryGetBool(ev, "repeat", out _)))
+            return false;
+        // Unmapped Windows keys (e.g. OEM punctuation) still have a corresponding WM_CHAR.
+        if (ev.ContainsKey("vk") && (!TryManagerInt(ev, "vk", out int vk) || vk is < 1 or > 254))
+            return false;
+        if (ev.ContainsKey("code") && (!TryManagerInt(ev, "code", out int code) || code < 0))
+            return false;
+        if (ev.ContainsKey("key"))
+        {
+            if (ev["key"] is not JsonValue key)
+                return false;
+            if (TryIntValue(key, out int number))
+                return number >= 0;
+            return key.TryGetValue<string>(out var name) && TryMapKeyNameToAndroidKeyCode(name, out _);
+        }
+        return ev.ContainsKey("vk") || ev.ContainsKey("code");
+    }
+
+    private static bool TryManagerWheel(JsonObject ev, out int notches, out int delta)
+    {
+        notches = delta = 0;
+        if (ev.ContainsKey("notches"))
+        {
+            if (!TryManagerInt(ev, "notches", out notches) || notches == 0 || Math.Abs((long)notches) > int.MaxValue / 120)
+                return false;
+            delta = -notches * 120;
+            return true;
+        }
+        if (!TryManagerInt(ev, ev.ContainsKey("deltaY") ? "deltaY" : "delta", out delta) || delta is 0 or int.MinValue)
+            return false;
+        notches = Math.Sign(-delta) * Math.Max(1, Math.Abs(delta) / 120);
+        return true;
+    }
+
+    private JsonObject HandleManagerInput(JsonObject req, List<Task<bool>> chords)
     {
         if (req["events"] is not JsonArray events)
             return Error("invalid_arg", "manager input requires an 'events' array");
@@ -5441,45 +5539,70 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 knownPointer = _mgrHasPointer;
                 pressed = _mgrPointerDown;
             }
+            var batch = new List<ManagerEvent>(events.Count);
             foreach (var item in events)
             {
                 if (item is not JsonObject ev || (ev["t"] ?? ev["type"]) is not JsonValue value ||
-                    !value.TryGetValue<string>(out var kind) ||
-                    kind.Trim().ToLowerInvariant() is not ("down" or "up" or "button" or "move" or "wheel" or
-                        "key" or "keydown" or "keyup" or "char" or "raw" or "release"))
+                    !value.TryGetValue<string>(out var kind))
                     return Error("invalid_arg", "unsupported manager input event");
                 string type = kind.Trim().ToLowerInvariant();
-                if (type == "release")
-                    pressed = false;
-                if (type is not ("down" or "up" or "button" or "move"))
-                    continue;
-                bool x = TryGetCoord(ev, "x", out _);
-                bool y = TryGetCoord(ev, "y", out _);
-                if (x != y || (!x && (type == "move" || ev.ContainsKey("x") || ev.ContainsKey("y"))))
-                    return Error("invalid_arg", "pointer coordinates require both x and y");
-                if (type == "move")
+                bool position = ev.ContainsKey("x") || ev.ContainsKey("y");
+                if ((type == "move" || (position && type is "down" or "up" or "button" or "wheel")) &&
+                    (!TryManagerInt(ev, "x", out _) || !TryManagerInt(ev, "y", out _)))
+                    return Error("invalid_arg", "pointer coordinates require both integer x and y");
+                switch (type)
                 {
-                    knownPointer = true;
-                    continue;
+                    case "release":
+                        pressed = false;
+                        break;
+                    case "raw":
+                        break;
+                    case "move":
+                        knownPointer = true;
+                        break;
+                    case "button":
+                    case "down":
+                    case "up":
+                        var button = ParseManagerButton(ev, type);
+                        if (button == ManagerButtonAction.Invalid)
+                            return Error("invalid_arg", "expected left/right/middle/x1/x2 and a boolean down for button");
+                        if (button is ManagerButtonAction.TouchDown or ManagerButtonAction.TouchUp)
+                        {
+                            knownPointer |= position;
+                            bool down = button == ManagerButtonAction.TouchDown;
+                            if (!knownPointer || down == pressed)
+                                return Error("invalid_arg", "left requires a position and alternating down/up edges");
+                            pressed = down;
+                        }
+                        batch.Add(new ManagerEvent("button", ev, button));
+                        continue;
+                    case "wheel":
+                        if (!TryManagerWheel(ev, out int notches, out int delta))
+                            return Error("invalid_arg", "wheel requires nonzero integer notches, deltaY or delta in range");
+                        batch.Add(new ManagerEvent(type, ev, Notches: notches, Delta: delta));
+                        continue;
+                    case "key":
+                    case "keydown":
+                    case "keyup":
+                        if (!ValidManagerKey(ev))
+                            return Error("invalid_arg", "key requires vk (1..254), key or code; down/repeat must be booleans");
+                        break;
+                    case "char":
+                        if (ev.ContainsKey("c")
+                            ? !TryManagerInt(ev, "c", out int c) || c is < 1 or > 65535
+                            : ev["text"] is not JsonValue text || !text.TryGetValue<string>(out var s) || string.IsNullOrEmpty(s))
+                            return Error("invalid_arg", "char requires a UTF-16 code unit c (1..65535) or nonempty text");
+                        break;
+                    default:
+                        return Error("invalid_arg", "unsupported manager input event");
                 }
-                if (type == "button" && !TryGetBool(ev, "down", out _))
-                    return Error("invalid_arg", "button requires a boolean down field");
-                string button = (ev["button"]?.ToString() ?? "left").Trim().ToLowerInvariant();
-                if (button is not ("left" or "right" or "x1"))
-                    return Error("invalid_arg", "unsupported Android pointer button");
-                if (button != "left")
-                    continue;
-                knownPointer |= x;
-                bool down = type == "down" || (type == "button" && (bool)ev["down"]!);
-                if (!knownPointer || (!down && !pressed))
-                    return Error("invalid_arg", "left down requires a position and up requires a matching down");
-                pressed = down;
+                batch.Add(new ManagerEvent(type, ev));
             }
-            return DispatchInputBatch(events);
+            return DispatchInputBatch(batch, chords);
         }
     }
 
-    private JsonObject DispatchInputBatch(JsonArray events)
+    private JsonObject DispatchInputBatch(List<ManagerEvent> events, List<Task<bool>> chords)
     {
         IAndroidInputSession? session = null;
         if (events.Count > 0)
@@ -5487,12 +5610,12 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
         int dispatched = 0;
         int ignoredRaw = 0;
+        int ignoredButtons = 0;
 
         foreach (var item in events)
         {
-            if (item is not JsonObject ev)
-                continue;
-            string t = ((string?)ev["t"] ?? (string?)ev["type"] ?? "").Trim().ToLowerInvariant();
+            JsonObject ev = item.Data;
+            string t = item.Type;
             switch (t)
             {
                 case "move":
@@ -5525,52 +5648,23 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 }
                 case "button":
                 {
-                    string button = ((string?)ev["button"] ?? "left").Trim().ToLowerInvariant();
-                    bool down = TryGetBool(ev, "down", out bool d) && d;
-                    if (button == "left")
+                    if (item.Button == ManagerButtonAction.Ignored)
+                        ignoredButtons++;
+                    bool sent = item.Button switch
                     {
-                        if (down)
-                        {
-                            if (HandleManagerPointerDown(ev, session))
-                                dispatched++;
-                        }
-                        else if (HandleManagerPointerUp(ev, session))
-                        {
-                            dispatched++;
-                        }
-                    }
-                    else if (down && button is "right" or "x1")
-                    {
-                        if (DispatchManagerBackKey(session))
-                            dispatched++;
-                    }
-                    break;
-                }
-                case "down":
-                {
-                    string button = ((string?)ev["button"] ?? "left").Trim().ToLowerInvariant();
-                    if (button == "left")
-                    {
-                        if (HandleManagerPointerDown(ev, session))
-                            dispatched++;
-                    }
-                    else if (button is "right" or "x1")
-                    {
-                        if (DispatchManagerBackKey(session))
-                            dispatched++;
-                    }
-                    break;
-                }
-                case "up":
-                {
-                    string button = ((string?)ev["button"] ?? "left").Trim().ToLowerInvariant();
-                    if (button == "left" && HandleManagerPointerUp(ev, session))
+                        ManagerButtonAction.TouchDown => HandleManagerPointerDown(ev, session),
+                        ManagerButtonAction.TouchUp => HandleManagerPointerUp(ev, session),
+                        ManagerButtonAction.Back => DispatchManagerNavigationKey(session, 4),
+                        ManagerButtonAction.Forward => DispatchManagerNavigationKey(session, 125),
+                        _ => false, // Unsupported middle button or a navigation key release.
+                    };
+                    if (sent)
                         dispatched++;
                     break;
                 }
                 case "wheel":
                 {
-                    if (HandleManagerWheel(ev, session))
+                    if (HandleManagerWheel(ev, session, item.Notches, item.Delta))
                         dispatched++;
                     break;
                 }
@@ -5581,7 +5675,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                     bool isDown = t == "keydown" || (t == "key" && TryGetBool(ev, "down", out bool kd) && kd);
                     if (isDown)
                     {
-                        if (HandleManagerKeyDown(ev, session))
+                        if (HandleManagerKeyDown(ev, session, chords))
                             dispatched++;
                     }
                     else
@@ -5631,6 +5725,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             ["ok"] = true,
             ["dispatched"] = dispatched,
             ["ignoredRaw"] = ignoredRaw,
+            ["ignoredButtons"] = ignoredButtons,
             ["grabbed"] = false,
             ["stats"] = new JsonObject
             {
@@ -5639,11 +5734,11 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         };
     }
 
-    private bool DispatchManagerBackKey(IAndroidInputSession? session)
+    private bool DispatchManagerNavigationKey(IAndroidInputSession? session, int keycode)
     {
         if (session is not null)
-            return EnqueueInputAction(new ManagerInputAction(ManagerInputKind.KeyEvent, Param: 4));
-        RunInputChecked("input keyevent 4");
+            return EnqueueInputAction(new ManagerInputAction(ManagerInputKind.KeyEvent, Param: keycode));
+        RunInputChecked($"input keyevent {keycode}");
         return true;
     }
 
@@ -5737,33 +5832,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         return true;
     }
 
-    private bool HandleManagerWheel(JsonObject ev, IAndroidInputSession? session)
+    private bool HandleManagerWheel(JsonObject ev, IAndroidInputSession? session, int notches, int delta)
     {
-        int delta;
-        int notches;
-        if (TryGetCoord(ev, "notches", out int nVal))
-        {
-            notches = nVal;
-            delta = -nVal * 120;
-        }
-        else if (TryGetCoord(ev, "deltaY", out int dyVal))
-        {
-            delta = dyVal;
-            notches = delta == 0 ? 0 : Math.Sign(-delta) * Math.Max(1, Math.Abs(delta) / 120);
-        }
-        else if (TryGetCoord(ev, "delta", out int dVal))
-        {
-            delta = dVal;
-            notches = delta == 0 ? 0 : Math.Sign(-delta) * Math.Max(1, Math.Abs(delta) / 120);
-        }
-        else
-        {
-            return false;
-        }
-
-        if (delta == 0 || notches == 0)
-            return false;
-
         var (w, h) = GetDisplaySizeFast();
         int cx, cy;
         bool hasX = TryGetCoord(ev, "x", out int ex);
@@ -5823,7 +5893,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         return true;
     }
 
-    private bool HandleManagerKeyDown(JsonObject ev, IAndroidInputSession? session)
+    private bool HandleManagerKeyDown(JsonObject ev, IAndroidInputSession? session, List<Task<bool>> chords)
     {
         bool isRepeat = TryGetBool(ev, "repeat", out bool r) && r;
         int matchedVk = -1;
@@ -5889,9 +5959,19 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         if (control != 0)
         {
             if (session is not null)
-                return EnqueueInputAction(new ManagerInputAction(ManagerInputKind.Chord, X1: control, Param: keycode));
-            RunInputChecked($"input keycombination {control} {keycode}");
-            return true;
+            {
+                var result = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                chords.Add(result.Task);
+                if (EnqueueInputAction(new ManagerInputAction(ManagerInputKind.Chord, X1: control, Param: keycode, ChordResult: result)))
+                    return true;
+                result.TrySetResult(false);
+                return false;
+            }
+            bool ok = _adb.Shell(Serial, $"input keycombination {control} {keycode}", 15000).ExitCode == 0;
+            if (ok)
+                Interlocked.Increment(ref _syntheticCount);
+            chords.Add(Task.FromResult(ok));
+            return ok;
         }
         // Send printable digits as text for editors. The direct key operation still provides
         // physical game shortcuts, and WM_CHAR duplicates are suppressed below.

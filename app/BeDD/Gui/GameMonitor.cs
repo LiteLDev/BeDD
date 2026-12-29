@@ -397,6 +397,23 @@ internal sealed class GameMonitor : IDisposable
         long lastStreamFrameAt = 0;
         long nextStreamAttemptAt = 0;
 
+        void PreviewUnavailable()
+        {
+            bool hadFrame;
+            lock (Sync)
+            {
+                hadFrame = g.FrameBgra is not null;
+                g.FrameBgra = null;
+                g.FrameW = g.FrameH = 0;
+                g.FrameMode = "none";
+                g.PreviewNote = Polling ? "screenshot unavailable" : !streamSupported ? "stream unsupported" :
+                    g.IsAndroid && !g.UpstreamConnected ? "no native stream" : "stream unavailable, retrying";
+            }
+            // Frame-only invalidations skip empty tiles. Redraw the placeholder and caption too.
+            if (hadFrame)
+                Changed?.Invoke();
+        }
+
         byte[]? PickDecodeBuffer()
         {
             lock (Sync)
@@ -495,6 +512,7 @@ internal sealed class GameMonitor : IDisposable
                             g.FrameBgra = null;
                             g.FrameW = 0;
                             g.FrameH = 0;
+                            g.FrameMode = "none";
                         }
                     }
                     isAndroid = g.IsAndroid;
@@ -702,12 +720,7 @@ internal sealed class GameMonitor : IDisposable
 
                 if (!Polling)
                 {
-                    lock (Sync)
-                    {
-                        g.FrameBgra = null;
-                        g.PreviewNote = !streamSupported ? "stream unsupported" :
-                            isAndroid && !g.UpstreamConnected ? "no native stream" : "stream unavailable, retrying";
-                    }
+                    PreviewUnavailable();
                     if (!streamSupported)
                         await Task.Delay(1000, ct).ConfigureAwait(false);
                     else
@@ -822,13 +835,7 @@ internal sealed class GameMonitor : IDisposable
                     ? Math.Max(minDelayMs, fallbackPeriodMs - (int)(Environment.TickCount64 - started))
                     : 1000;
                 if (!ok)
-                {
-                    lock (Sync)
-                    {
-                        g.FrameBgra = null;
-                        g.PreviewNote = "screenshot unavailable";
-                    }
-                }
+                    PreviewUnavailable();
                 try
                 {
                     await Task.Delay(delayMs, ct).ConfigureAwait(false);
@@ -981,6 +988,7 @@ internal sealed class GameMonitor : IDisposable
     {
         if (!_games.Remove(g))
             return false;
+        g.Connected = false;
         g.Client?.Dispose();
         g.Client = null;
         if (g.Job is { } job)
@@ -1209,6 +1217,8 @@ internal sealed class GameMonitor : IDisposable
         {
             games = [.. _games];
             orphans = [.. _orphans];
+            foreach (var g in games)
+                g.Connected = false;
             _games.Clear();
             _orphans.Clear();
         }
