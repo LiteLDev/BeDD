@@ -1,3 +1,4 @@
+#include "InitWorkerTest.h"
 #include "BeddGameOps.h"
 #include "BeddRpc.h"
 #include "OreUiAndroid.h"
@@ -31,6 +32,9 @@ void handleSignal(int) {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--test-init")
+        return bedd::android::testInitWorker() ? 0 : 1;
+
     ::signal(SIGPIPE, SIG_IGN);
     ::signal(SIGINT, handleSignal);
     ::signal(SIGTERM, handleSignal);

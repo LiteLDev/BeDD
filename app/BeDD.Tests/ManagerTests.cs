@@ -337,6 +337,27 @@ public sealed class ManagerCommandTests : IDisposable
         Assert.Equal(ManagerInstance.MutexName, (string?)doc["mutex"]);
     }
 
+    [Theory]
+    [InlineData("starting")]
+    [InlineData("running")]
+    [InlineData("hidden")]
+    [InlineData("stopping")]
+    public void StatusUsesLiveOwnerWithoutWindow(string state)
+    {
+        try
+        {
+            ManagerInstance.Publish(state);
+            var output = new StringWriter();
+            Assert.Equal(0, Dispatcher.Run(["manager", "status", "--json"], output, TextWriter.Null));
+            var data = JsonNode.Parse(output.ToString())!;
+            Assert.True((bool)data["running"]!);
+            Assert.Equal(Environment.ProcessId, (int)data["pid"]!);
+            Assert.Equal(state, (string?)data["state"]);
+            Assert.Equal(state == "stopping", (bool)data["stopping"]!);
+        }
+        finally { ManagerInstance.ClearState(); }
+    }
+
     [Fact]
     public void IsRunningFollowsTheMutex()
     {

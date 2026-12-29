@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Text.Json.Nodes;
 using System.Security.Cryptography;
 using System.Text;
 using BeDD.Core;
@@ -43,11 +45,71 @@ public static class ManagerInstance
 
     public static string WindowClass => ClassBase + Suffix;
 
+    private static string StatePath => Path.Combine(Paths.Logs, $"manager{Suffix}.{SessionId}.json");
+    private static readonly int SessionId = GetSession();
+    private static int GetSession()
+    {
+        using var process = Process.GetCurrentProcess();
+        return process.SessionId;
+    }
+
+    // Written only by the mutex owner. A stale file cannot outlive its PID/start-time pair.
+    internal static void Publish(string state, GameMonitor? monitor = null)
+    {
+        try
+        {
+            using var process = Process.GetCurrentProcess();
+            var previews = new JsonArray();
+            if (monitor is not null)
+            {
+                lock (monitor.Sync)
+                    foreach (var game in monitor.Games)
+                        previews.Add((JsonNode)game.SamplePreview(Environment.TickCount64));
+            }
+            var data = new JsonObject
+            {
+                ["pid"] = process.Id, ["start"] = process.StartTime.ToUniversalTime().Ticks, ["state"] = state,
+                ["previews"] = previews, ["previewMode"] = monitor?.Polling == true ? "poll" : "auto",
+                ["previewFps"] = monitor is null ? null : monitor.Polling ? 1000.0 / Math.Max(250, monitor.PreviewPeriodMs) : monitor.StreamFps,
+                ["previewMaxWidth"] = monitor?.PreviewMaxWidth,
+            };
+            Directory.CreateDirectory(Paths.Logs);
+            string path = StatePath;
+            File.WriteAllText(path + ".tmp", data.ToJsonString());
+            File.Move(path + ".tmp", path, overwrite: true);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+
+    internal static void ClearState()
+    {
+        try { File.Delete(StatePath); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+
+    internal static JsonObject? ReadState()
+    {
+        try
+        {
+            using var stream = new FileStream(StatePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (JsonNode.Parse(stream) is not JsonObject data ||
+                data["pid"] is not JsonValue id || !id.TryGetValue<int>(out int pid) ||
+                data["start"] is not JsonValue stamp || !stamp.TryGetValue<long>(out long ticks) ||
+                data["state"] is not JsonValue phase || !phase.TryGetValue<string>(out var state) ||
+                state is not ("starting" or "running" or "hidden" or "stopping"))
+                return null;
+            return Discovery.MatchesProcess(new GameEndpoint { Pid = pid, ProcessStartUtcTicks = ticks }) ? data : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException) { return null; }
+    }
+
     // Whether a manager holds the mutex right now.
     public static bool IsRunning()
     {
+        if (ReadState() is not null)
+            return true;
         if (!Mutex.TryOpenExisting(MutexName, out var mutex))
-            return false;
+            return FindWindow().Pid > 0;
         using (mutex)
         {
             bool owned;

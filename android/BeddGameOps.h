@@ -29,7 +29,7 @@ struct GameOpsStatus {
 
 class BeddGameOps {
 public:
-    bool init(GameOpsHookBackend backend);
+    bool init(GameOpsHookBackend backend, std::atomic<bool> const* cancelled = nullptr);
     void shutdown();
     void releaseOverrides();
 

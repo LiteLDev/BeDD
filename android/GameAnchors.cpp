@@ -2085,7 +2085,9 @@ std::vector<std::string> findFuncStrings(RuntimeImage const& img, uintptr_t fn, 
     return out;
 }
 
-GameAnchors resolveGameAnchorsFromImage(RuntimeImage& img, std::chrono::steady_clock::time_point t0) {
+GameAnchors resolveGameAnchorsFromImage(
+    RuntimeImage& img, std::chrono::steady_clock::time_point t0, std::atomic<bool> const* cancelled = nullptr
+) {
     GameAnchors out;
 
     std::sort(
@@ -2112,6 +2114,7 @@ GameAnchors resolveGameAnchorsFromImage(RuntimeImage& img, std::chrono::steady_c
 
     auto addErr = [&out](std::string msg) { out.errors.push_back(std::move(msg)); };
 
+    if (cancelled && cancelled->load()) return {};
     // =========================================================================
     // 1. RTTI Primary Vtables
     // =========================================================================
@@ -2129,6 +2132,7 @@ GameAnchors resolveGameAnchorsFromImage(RuntimeImage& img, std::chrono::steady_c
 
     std::unordered_map<std::string, VtableCandidate> vtables;
     for (char const* name : kRttiTargets) {
+        if (cancelled && cancelled->load()) return {};
         auto cands = img.resolvePrimaryVtable(name);
         if (cands.size() != 1u) {
             addErr(std::string("RTTI ") + name + ": expected 1 primary vtable, got " + std::to_string(cands.size()));
@@ -2448,6 +2452,7 @@ GameAnchors resolveGameAnchorsFromImage(RuntimeImage& img, std::chrono::steady_c
         return std::vector<int>(slots.begin(), slots.end());
     };
 
+    if (cancelled && cancelled->load()) return {};
     // =========================================================================
     // 2. timescale anchors
     // =========================================================================
@@ -2610,6 +2615,7 @@ GameAnchors resolveGameAnchorsFromImage(RuntimeImage& img, std::chrono::steady_c
         }
     }
 
+    if (cancelled && cancelled->load()) return {};
     // =========================================================================
     // 3. join anchors
     // =========================================================================
@@ -2743,6 +2749,7 @@ GameAnchors resolveGameAnchorsFromImage(RuntimeImage& img, std::chrono::steady_c
         }
     }
 
+    if (cancelled && cancelled->load()) return {};
     // =========================================================================
     // 4. world & slot anchors (+ optional Minecraft::update from CI::update)
     // =========================================================================
@@ -3240,6 +3247,7 @@ GameAnchors resolveGameAnchorsFromImage(RuntimeImage& img, std::chrono::steady_c
         }
     }
 
+    if (cancelled && cancelled->load()) return {};
     // =========================================================================
     // 5. look anchors (LocalPlayer::localPlayerTurn & applyTurnDelta)
     // =========================================================================
@@ -3304,6 +3312,7 @@ GameAnchors resolveGameAnchorsFromImage(RuntimeImage& img, std::chrono::steady_c
         }
     }
 
+    if (cancelled && cancelled->load()) return {};
     // =========================================================================
     // 6. Wave 2A: settings anchors (renderDistance)
     // =========================================================================
@@ -3572,6 +3581,7 @@ GameAnchors resolveGameAnchorsFromImage(RuntimeImage& img, std::chrono::steady_c
         }
     }
 
+    if (cancelled && cancelled->load()) return {};
     // =========================================================================
     // 7. Wave 2A: input anchors (continuous locomotion via RawMoveInputComponent)
     // =========================================================================
@@ -3968,6 +3978,7 @@ GameAnchors resolveGameAnchorsFromImage(RuntimeImage& img, std::chrono::steady_c
 
     auto const blCallerMap = img.findBlCallersBatch(allBlTargets);
 
+    if (cancelled && cancelled->load()) return {};
     // =========================================================================
     // 8. Wave 2A: action & button anchors + PlayerInventory::selectSlot
     // =========================================================================
@@ -4280,6 +4291,7 @@ GameAnchors resolveGameAnchorsFromImage(RuntimeImage& img, std::chrono::steady_c
         }
     }
 
+    if (cancelled && cancelled->load()) return {};
     // =========================================================================
     // 9. Wave 2A: Legacy JSON UI anchors
     // =========================================================================
@@ -4901,6 +4913,7 @@ GameAnchors resolveGameAnchorsFromImage(RuntimeImage& img, std::chrono::steady_c
         }
     }
 
+    if (cancelled && cancelled->load()) return {};
     // =========================================================================
     // 10. Wave 2B-1: send & tap anchors
     // =========================================================================
@@ -5751,6 +5764,7 @@ GameAnchors resolveGameAnchorsFromImage(RuntimeImage& img, std::chrono::steady_c
         }
     }
 
+    if (cancelled && cancelled->load()) return {};
     // =========================================================================
     // 11. Wave 2B-2: stack anchors (ItemStackRequest + Inventory view + Resync)
     // =========================================================================
@@ -6745,7 +6759,7 @@ GameAnchors resolveGameAnchorsFromImage(RuntimeImage& img, std::chrono::steady_c
 
 #ifndef BEDD_OFFLINE_ELF_LOADER
 
-GameAnchors resolveGameAnchors() {
+GameAnchors resolveGameAnchors(std::atomic<bool> const* cancelled) {
     auto const t0 = std::chrono::steady_clock::now();
 
     RuntimeImage img;
@@ -6761,12 +6775,12 @@ GameAnchors resolveGameAnchors() {
         return out;
     }
 
-    return resolveGameAnchorsFromImage(img, t0);
+    return resolveGameAnchorsFromImage(img, t0, cancelled);
 }
 
 #else
 
-GameAnchors resolveGameAnchors() {
+GameAnchors resolveGameAnchors(std::atomic<bool> const*) {
     GameAnchors out;
     out.notes.emplace_back("resolveGameAnchors() unavailable in BEDD_OFFLINE_ELF_LOADER build");
     return out;

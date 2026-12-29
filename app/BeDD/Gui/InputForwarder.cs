@@ -117,15 +117,21 @@ internal sealed class InputForwarder(GameClient client, Action<JsonObject>? repl
                     _sending = false;
                     return;
                 }
-                events = new JsonArray([.. _queue.Cast<JsonNode>()]);
-                _queue.Clear();
+                int count = Math.Min(64, _queue.Count);
+                events = new JsonArray([.. _queue.Take(count).Cast<JsonNode>()]);
+                _queue.RemoveRange(0, count);
             }
             if (!Client.IsOpen)
                 continue; // dropped: the game lets go of what this connection held
             try
             {
-                var reply = await Client.CallAsync(new JsonObject { ["op"] = "manager", ["action"] = "input", ["events"] = events }, CallTimeout)
-                    .ConfigureAwait(false);
+                var request = new JsonObject { ["op"] = "manager", ["action"] = "input", ["events"] = events };
+                var reply = await Client.CallAsync(request, CallTimeout).ConfigureAwait(false);
+                while (Client.IsOpen && (string?)reply["code"] == "input_busy")
+                {
+                    await Task.Delay(40).ConfigureAwait(false);
+                    reply = await Client.CallAsync(request, CallTimeout).ConfigureAwait(false);
+                }
                 if (!GameClient.IsOk(reply))
                     ManagerLog.Write("input refused: " + GameClient.Error(reply));
                 replied?.Invoke(reply);

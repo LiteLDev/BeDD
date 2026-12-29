@@ -22,8 +22,11 @@ public sealed class AndroidTests : IDisposable
 
     public void Dispose()
     {
-        if (Directory.Exists(_dir))
-            Directory.Delete(_dir, recursive: true);
+        for (int attempt = 0; Directory.Exists(_dir); attempt++)
+        {
+            try { Directory.Delete(_dir, recursive: true); break; }
+            catch (IOException) when (attempt < 5) { Thread.Sleep(50); }
+        }
     }
 
     // Minimal valid 2x3 PNG header (8-byte signature + IHDR chunk length/type/width/height).
@@ -300,9 +303,11 @@ public sealed class AndroidTests : IDisposable
         public bool SupportsMotionEvent { get; set; } = true;
         public bool SupportsMouseScroll { get; set; } = true;
         public bool Disposed { get; private set; }
+        public ManualResetEventSlim? Gate { get; init; }
 
         public bool TryExecute(string command, int timeoutMs = 2500)
         {
+            Gate?.Wait(TimeSpan.FromSeconds(5));
             lock (_lock)
                 _commands.Add(command);
             _signal.Release();
@@ -596,6 +601,45 @@ public sealed class AndroidTests : IDisposable
         var missing = await client.CallAsync(new JsonObject { ["op"] = "ui", ["action"] = "click", ["ref"] = "n99" }, Wait, ct);
         Assert.False(GameClient.IsOk(missing));
         Assert.Equal("not_found", (string?)missing["code"]);
+    }
+
+    [Fact]
+    public async Task IdleProxyKeepsConnectedClientsAndRetiresWithoutStoppingDevice()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var adb = new MockAdbClient();
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554", RunDir = _dir, Adb = adb, ReplaceExisting = true,
+            IdleTimeout = TimeSpan.FromMilliseconds(350), StopVmOnClose = true, StopAppOnClose = "test.pkg",
+        });
+        await server.StartAsync(ct);
+        var ep = Assert.Single(Discovery.List(runDir: _dir));
+        Assert.False(Discovery.MatchesProcess(ep with { ProcessStartUtcTicks = 1 }));
+        await using (var client = await GameClient.ConnectAsync(ep, Wait, ct))
+        {
+            await Task.Delay(800, ct);
+            Assert.True(GameClient.IsOk(await client.CallAsync("ping", Wait, ct)));
+            Assert.Throws<IOException>(() => ProxyRegistration.Publish(_dir, server.Serial, () => throw new IOException()));
+            Assert.Equal(ep, Assert.Single(Discovery.List(runDir: _dir)));
+        }
+        await server.WaitForShutdownAsync(ct).WaitAsync(Wait, ct);
+        Assert.Empty(Discovery.List(runDir: _dir));
+        Assert.Empty(adb.KilledEmulators);
+        Assert.Empty(adb.ForceStoppedApps);
+    }
+
+    [Fact]
+    public async Task ProxyRegistrationsSerializeConcurrentWriters()
+    {
+        int active = 0;
+        await Task.WhenAll(Enumerable.Range(0, 12).Select(i => Task.Run(() =>
+            ProxyRegistration.Publish(_dir, i % 2 == 0 ? "device" : "DEVICE", () =>
+            {
+                Assert.Equal(1, Interlocked.Increment(ref active));
+                Thread.Sleep(5);
+                Interlocked.Decrement(ref active);
+            }), TestContext.Current.CancellationToken)));
     }
 
     [Fact]
@@ -2718,7 +2762,7 @@ public sealed class AndroidTests : IDisposable
         Assert.Contains("input keyevent 62", adb.ShellCommands);  // Space
         Assert.Contains("input keyevent 19", adb.ShellCommands);  // Up
         Assert.Contains("input keyevent 51", adb.ShellCommands);  // W
-        Assert.Contains("input keyevent 12", adb.ShellCommands);  // 5
+        Assert.Contains("input text 5", adb.ShellCommands);  // 5
         Assert.Contains("input text @", adb.ShellCommands);       // '@'
         Assert.DoesNotContain("input text w", adb.ShellCommands); // no double 'w'
     }
@@ -2789,8 +2833,10 @@ public sealed class AndroidTests : IDisposable
         Assert.Equal(2 * 1 * 4, small.Length);
     }
 
-    [Fact]
-    public async Task GameMonitorPollsFrameStreamForAndroidZeroHwndTile()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task GameMonitorPollsFrameStreamForAndroidZeroHwndTile(bool poll)
     {
         var ct = TestContext.Current.CancellationToken;
         string run = Path.Combine(_dir, "monitor-android");
@@ -2842,7 +2888,7 @@ public sealed class AndroidTests : IDisposable
             };
         }
 
-        using var monitor = new GameMonitor(run, useJobs: false);
+        using var monitor = new GameMonitor(run, useJobs: false, polling: poll);
         monitor.Start();
         var ep = server.Endpoint() with { Instance = "android-device:R5CR" };
         await File.WriteAllTextAsync(
@@ -2855,7 +2901,7 @@ public sealed class AndroidTests : IDisposable
         {
             lock (monitor.Sync)
             {
-                if (monitor.Games.Count == 1 && monitor.Games[0].HasFrame)
+                if (monitor.Games.Count == 1 && (poll ? monitor.Games[0].HasFrame : monitor.Games[0].PreviewNote != "waiting for stream"))
                     break;
             }
             await Task.Delay(30, ct);
@@ -2866,6 +2912,14 @@ public sealed class AndroidTests : IDisposable
             var g = Assert.Single(monitor.Games);
             Assert.True(g.IsAndroid);
             Assert.Equal(0, g.Hwnd);
+            if (!poll)
+            {
+                Assert.Equal("none", g.ActivePreview);
+                Assert.NotEqual("waiting for stream", g.PreviewNote);
+                Assert.Equal(0, Volatile.Read(ref screenshotCalls));
+                return;
+            }
+            Assert.Equal("poll", g.ActivePreview);
             Assert.True(g.HasFrame);
             Assert.Equal(4, g.FrameW);
             Assert.Equal(2, g.FrameH);
@@ -5546,6 +5600,77 @@ public sealed class AndroidTests : IDisposable
         Assert.False((bool?)forwarded[0]["muted"]);
         Assert.False((bool?)forwarded[1]["on"]);
         Assert.True((bool?)forwarded[1]["muted"]);
+    }
+
+    [Fact]
+    public async Task QueueBackpressureRejectsWholeBatchAndAllowsRetry()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var gate = new ManualResetEventSlim();
+        using var session = new FakeAndroidInputSession { Gate = gate };
+        var adb = new MockAdbClient { InputSessionFactory = _ => session };
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554", RunDir = _dir, Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        Task<JsonObject> Send() => client.CallAsync(new JsonObject
+        {
+            ["op"] = "manager", ["action"] = "input",
+            ["events"] = new JsonArray([.. Enumerable.Range(0, 512)
+                .Select(_ => (JsonNode)new JsonObject { ["t"] = "keydown", ["vk"] = 65 })]),
+        }, Wait, ct);
+        try
+        {
+            Assert.Equal(512, (int?)(await Send())["dispatched"]);
+            Assert.Equal("input_busy", (string?)(await Send())["code"]);
+        }
+        finally { gate.Set(); }
+        Assert.Equal(512, (await session.WaitForCommandsAsync(512, Wait, ct)).Length);
+        Assert.True(GameClient.IsOk(await Send()));
+        Assert.Equal(1024, (await session.WaitForCommandsAsync(1024, Wait, ct)).Length);
+    }
+
+    [Fact]
+    public async Task InputBurstKeepsEdgesAndRejectsInvalidBatchesBeforeDispatch()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var session = new FakeAndroidInputSession { SupportsMotionEvent = true };
+        var adb = new MockAdbClient { InputSessionFactory = _ => session, PhysicalScreenSize = (1080, 2400) };
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554", RunDir = _dir, Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        Task<JsonObject> Send(JsonArray events) => client.CallAsync(new JsonObject
+        {
+            ["op"] = "manager", ["action"] = "input", ["events"] = events,
+        }, Wait, ct);
+        Assert.Equal("invalid_arg", (string?)(await Send(JsonNode.Parse("""[{"t":"down"}]""")!.AsArray()))["code"]);
+        Assert.Equal("invalid_arg", (string?)(await Send(JsonNode.Parse("""[{"t":"up","x":1,"y":2}]""")!.AsArray()))["code"]);
+        var clicks = new JsonArray();
+        for (int i = 0; i < 128; i++)
+        {
+            clicks.Add((JsonNode)new JsonObject { ["type"] = "down", ["x"] = i, ["y"] = 40 });
+            clicks.Add((JsonNode)new JsonObject { ["type"] = "up" });
+        }
+        var invalid = (JsonArray)clicks.DeepClone();
+        invalid.Add((JsonNode)new JsonObject { ["t"] = "oops" });
+        Assert.Equal("invalid_arg", (string?)(await Send(invalid))["code"]);
+        Assert.Equal("batch_too_large", (string?)(await Send(new JsonArray(new JsonNode?[513])))["code"]);
+        Assert.Equal(256, (int?)(await Send(clicks))["dispatched"]);
+        var keys = JsonNode.Parse("""[{"t":"keydown","vk":162},{"t":"keydown","vk":65},{"t":"keyup","vk":162},{"t":"keydown","vk":97},{"t":"char","c":49}]""")!.AsArray();
+        Assert.True(GameClient.IsOk(await Send(keys)));
+        string[] commands = await session.WaitForCommandsAsync(258, Wait, ct);
+        for (int i = 0; i < 128; i++)
+        {
+            Assert.Equal($"cmd input touchscreen motionevent DOWN {i} 40", commands[i * 2]);
+            Assert.Equal($"cmd input touchscreen motionevent UP {i} 40", commands[i * 2 + 1]);
+        }
+        Assert.Equal("cmd input keycombination 113 29", commands[256]);
+        Assert.Equal("cmd input text 1", commands[257]);
     }
 
     [Fact]

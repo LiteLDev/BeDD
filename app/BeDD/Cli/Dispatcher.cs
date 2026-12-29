@@ -1,3 +1,4 @@
+using BeDD.Core;
 using System.Text.Json.Nodes;
 
 namespace BeDD.Cli;
@@ -8,7 +9,7 @@ public static class Dispatcher
 
     private static readonly Flag[] GlobalFlags =
     [
-        Flag.Bool("json", "", "print the result as one JSON document"),
+        Flag.Bool("json", "", "print the result as one single-line JSON document"),
         Flag.Bool("quiet", "q", "print identifiers only; no progress"),
         Flag.Bool("verbose", "v", "print details of what happens to stderr"),
         Flag.Bool("help", "h", "show help"),
@@ -40,6 +41,9 @@ public static class Dispatcher
 
     private static void Report(ExitCode exit, string code, string message, string? hint, bool json, TextWriter stdout, TextWriter stderr)
     {
+        message = Diagnostics.Redact(message);
+        if (hint is not null)
+            hint = Diagnostics.Redact(hint);
         if (json)
         {
             var err = new JsonObject { ["code"] = code, ["message"] = message, ["exit"] = (int)exit };

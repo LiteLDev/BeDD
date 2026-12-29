@@ -33,15 +33,19 @@ internal static class ProcessCommands
             MaxArgs = 1,
             Description =
                 "Kills the games of a BeDD instance (a folder name under the instances folder, or its path), the\n" +
-                "game with --pid, or with --all every game of BeDD's instances. Minecraft processes outside the\n" +
+                "game with --pid, or a scoped set with --all --label (or --force for all labels). Processes outside the\n" +
                 "instances folder are never touched, unless --pid names one that announced a BeDD endpoint.",
             Flags =
             [
                 Flag.Int("pid", "", "<pid>", "stop this game"),
-                Flag.Bool("all", "", "stop every game of BeDD's instances"),
+                Flag.Bool("all", "", "select games in this BeDD home; requires --label or --force unless previewing"),
+                Flag.String("label", "", "<text>", "with --all, match the exact label (case-sensitive)"),
+                Flag.Bool("force", "", "with --all, include all labels and unlabelled games"),
+                Flag.Bool("include-devices", "", "with --all, also allow physical Android devices"),
+                Flag.Bool("dry-run", "", "list matching targets without stopping them"),
                 Flag.Bool("yes", "y", "do not ask before stopping every game"),
             ],
-            Examples = ["stop 1.26.60.05-2", "stop --pid 12345", "stop --all --yes"],
+            Examples = ["stop 1.26.60.05-2", "stop --pid 12345", "stop --all --dry-run", "stop --all --label smoke --yes"],
             Run = Stop,
         });
     }
@@ -114,36 +118,62 @@ internal static class ProcessCommands
         if ((name is not null ? 1 : 0) + (pid is not null ? 1 : 0) + (all ? 1 : 0) != 1)
             throw CliError.Usage("name one instance, --pid or --all", $"{Dispatcher.ProgramName} stop --help");
 
+        bool dryRun = ctx.Bool("dry-run");
+        string? label = ctx.String("label");
+        bool force = ctx.Bool("force");
+        bool devices = ctx.Bool("include-devices");
+        if (!all && (label is not null || force || devices))
+            throw CliError.Usage("--label, --force and --include-devices require --all");
+        if (label is not null && (string.IsNullOrWhiteSpace(label) || force))
+            throw CliError.Usage("use a non-empty --label or --force, never both");
+        if (all && !dryRun && label is null && !force)
+            throw CliError.Usage("stop --all requires --label <text> or --force; preview with --dry-run");
+
         var targets = new List<Target>();
         if (pid is int p)
             targets.Add(TargetForPid(p));
         else if (all)
         {
-            var discovered = Discovery.List(prune: true);
+            var discovered = Discovery.List(prune: !dryRun);
             var seenPids = new HashSet<int>();
             foreach (var g in Launcher.GamesOf(Paths.Instances, anyUnder: true))
             {
-                if (seenPids.Add(g.Pid))
-                    targets.Add(new Target(g.Pid, Launcher.InstanceOf(g.Exe)));
+                var ep = discovered.Find(e => e.Pid == g.Pid && e.InstanceDir.Length > 0);
+                if (InScope(ep, label, devices) && seenPids.Add(g.Pid))
+                    targets.Add(new Target(g.Pid, Launcher.InstanceOf(g.Exe), ep));
             }
             foreach (var ep in discovered)
             {
                 if (ep.InstanceDir.Length == 0 &&
-                    IsAndroidEndpoint(ep) &&
+                    IsAndroidEndpoint(ep) && InScope(ep, label, devices) &&
                     Launcher.IsBeDDProcess(ep) &&
                     seenPids.Add(ep.Pid))
                 {
                     targets.Add(new Target(ep.Pid, ep.Instance, ep));
                 }
             }
-            if (targets.Count > 0 && !ctx.Bool("yes") && !Confirm(ctx, $"stop {targets.Count} game(s): " +
+            if (!dryRun && targets.Count > 0 && !ctx.Bool("yes") && !Confirm(ctx, $"stop {targets.Count} game(s): " +
                     string.Join(", ", targets.Select(t => $"{t.Instance} (pid {t.Pid})")) + "?"))
-                throw new CliError(ExitCode.Declined, "ERR_DECLINED", "not stopped", $"{Dispatcher.ProgramName} stop --all --yes");
+                throw new CliError(ExitCode.Declined, "ERR_DECLINED", "not stopped", $"{Dispatcher.ProgramName} stop --all --dry-run");
         }
         else
             targets.AddRange(TargetsForInstance(name!));
 
         var json = new JsonArray();
+        if (dryRun)
+        {
+            foreach (var t in targets)
+                json.Add((JsonNode)new JsonObject
+                {
+                    ["pid"] = t.Pid, ["instance"] = t.Instance, ["label"] = t.Endpoint?.Label, ["dryRun"] = true,
+                });
+            return ctx.Render(json, targets.Select(t => t.Pid.ToString(CultureInfo.InvariantCulture)), w =>
+            {
+                foreach (var t in targets)
+                    w.WriteLine($"would stop {t.Instance} (pid {t.Pid}, label {t.Endpoint?.Label ?? "-"})");
+                w.WriteLine($"{targets.Count} target(s), no processes stopped");
+            });
+        }
         var stopped = new List<string>();
         var failed = new List<string>();
         foreach (var t in targets)
@@ -186,10 +216,15 @@ internal static class ProcessCommands
         if (string.Equals(Path.GetFileName(exe), Launcher.GameExe, StringComparison.OrdinalIgnoreCase) && Launcher.IsUnder(exe, Paths.Instances))
             return new Target(pid, Launcher.InstanceOf(exe));
         var file = Path.Combine(Paths.Run, pid.ToString(CultureInfo.InvariantCulture) + ".json");
-        if (Discovery.Read(file) is { } ep && ep.Pid == pid && Launcher.IsBeDDProcess(ep))
+        if (Discovery.Read(file) is { } ep && ep.Pid == pid && Discovery.MatchesProcess(ep) && Launcher.IsBeDDProcess(ep))
             return new Target(pid, ep.Instance, ep);
         throw CliError.Conflict("ERR_NOT_BEDD", $"pid {pid} ({exe}) is not a BeDD game", $"{Dispatcher.ProgramName} ps --all");
     }
+
+    internal static bool InScope(GameEndpoint? ep, string? label, bool includeDevices) =>
+        (label is null || string.Equals(ep?.Label, label, StringComparison.Ordinal)) &&
+        (includeDevices || ep is null || !IsAndroidEndpoint(ep) ||
+         ep.Instance.StartsWith("android-vm:", StringComparison.OrdinalIgnoreCase));
 
     private static bool IsAndroidEndpoint(GameEndpoint ep) =>
         ep.Instance.StartsWith("android-vm:", StringComparison.OrdinalIgnoreCase) ||

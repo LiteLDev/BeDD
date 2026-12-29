@@ -49,6 +49,42 @@ internal sealed class Game(GameEndpoint endpoint)
     public int FrameW;
     public int FrameH;
     public long FrameSeq;
+    public string FrameMode = "none";
+    public string PreviewNote = "waiting for stream";
+    public double? MeasuredFps;
+    private long _sampleAt = Environment.TickCount64;
+    private long _sampleSeq;
+
+    public string ActivePreview => !Connected || !TileVisible ? "none" :
+        Thumb != 0 ? "thumbnail" : HasFrame && UsesFrameStream ? FrameMode : "none";
+    public string PreviewReason => !Connected ? "disconnected" : !TileVisible ? "hidden" :
+        Hwnd != 0 ? "DWM thumbnail unavailable" : UsesFrameStream ? PreviewNote : "waiting for window";
+    public string PreviewText => ActivePreview switch
+    {
+        "thumbnail" => "DWM",
+        "none" => "no preview",
+        var mode => MeasuredFps is double fps ? $"{mode} {fps:0.#} fps" : mode,
+    };
+
+    // Sample decoded frames, never present the requested rate as a measured DWM rate.
+    public JsonObject SamplePreview(long now)
+    {
+        long elapsed = now - _sampleAt;
+        string mode = ActivePreview;
+        if (elapsed >= 500)
+        {
+            MeasuredFps = mode is "stream" or "poll" ? Math.Round(1000.0 * (FrameSeq - _sampleSeq) / elapsed, 1) : null;
+            _sampleAt = now;
+            _sampleSeq = FrameSeq;
+        }
+        return new JsonObject
+        {
+            ["pid"] = Pid, ["mode"] = mode,
+            ["fps"] = mode is "stream" or "poll" ? MeasuredFps : null,
+            ["reason"] = mode == "none" ? PreviewReason : null,
+        };
+    }
+
     public KillJob? Job;
     public string JobNote = "";
 

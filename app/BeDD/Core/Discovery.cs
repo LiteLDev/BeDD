@@ -21,6 +21,7 @@ public sealed record GameEndpoint
     public string InstanceDir { get; init; } = "";
     public string Label { get; init; } = "";
     public string ModVersion { get; init; } = "";
+    public long? ProcessStartUtcTicks { get; init; }
     public DateTimeOffset? StartedAt { get; init; }
 
     [JsonIgnore]
@@ -48,7 +49,7 @@ public static class Discovery
             var ep = Read(file);
             if (ep is null)
                 continue;
-            if (!IsAlive(ep.Pid))
+            if (!MatchesProcess(ep))
             {
                 if (prune)
                     TryDelete(file);
@@ -66,13 +67,28 @@ public static class Discovery
         {
             using var s = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var ep = JsonSerializer.Deserialize(s, DiscoveryJson.Default.GameEndpoint);
-            if (ep is null || ep.Pid <= 0 || ep.Url.Length == 0)
+            if (ep is null || ep.Pid <= 0 || string.IsNullOrEmpty(ep.Url) || ep.Instance is null || ep.InstanceDir is null)
                 return null;
             return ep with { File = file };
         }
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException)
         {
             return null; // being written or deleted right now, or not ours
+        }
+    }
+
+    internal static bool MatchesProcess(GameEndpoint ep)
+    {
+        if (ep.ProcessStartUtcTicks is not long ticks)
+            return IsAlive(ep.Pid);
+        try
+        {
+            using var process = System.Diagnostics.Process.GetProcessById(ep.Pid);
+            return process.StartTime.ToUniversalTime().Ticks == ticks && !process.HasExited;
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        {
+            return false;
         }
     }
 

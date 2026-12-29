@@ -14,6 +14,8 @@ namespace BeDD.Gui;
 // a game's state changes.
 internal sealed class GameMonitor : IDisposable
 {
+    public const string PreviewModeEnvVar = "BEDD_PREVIEW_MODE";
+    public bool Polling { get; }
     public const double DefaultPreviewFps = 4.0;
     public const double DefaultStreamFps = 30.0;
     public const double MinPreviewFps = 0.5;
@@ -44,10 +46,11 @@ internal sealed class GameMonitor : IDisposable
     private int _scanning;
     private volatile bool _stopped;
 
-    public GameMonitor(string? runDir = null, bool useJobs = true, double? previewFps = null, int? previewWidth = null)
+    public GameMonitor(string? runDir = null, bool useJobs = true, double? previewFps = null, int? previewWidth = null, bool? polling = null)
     {
         _runDir = runDir ?? Paths.Run;
         _useJobs = useJobs;
+        Polling = polling ?? string.Equals(Environment.GetEnvironmentVariable(PreviewModeEnvVar), "poll", StringComparison.OrdinalIgnoreCase);
         _explicitPreviewFps = HasExplicitPreviewFps(previewFps);
         _streamFps = _explicitPreviewFps ? ResolvePreviewFps(previewFps) : DefaultStreamFps;
         (_previewPeriodMs, _previewMaxWidth) = ResolvePreviewSettings(previewFps, previewWidth);
@@ -376,7 +379,7 @@ internal sealed class GameMonitor : IDisposable
 
     // Preview frame loop for Android / frame-stream tiles with Hwnd == 0.
     // Prefers 30-60 FPS WebSocket binary push streaming (`op:"stream"` + `BDFR` JPEG/PNG frames)
-    // and automatically falls back to compact `screenshot` polling for older mods or ADB-only bridges.
+    // with explicit opt-in for compact `screenshot` polling for older mods or ADB-only bridges.
     // Automatically stops/pauses when the tile is hidden, the manager window is minimized, or an emulator HWND appears.
     private async Task PollFramesAsync(Game g, GameClient client, CancellationToken ct)
     {
@@ -533,7 +536,7 @@ internal sealed class GameMonitor : IDisposable
                     continue;
                 }
 
-                if (streamSupported && !streamActive && Environment.TickCount64 >= nextStreamAttemptAt)
+                if (!Polling && streamSupported && !streamActive && Environment.TickCount64 >= nextStreamAttemptAt)
                 {
                     try
                     {
@@ -689,7 +692,7 @@ internal sealed class GameMonitor : IDisposable
                     }
                     else if (Environment.TickCount64 - lastStreamFrameAt > 3000)
                     {
-                        // Stream went quiet (e.g. game restarted/reconnected); fall back and retry stream start.
+                        // Stream went quiet. Retry without switching to screenshots.
                         streamActive = false;
                         nextStreamAttemptAt = Environment.TickCount64 + 1500;
                     }
@@ -697,7 +700,23 @@ internal sealed class GameMonitor : IDisposable
                     continue;
                 }
 
-                // Fallback compact screenshot polling (older mods, ADB-only bridges, or while retrying stream start).
+                if (!Polling)
+                {
+                    lock (Sync)
+                    {
+                        g.FrameBgra = null;
+                        g.PreviewNote = !streamSupported ? "stream unsupported" :
+                            isAndroid && !g.UpstreamConnected ? "no native stream" : "stream unavailable, retrying";
+                    }
+                    if (!streamSupported)
+                        await Task.Delay(1000, ct).ConfigureAwait(false);
+                    else
+                        await Task.Delay((int)Math.Clamp(nextStreamAttemptAt - Environment.TickCount64, 100, 1000), ct)
+                            .ConfigureAwait(false);
+                    continue;
+                }
+
+                // Explicit legacy screenshot mode.
                 long started = Environment.TickCount64;
                 bool ok = false;
                 try
@@ -802,10 +821,13 @@ internal sealed class GameMonitor : IDisposable
                 int delayMs = ok
                     ? Math.Max(minDelayMs, fallbackPeriodMs - (int)(Environment.TickCount64 - started))
                     : 1000;
-                if (streamSupported)
+                if (!ok)
                 {
-                    long untilRetry = Math.Max(minDelayMs, nextStreamAttemptAt - Environment.TickCount64);
-                    delayMs = (int)Math.Min(delayMs, untilRetry);
+                    lock (Sync)
+                    {
+                        g.FrameBgra = null;
+                        g.PreviewNote = "screenshot unavailable";
+                    }
                 }
                 try
                 {
@@ -849,6 +871,7 @@ internal sealed class GameMonitor : IDisposable
                 g.FrameBgra = bgra;
                 g.FrameW = fw;
                 g.FrameH = fh;
+                g.FrameMode = Polling ? "poll" : "stream";
                 g.FrameSeq++;
                 if (origW > 0 && origH > 0 && (g.ClientSize.Width != origW || g.ClientSize.Height != origH))
                     g.ClientSize = new System.Drawing.Size(origW, origH);

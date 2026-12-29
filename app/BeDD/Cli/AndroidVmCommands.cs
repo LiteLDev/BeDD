@@ -432,6 +432,11 @@ internal static partial class AndroidCommands
 
         var vm = new AndroidVmManager();
         var started = vm.StartAvd(new AndroidVmStartOptions(name, headless, port, gpu, wipeData, timeout, proxy, memory, cores, ShowWindow: showWindow), ctx.Notice);
+        return RenderVmStart(ctx, started);
+    }
+
+    internal static int RenderVmStart(Ctx ctx, AndroidVmStartResult started)
+    {
         var json = new JsonObject
         {
             ["avd"] = started.AvdName,

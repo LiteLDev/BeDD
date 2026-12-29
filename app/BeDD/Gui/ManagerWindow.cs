@@ -333,6 +333,8 @@ internal sealed unsafe class ManagerWindow
                 Relayout();
                 return true;
             case WM_TIMER:
+                if (!_closing)
+                    ManagerInstance.Publish(PInvoke.IsWindowVisible(_hwnd) ? "running" : "hidden", _monitor);
                 InvalidateAll();
                 return true;
             case WM_GETMINMAXINFO:
@@ -438,6 +440,7 @@ internal sealed unsafe class ManagerWindow
     {
         Release("shutting down");
         _closing = true;
+        ManagerInstance.Publish("stopping", _monitor);
         ClearDirtyFrameTiles();
         ManagerLog.Write("shutting down: " + why);
         SavePlacement();
@@ -1069,6 +1072,7 @@ internal sealed unsafe class ManagerWindow
             Fill(dc, g.Caption, g.Controlled ? _brushControlledCaption : _brushCaptionBack);
             Fill(dc, g.Body, _brushBodyBack);
             var (status, kind) = g.Status(now);
+            status = g.PreviewText + "  ·  " + status;
             int d = S(8);
             Dot(dc, new Rectangle(g.Caption.Left + S(10), g.Caption.Top + (g.Caption.Height - d) / 2, d, d),
                 kind switch { GameStatusKind.Active => _brushActiveDot, GameStatusKind.Bad => _brushBadDot, _ => _brushIdleDot });
@@ -1098,8 +1102,7 @@ internal sealed unsafe class ManagerWindow
                 {
                     string what = g.Closing ? "closing…"
                         : !g.Connected ? "connecting…"
-                        : g.UsesFrameStream ? "loading frame…"
-                        : g.Hwnd == 0 ? "starting…" : "";
+                        : "No preview · " + g.PreviewReason;
                     Text(dc, what, _font, Text2, g.Body, DRAW_TEXT_FORMAT.DT_CENTER);
                 }
             }

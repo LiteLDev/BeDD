@@ -1,3 +1,4 @@
+using BeDD.Core;
 using System.Text.Json.Nodes;
 using BeDD.Cli;
 
@@ -14,13 +15,52 @@ public class DispatcherTests
     }
 
     [Fact]
+    public void VmStartEmitsOneCompleteJsonLine()
+    {
+        var output = new StringWriter();
+        var command = Registry.Find(["android", "vm", "start"]).Command!;
+        var ctx = new Ctx(command, [], [], true, false, false, output, TextWriter.Null);
+        Assert.Equal(0, AndroidCommands.RenderVmStart(ctx, new AndroidVmStartResult("vm", "emulator-5554", 5554, 42, true)));
+        using var lines = new StringReader(output.ToString());
+        var doc = JsonNode.Parse(lines.ReadLine()!)!;
+        Assert.Null(lines.ReadLine());
+        Assert.Equal("emulator-5554", (string?)doc["serial"]);
+        Assert.True((bool)doc["reused"]!);
+    }
+
+    [Fact]
     public void VersionPrintsJson()
     {
         var (code, stdout, _) = Run("version", "--json");
         Assert.Equal(0, code);
+        Assert.DoesNotContain('\n', stdout.TrimEnd());
         var doc = JsonNode.Parse(stdout)!;
         Assert.Equal(BuildInfo.GameVersion, (string?)doc["gameVersion"]);
         Assert.Equal(BuildInfo.Protocol, (int?)doc["protocol"]);
+    }
+
+    [Fact]
+    public void DiagnosticsMaskEmailInJsonAndStderr()
+    {
+        var (_, output, error) = Run("unknown", "alice+phone@sub.example.org", "--json");
+        Assert.DoesNotContain("alice", output + error);
+        Assert.Contains("[email]", error);
+        Assert.Contains("[email]", (string?)JsonNode.Parse(output)!["error"]!["message"]);
+        Assert.Equal("vm@emulator-5554", Diagnostics.Redact("vm@emulator-5554"));
+    }
+
+    [Fact]
+    public void StopAllRequiresScopeAndProtectsPhysicalDevices()
+    {
+        Assert.Equal((int)ExitCode.Usage, Run("stop", "--all", "--yes").Code);
+        Assert.Equal((int)ExitCode.Usage, Run("stop", "--all", "--label", "x", "--force").Code);
+        var device = new GameEndpoint { Instance = "android-device:123", Label = "smoke" };
+        Assert.False(ProcessCommands.InScope(device, null, false));
+        Assert.False(ProcessCommands.InScope(device, "smoke", false));
+        Assert.True(ProcessCommands.InScope(device, "smoke", true));
+        Assert.False(ProcessCommands.InScope(device, "other", true));
+        Assert.False(ProcessCommands.InScope(null, "smoke", true));
+        Assert.True(ProcessCommands.InScope(device with { Instance = "android-vm:emulator-5554" }, "smoke", false));
     }
 
     [Fact]

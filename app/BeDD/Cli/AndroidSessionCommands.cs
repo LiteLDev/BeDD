@@ -411,12 +411,13 @@ internal static partial class AndroidCommands
         AppDomain.CurrentDomain.ProcessExit += exitHandler;
         try
         {
-            if (!string.IsNullOrWhiteSpace(serial))
-                StopExistingProxiesForSerial(serial, msg => ctx.Notice(msg), excludePid: Environment.ProcessId);
-
             RunProxyAsync(new AndroidProxyOptions
             {
                 Serial = serial,
+                RunDir = Paths.Run,
+                ReplaceExisting = true,
+                IdleTimeout = Environment.GetEnvironmentVariable("BEDD_DETACHED_PROXY") == "1"
+                    ? TimeSpan.FromMinutes(15) : null,
                 TargetMode = targetMode,
                 AvdName = avdName,
                 AutoDiscover = autoDiscover,
@@ -503,67 +504,14 @@ internal static partial class AndroidCommands
             && rest[(at + 1)..].Equals(serial.AsSpan(), StringComparison.OrdinalIgnoreCase);
     }
 
-    internal static int StopExistingProxiesForSerial(
-        string serial,
-        Action<string>? notice = null,
-        string? runDir = null,
-        int? excludePid = null)
-    {
-        if (string.IsNullOrWhiteSpace(serial))
-            return 0;
-
-        int stopped = 0;
-        foreach (var ep in Discovery.List(prune: true, runDir: runDir))
-        {
-            if (ep.Pid == excludePid || !IsAndroidProxyForSerial(ep.Instance, serial))
-                continue;
-
-            try
-            {
-                using var client = GameClient.ConnectAsync(ep, TimeSpan.FromSeconds(1.5)).GetAwaiter().GetResult();
-                client.CallAsync(new JsonObject
-                {
-                    ["op"] = "close",
-                    ["proxyOnly"] = true,
-                }, TimeSpan.FromSeconds(1.5)).GetAwaiter().GetResult();
-                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(1.5);
-                while (DateTime.UtcNow < deadline && Discovery.IsAlive(ep.Pid))
-                    Thread.Sleep(50);
-            }
-            catch (Exception ex) when (ex is GameClientException or OperationCanceledException or IOException)
-            {
-            }
-
-            if (Discovery.IsAlive(ep.Pid))
-                Launcher.Kill(ep.Pid, TimeSpan.FromSeconds(3), runDir);
-
-            if (!string.IsNullOrEmpty(ep.File) && !Discovery.IsAlive(ep.Pid))
-            {
-                try
-                {
-                    File.Delete(ep.File);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                }
-            }
-
-            notice?.Invoke($"replaced existing Android proxy for {serial} (pid {ep.Pid})");
-            stopped++;
-        }
-
-        return stopped;
-    }
-
     private static int SpawnDetachedProxyAndRender(Ctx ctx, string serial, List<string> childArgs)
     {
-        StopExistingProxiesForSerial(serial, msg => ctx.Notice(msg));
-
         string self = Environment.ProcessPath ?? throw CliError.Failure("ERR_ATTACH", "cannot tell where BeDD.exe is");
         var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (Environment.GetEnvironmentVariable("BEDD_HOME") is { Length: > 0 } beddHome)
             env["BEDD_HOME"] = beddHome;
 
+        env["BEDD_DETACHED_PROXY"] = "1";
         string argString = string.Join(' ', childArgs.Select(QuoteArg));
         string workDir = Path.GetDirectoryName(self) ?? Environment.CurrentDirectory;
         var (childPid, process) = Launcher.Start(self, argString, workDir, env, [], detached: true);
@@ -576,7 +524,8 @@ internal static partial class AndroidCommands
             GameEndpoint? found = null;
             while (true)
             {
-                if (Discovery.Read(runFile) is { } read && read.Pid == childPid)
+                if (Discovery.Read(runFile) is { } read && read.Pid == childPid &&
+                    IsAndroidProxyForSerial(read.Instance, serial) && Discovery.MatchesProcess(read))
                 {
                     found = read;
                     break;
@@ -611,6 +560,7 @@ internal static partial class AndroidCommands
     private static NativeModEndpoint? WaitForNativeEndpoint(IAdbClient adb, string serial, int timeoutSeconds)
     {
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(Math.Max(0, timeoutSeconds));
+        int delay = 500;
         while (true)
         {
             try
@@ -624,7 +574,8 @@ internal static partial class AndroidCommands
             }
             if (DateTime.UtcNow >= deadline)
                 return null;
-            Thread.Sleep(500);
+            Thread.Sleep(Math.Clamp((int)(deadline - DateTime.UtcNow).TotalMilliseconds, 0, delay));
+            delay = Math.Min(4000, delay * 2);
         }
     }
 

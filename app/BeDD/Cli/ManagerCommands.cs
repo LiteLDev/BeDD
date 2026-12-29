@@ -24,6 +24,7 @@ internal static class ManagerCommands
                           "existing window to the front. Preview settings apply when starting a new manager.",
             Flags =
             [
+                Flag.String("preview-mode", "", "<auto|poll>", "DWM or binary stream (auto), or opt in to legacy screenshot polling (poll)"),
                 Flag.String("preview-fps", "", "<float>",
                     $"frame-stream preview FPS ({GameMonitor.MinPreviewFps.ToString("0.0", CultureInfo.InvariantCulture)}-" +
                     $"{GameMonitor.MaxPreviewFps.ToString("0", CultureInfo.InvariantCulture)}; default: {GameMonitor.PreviewFpsEnvVar}, else " +
@@ -81,11 +82,25 @@ internal static class ManagerCommands
         if (timeout <= 0)
             throw CliError.Usage("--timeout must be at least 1");
 
-        double resolvedFps = GameMonitor.ResolvePreviewFps(previewFps);
-        var (targetPeriodMs, maxPreviewWidth) = GameMonitor.ResolvePreviewSettings(previewFps, previewWidth);
+        string mode = (ctx.String("preview-mode") ?? Environment.GetEnvironmentVariable(GameMonitor.PreviewModeEnvVar) ?? "auto")
+            .Trim().ToLowerInvariant();
+        if (mode is not ("auto" or "poll"))
+            throw CliError.Usage("--preview-mode must be auto or poll");
+        using var settings = new GameMonitor(previewFps: previewFps, previewWidth: previewWidth, polling: mode == "poll");
+        double resolvedFps = settings.Polling ? Math.Min(4, GameMonitor.ResolvePreviewFps(previewFps)) : settings.StreamFps;
+        int targetPeriodMs = (int)Math.Round(1000 / resolvedFps);
+        int maxPreviewWidth = settings.PreviewMaxWidth;
 
         if (ctx.Bool("foreground"))
-            return ManagerApp.Run(previewFps, previewWidth);
+        {
+            string? saved = Environment.GetEnvironmentVariable(GameMonitor.PreviewModeEnvVar);
+            try
+            {
+                Environment.SetEnvironmentVariable(GameMonitor.PreviewModeEnvVar, mode);
+                return ManagerApp.Run(previewFps, previewWidth);
+            }
+            finally { Environment.SetEnvironmentVariable(GameMonitor.PreviewModeEnvVar, saved); }
+        }
 
         if (ManagerInstance.IsRunning())
         {
@@ -96,13 +111,10 @@ internal static class ManagerCommands
                 PInvoke.ShowWindow(h, SHOW_WINDOW_CMD.SW_RESTORE);
                 PInvoke.SetForegroundWindow(h);
             }
-            if (previewFps.HasValue || previewWidth.HasValue)
+            if (ctx.Has("preview-mode") || previewFps.HasValue || previewWidth.HasValue)
                 ctx.Warn("the manager is already running; preview settings apply when starting a new manager");
             var existing = Describe();
             existing["started"] = false;
-            existing["previewFps"] = resolvedFps;
-            existing["previewPeriodMs"] = targetPeriodMs;
-            existing["previewMaxWidth"] = maxPreviewWidth;
             string existingPid = existing["pid"] is JsonValue ep ? ep.ToString() : "";
             return ctx.Render(existing, existingPid.Length > 0 ? [existingPid] : [], w =>
             {
@@ -113,15 +125,13 @@ internal static class ManagerCommands
         }
 
         string self = Environment.ProcessPath ?? throw CliError.Failure("ERR_MANAGER", "cannot tell where BeDD.exe is");
-        Dictionary<string, string>? env = null;
-        if (previewFps.HasValue || previewWidth.HasValue)
+        var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            if (previewFps.HasValue)
-                env[GameMonitor.PreviewFpsEnvVar] = resolvedFps.ToString(CultureInfo.InvariantCulture);
-            if (previewWidth.HasValue)
-                env[GameMonitor.PreviewWidthEnvVar] = maxPreviewWidth.ToString(CultureInfo.InvariantCulture);
-        }
+            [GameMonitor.PreviewModeEnvVar] = mode,
+            [GameMonitor.PreviewWidthEnvVar] = maxPreviewWidth.ToString(CultureInfo.InvariantCulture),
+        };
+        if (previewFps.HasValue)
+            env[GameMonitor.PreviewFpsEnvVar] = resolvedFps.ToString(CultureInfo.InvariantCulture);
 
         ctx.Notice("starting the manager window");
         var (pid, process) = Launcher.Start(self, null, Path.GetDirectoryName(self)!, env, [], detached: true);
@@ -143,6 +153,7 @@ internal static class ManagerCommands
         var o = Describe();
         o["pid"] ??= pid;
         o["started"] = true;
+        o["previewMode"] = mode;
         o["previewFps"] = resolvedFps;
         o["previewPeriodMs"] = targetPeriodMs;
         o["previewMaxWidth"] = maxPreviewWidth;
@@ -153,13 +164,17 @@ internal static class ManagerCommands
 
     private static JsonObject Describe()
     {
-        bool running = ManagerInstance.IsRunning();
+        var snapshot = ManagerInstance.ReadState();
+        bool running = snapshot is not null || ManagerInstance.IsRunning();
         var (_, pid, visible) = running ? ManagerInstance.FindWindow() : (0, 0, false);
-        var o = new JsonObject { ["running"] = running };
+        var o = snapshot ?? new JsonObject();
+        o.Remove("start");
+        o["running"] = running;
+        o["state"] ??= !running ? "stopped" : pid == 0 ? "starting" : visible ? "running" : "hidden";
         if (running)
         {
-            o["pid"] = pid > 0 ? pid : null;
-            o["stopping"] = pid > 0 && !visible;
+            o["pid"] ??= pid > 0 ? pid : null;
+            o["stopping"] = (string?)o["state"] == "stopping";
         }
         o["games"] = ManagerInstance.CountGames();
         o["mutex"] = ManagerInstance.MutexName;
@@ -179,9 +194,13 @@ internal static class ManagerCommands
                 w.WriteLine("the manager is not running");
                 return;
             }
-            string state = o["stopping"] is JsonValue s && (bool)s ? "stopping" : "running";
+            string state = (string)o["state"]!;
             w.WriteLine(pid.Length > 0 ? $"the manager is {state} (pid {pid})" : "the manager is starting");
             w.WriteLine("games: " + ((int)o["games"]!).ToString(CultureInfo.InvariantCulture));
+            if (o["previews"] is JsonArray previews)
+                foreach (var item in previews.OfType<JsonObject>())
+                    w.WriteLine($"pid {item["pid"]}: {item["mode"]} " +
+                        (item["fps"] is { } fps ? $"{fps} fps" : item["reason"]?.ToString()));
         });
     }
 

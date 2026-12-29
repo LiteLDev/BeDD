@@ -22,6 +22,8 @@ public sealed record AndroidProxyOptions
     public int? RemotePort { get; init; }
     public string? RemoteToken { get; init; }
     public string Label { get; init; } = "";
+    internal bool ReplaceExisting { get; init; }
+    internal TimeSpan? IdleTimeout { get; init; }
     public string? RunDir { get; init; }
     public string? Token { get; init; }
     public IAdbClient? Adb { get; init; }
@@ -94,7 +96,9 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     private int _cachedDumpsysWidth;
     private int _cachedDumpsysHeight;
     private const long FocusCacheTtlMs = 3000;
-    private const int MaxInputQueueSize = 64;
+    private const int MaxInputQueueSize = 1024;
+    private readonly object _batchLock = new();
+    private int _mgrControl;
     private const int MinTapHoldMs = 60;
     internal int CharDedupWindowMs { get; set; } = 250;
 
@@ -112,6 +116,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         TouchCancel,
         Swipe,
         Scroll,
+        Chord,
         KeyEvent,
         Text,
     }
@@ -162,6 +167,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     private volatile string? _discoverySource;
     private int _forwardedLocalPort;
     private string? _discoveryFile;
+    private long _idleSince;
     private bool _started;
     private int _stopped;
     private int _lastDownX;
@@ -248,11 +254,22 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 await TryConnectUpstreamAsync(cancel).ConfigureAwait(false);
             }
 
-            Endpoint = WriteDiscoveryFile();
-            _started = true;
+            _idleSince = Environment.TickCount64;
             _tapPumpLoop = Task.Run(() => TapPumpLoopAsync(_stop.Token));
             _frameStreamPumpLoop = Task.Run(() => FrameStreamPumpLoopAsync(_stop.Token));
             _acceptLoop = Task.Run(() => AcceptLoopAsync(_stop.Token));
+            cancel.ThrowIfCancellationRequested();
+            if (_options.ReplaceExisting)
+            {
+                var previous = ProxyRegistration.Publish(_runDir, Serial, () => Endpoint = WriteDiscoveryFile());
+                foreach (var old in previous)
+                    _ = ClosePreviousProxyAsync(old);
+            }
+            else
+                Endpoint = WriteDiscoveryFile();
+            _started = true;
+            if (_options.IdleTimeout is { } timeout)
+                _ = ExpireWhenIdleAsync(timeout, _stop.Token);
             if (_options.AutoDiscover)
                 _autoDiscoverLoop = Task.Run(() => AutoDiscoverLoopAsync(_stop.Token));
         }
@@ -261,6 +278,43 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             await StopAsync().ConfigureAwait(false);
             throw;
         }
+    }
+
+    private async Task ClosePreviousProxyAsync(GameEndpoint old)
+    {
+        // A stale PID must never authorize killing another process. Only the authenticated
+        // endpoint can retire itself. In particular, do not stop its VM or game.
+        try
+        {
+            var timeout = TimeSpan.FromSeconds(2);
+            await using var client = await GameClient.ConnectAsync(old, timeout).ConfigureAwait(false);
+            await client.CallAsync(new JsonObject { ["op"] = "close", ["proxyOnly"] = true }, timeout)
+                .ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            _options.Log?.Invoke($"could not retire proxy {old.Pid}: {e.Message}");
+        }
+    }
+
+    private async Task ExpireWhenIdleAsync(TimeSpan timeout, CancellationToken cancel)
+    {
+        try
+        {
+            while (!cancel.IsCancellationRequested)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(Math.Clamp(timeout.TotalMilliseconds, 10, 10000)), cancel)
+                    .ConfigureAwait(false);
+                lock (_clients)
+                {
+                    if (_clients.Count != 0 || Environment.TickCount64 - _idleSince < timeout.TotalMilliseconds)
+                        continue;
+                }
+                await StopInternalAsync(proxyOnly: true).ConfigureAwait(false);
+                return;
+            }
+        }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
     }
 
     public Task WaitForShutdownAsync(CancellationToken cancel = default) =>
@@ -492,6 +546,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     private GameEndpoint WriteDiscoveryFile()
     {
         Directory.CreateDirectory(_runDir);
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
         int pid = Environment.ProcessId;
         string path = Path.Combine(_runDir, pid.ToString(CultureInfo.InvariantCulture) + ".json");
         var ep = new GameEndpoint
@@ -505,6 +560,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             InstanceDir = "",
             Label = _options.Label,
             ModVersion = BridgeVersion,
+            ProcessStartUtcTicks = process.StartTime.ToUniversalTime().Ticks,
             StartedAt = DateTimeOffset.UtcNow,
             File = path,
         };
@@ -600,11 +656,12 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
     private async Task AutoDiscoverLoopAsync(CancellationToken cancel)
     {
+        int delay = 2000;
         while (!cancel.IsCancellationRequested && Volatile.Read(ref _stopped) == 0)
         {
             try
             {
-                await Task.Delay(2000, cancel).ConfigureAwait(false);
+                await Task.Delay(delay, cancel).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -612,7 +669,11 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             }
 
             if (UpstreamConnected || Volatile.Read(ref _stopped) != 0)
+            {
+                delay = 2000;
                 continue;
+            }
+            delay = Math.Min(30000, delay * 2);
 
             NativeModEndpoint? discovered;
             try
@@ -1231,7 +1292,10 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 lock (opLock)
                     activeOps++;
 
-                _ = Task.Run(async () =>
+                // Do not let Task.Run reorder pipelined input batches on one socket.
+                bool ordered = req["op"]?.ToString().Equals("manager", StringComparison.OrdinalIgnoreCase) == true &&
+                    req["action"]?.ToString().Equals("input", StringComparison.OrdinalIgnoreCase) == true;
+                var operation = Task.Run(async () =>
                 {
                     try
                     {
@@ -1273,6 +1337,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                             opsDrained.TrySetResult();
                     }
                 }, CancellationToken.None);
+                if (ordered)
+                    await operation.ConfigureAwait(false);
             }
         }
         catch (Exception e) when (e is WebSocketException or IOException or OperationCanceledException or ObjectDisposedException)
@@ -1284,7 +1350,10 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             bool shouldStopFrameStream = RemoveFrameStreamSubscriber(ws);
             _clientSendGates.TryRemove(ws, out _);
             lock (_clients)
+            {
                 _clients.Remove(ws);
+                _idleSince = Environment.TickCount64;
+            }
             bool waitDrain;
             lock (opLock)
             {
@@ -1317,6 +1386,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                     _mgrPointerDown = false;
                     _mgrMovedSinceDown = false;
                     _mgrShiftDown = false;
+                    _mgrControl = 0;
                     _heldKeys.Clear();
                     _mgrLastKeyDownVk = -1;
                     restoreManager = true;
@@ -4661,6 +4731,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             _mgrPointerDown = false;
             _mgrMovedSinceDown = false;
             _mgrShiftDown = false;
+            _mgrControl = 0;
             _mgrLastKeyDownVk = -1;
         }
         Array.Sort(released, StringComparer.Ordinal);
@@ -4844,6 +4915,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                         _mgrPointerDown = false;
                         _mgrMovedSinceDown = false;
                         _mgrShiftDown = false;
+                        _mgrControl = 0;
                         _heldKeys.Clear();
                         _mgrLastKeyDownVk = -1;
                     }
@@ -4905,6 +4977,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                     _mgrPointerDown = false;
                     _mgrMovedSinceDown = false;
                     _mgrShiftDown = false;
+                    _mgrControl = 0;
                     _heldKeys.Clear();
                     _mgrLastKeyDownVk = -1;
                 }
@@ -5095,8 +5168,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 if (_hasPendingTouchMove)
                 {
                     _hasPendingTouchMove = false;
-                    while (_inputQueue.Count >= MaxInputQueueSize)
-                        _inputQueue.Dequeue();
                     _inputQueue.Enqueue(new ManagerInputAction(ManagerInputKind.TouchMove, _pendingTouchMoveX, _pendingTouchMoveY));
                 }
             }
@@ -5104,9 +5175,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             {
                 _hasPendingTouchMove = false;
             }
-
-            while (_inputQueue.Count >= MaxInputQueueSize)
-                _inputQueue.Dequeue();
 
             _inputQueue.Enqueue(action);
         }
@@ -5286,6 +5354,12 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 }
                 break;
             }
+            case ManagerInputKind.Chord:
+                if (session.TryExecute($"cmd input keycombination {action.X1} {action.Param}"))
+                    Interlocked.Increment(ref _syntheticCount);
+                else
+                    _options.Log?.Invoke("Android input keycombination failed");
+                break;
             case ManagerInputKind.KeyEvent:
             {
                 bool ok;
@@ -5352,11 +5426,67 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         if (req["events"] is not JsonArray events)
             return Error("invalid_arg", "manager input requires an 'events' array");
 
+        // Reserve the worst case (MOVE followed by UP) before changing any pointer state.
+        // Other batches serialize here, while the worker remains free to drain the queue.
+        if (events.Count > MaxInputQueueSize / 2)
+            return Error("batch_too_large", $"send at most {MaxInputQueueSize / 2} input events per batch");
+        lock (_batchLock)
+        {
+            lock (_inputQueueLock)
+                if (_inputQueue.Count + 2 * events.Count > MaxInputQueueSize)
+                    return Error("input_busy", "input queue full; retry this entire batch");
+            bool knownPointer, pressed;
+            lock (_stateLock)
+            {
+                knownPointer = _mgrHasPointer;
+                pressed = _mgrPointerDown;
+            }
+            foreach (var item in events)
+            {
+                if (item is not JsonObject ev || (ev["t"] ?? ev["type"]) is not JsonValue value ||
+                    !value.TryGetValue<string>(out var kind) ||
+                    kind.Trim().ToLowerInvariant() is not ("down" or "up" or "button" or "move" or "wheel" or
+                        "key" or "keydown" or "keyup" or "char" or "raw" or "release"))
+                    return Error("invalid_arg", "unsupported manager input event");
+                string type = kind.Trim().ToLowerInvariant();
+                if (type == "release")
+                    pressed = false;
+                if (type is not ("down" or "up" or "button" or "move"))
+                    continue;
+                bool x = TryGetCoord(ev, "x", out _);
+                bool y = TryGetCoord(ev, "y", out _);
+                if (x != y || (!x && (type == "move" || ev.ContainsKey("x") || ev.ContainsKey("y"))))
+                    return Error("invalid_arg", "pointer coordinates require both x and y");
+                if (type == "move")
+                {
+                    knownPointer = true;
+                    continue;
+                }
+                if (type == "button" && !TryGetBool(ev, "down", out _))
+                    return Error("invalid_arg", "button requires a boolean down field");
+                string button = (ev["button"]?.ToString() ?? "left").Trim().ToLowerInvariant();
+                if (button is not ("left" or "right" or "x1"))
+                    return Error("invalid_arg", "unsupported Android pointer button");
+                if (button != "left")
+                    continue;
+                knownPointer |= x;
+                bool down = type == "down" || (type == "button" && (bool)ev["down"]!);
+                if (!knownPointer || (!down && !pressed))
+                    return Error("invalid_arg", "left down requires a position and up requires a matching down");
+                pressed = down;
+            }
+            return DispatchInputBatch(events);
+        }
+    }
+
+    private JsonObject DispatchInputBatch(JsonArray events)
+    {
         IAndroidInputSession? session = null;
         if (events.Count > 0)
             EnsureInputWorker(out session);
 
         int dispatched = 0;
+        int ignoredRaw = 0;
 
         foreach (var item in events)
         {
@@ -5467,6 +5597,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                     break;
                 }
                 case "raw":
+                    ignoredRaw++;
                     break;
                 case "release":
                 {
@@ -5481,6 +5612,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                         _mgrPointerDown = false;
                         _mgrMovedSinceDown = false;
                         _mgrShiftDown = false;
+                        _mgrControl = 0;
                         _heldKeys.Clear();
                         _mgrLastKeyDownVk = -1;
                     }
@@ -5498,6 +5630,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         {
             ["ok"] = true,
             ["dispatched"] = dispatched,
+            ["ignoredRaw"] = ignoredRaw,
             ["grabbed"] = false,
             ["stats"] = new JsonObject
             {
@@ -5702,7 +5835,13 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                     _mgrShiftDown = true;
                 return false;
             }
-            if (vk is 0x11 or 0x12 or 0xA2 or 0xA3 or 0xA4 or 0xA5)
+            if (vk is 0x11 or 0xA2 or 0xA3)
+            {
+                lock (_stateLock)
+                    _mgrControl = vk == 0xA3 ? 114 : 113;
+                return false;
+            }
+            if (vk is 0x12 or 0xA4 or 0xA5)
                 return false;
             if (vk is (>= 0x30 and <= 0x39) or (>= 0x41 and <= 0x5A))
             {
@@ -5735,8 +5874,10 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             return false;
 
         string label = ResolveKeyLabel(ev, keycode);
+        int control;
         lock (_stateLock)
         {
+            control = _mgrControl;
             _heldKeys.Add(label);
             if (matchedVk >= 0)
             {
@@ -5745,6 +5886,23 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             }
         }
 
+        if (control != 0)
+        {
+            if (session is not null)
+                return EnqueueInputAction(new ManagerInputAction(ManagerInputKind.Chord, X1: control, Param: keycode));
+            RunInputChecked($"input keycombination {control} {keycode}");
+            return true;
+        }
+        // Send printable digits as text for editors. The direct key operation still provides
+        // physical game shortcuts, and WM_CHAR duplicates are suppressed below.
+        if (matchedVk is (>= 0x30 and <= 0x39) or (>= 0x60 and <= 0x69))
+        {
+            string digit = (matchedVk & 15).ToString(CultureInfo.InvariantCulture);
+            if (session is not null)
+                return EnqueueInputAction(new ManagerInputAction(ManagerInputKind.Text, Text: digit));
+            RunInputChecked($"input text {digit}");
+            return true;
+        }
         if (session is not null)
             return EnqueueInputAction(new ManagerInputAction(ManagerInputKind.KeyEvent, Param: keycode));
 
@@ -5762,6 +5920,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         string? label = hasKeycode ? ResolveKeyLabel(ev, keycode) : null;
         lock (_stateLock)
         {
+            if (vk is 0x11 or 0xA2 or 0xA3)
+                _mgrControl = 0;
             if (vk is 0x10 or 0xA0 or 0xA1)
                 _mgrShiftDown = false;
             if (label is not null)
@@ -5809,6 +5969,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         {
             char upper = char.ToUpperInvariant(ch);
             if ((lastKeyDownVk == 0x20 && ch == ' ') ||
+                (lastKeyDownVk is >= 0x60 and <= 0x69 && upper == lastKeyDownVk - 0x30) ||
                 (lastKeyDownVk is >= 0x30 and <= 0x39 && upper == (char)lastKeyDownVk) ||
                 (lastKeyDownVk is >= 0x41 and <= 0x5A && upper == (char)lastKeyDownVk))
             {
@@ -5845,7 +6006,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     {
         ["ok"] = false,
         ["code"] = code,
-        ["error"] = message,
+        ["error"] = Diagnostics.Redact(message),
     };
 
     private static string ResolveKeyLabel(JsonObject req, int keycode)
@@ -6032,6 +6193,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
     internal static bool TryMapVkToAndroidKeyCode(int vk, out int keycode)
     {
+        if (vk is >= 0x60 and <= 0x69)
+            vk -= 0x30;
         if (vk is >= 0x30 and <= 0x39)
         {
             keycode = 7 + (vk - 0x30);

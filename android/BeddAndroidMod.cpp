@@ -1,3 +1,4 @@
+#include "InitWorker.h"
 #include "BeddGameOps.h"
 #include "BeddNetOps.h"
 #include "BeddRpc.h"
@@ -1469,8 +1470,25 @@ public:
         return true;
     }
 
+    ~BeddAndroidMod() { shutdownAll(); }
+
     bool enable(pl::mod::ModContext& ctx) {
+        std::lock_guard lifecycle(mLifecycle);
+        if (gEnabled.load(std::memory_order_acquire)) return !mStopRequested.load();
+        try {
+            if (enableLocked(ctx)) return true;
+        } catch (...) {
+            shutdownLocked();
+            throw;
+        }
+        shutdownLocked();
+        return false;
+    }
+
+private:
+    bool enableLocked(pl::mod::ModContext& ctx) {
         auto& log = ctx.logger();
+        mInit.prepare();
         gEnabled.store(true, std::memory_order_release);
         gLazyGlResolved.store(false, std::memory_order_release);
 
@@ -1529,22 +1547,22 @@ public:
             return bedd::android::oreUi().run(urlFilter, timeoutMs, maxNodes, maxText);
         };
         state->callbacks.getGameOpsStatus = [this]() {
-            if (!mGameOpsInitDone.load(std::memory_order_acquire)) {
+            if (auto reason = mInit.reason()) {
                 bedd::android::GameOpsStatus st;
-                st.reason = "initializing";
+                st.reason = reason;
                 return st;
             }
             return bedd::android::gameOps().getStatus();
         };
         state->callbacks.getAnchorsSummary = [this]() {
-            if (!mGameOpsInitDone.load(std::memory_order_acquire)) {
-                return nlohmann::json{{"initialized", false}, {"reason", "initializing"}};
+            if (auto reason = mInit.reason()) {
+                return nlohmann::json{{"initialized", false}, {"reason", reason}};
             }
             return bedd::android::gameOps().getAnchorsSummaryJson();
         };
         state->callbacks.getAnchorsDetail = [this]() {
-            if (!mGameOpsInitDone.load(std::memory_order_acquire)) {
-                return nlohmann::json{{"initialized", false}, {"reason", "initializing"}};
+            if (auto reason = mInit.reason()) {
+                return nlohmann::json{{"initialized", false}, {"reason", reason}};
             }
             return bedd::android::gameOps().getAnchorsJson();
         };
@@ -1593,6 +1611,8 @@ public:
         wsCfg.port  = requestedPort;
         wsCfg.token = token;
 
+        // Prevent an early close callback from racing publication of the run files.
+        std::lock_guard publishing(mStopMutex);
         int boundPort = mServer.start(wsCfg, bedd::android::makeRpcHandlers(state));
         if (boundPort == 0 && requestedPort != 0) {
             log.warn("BeDD failed to bind 127.0.0.1:{}, retrying ephemeral port", requestedPort);
@@ -1635,27 +1655,21 @@ public:
             mRunFilePath.string()
         );
 
-        {
-            std::lock_guard lock(mInitMutex);
-            if (mInitThread.joinable()) {
-                mInitStop.store(true, std::memory_order_release);
-                mInitThread.join();
-            }
-            mInitStop.store(false, std::memory_order_release);
-            mGameOpsInitDone.store(false, std::memory_order_release);
-            mInitThread = std::thread([this, &log]() {
-                if (mInitStop.load(std::memory_order_acquire) || !gEnabled.load(std::memory_order_acquire)) {
-                    return;
+        if (!mInit.start([this, &log](std::atomic<bool> const& cancelled) {
+                try {
+                    installGameOpsHooks(log, cancelled);
+                } catch (...) {
+                    log.error("BeDD GameOps initialization failed");
+                    throw;
                 }
-                installGameOpsHooks(log);
-                if (!mInitStop.load(std::memory_order_acquire)) {
-                    mGameOpsInitDone.store(true, std::memory_order_release);
-                }
-            });
+            })) {
+            log.error("BeDD could not start GameOps initialization worker");
+            return false;
         }
         return true;
     }
 
+public:
     bool disable(pl::mod::ModContext& ctx) {
         shutdownAll();
         ctx.logger().info("BeDD Android disabled");
@@ -1737,7 +1751,7 @@ private:
         }
     }
 
-    void installGameOpsHooks(pl::log::Logger& log) {
+    void installGameOpsHooks(pl::log::Logger& log, std::atomic<bool> const& cancelled) {
         bedd::android::GameOpsHookBackend backend{
             [](void* target, void* detour, void** originalOut) -> bool {
                 return pl::memory::hook(
@@ -1752,7 +1766,9 @@ private:
                 (void)pl::memory::unhook(target, detour);
             },
         };
-        bool const ok      = bedd::android::gameOps().init(backend);
+        if (cancelled.load()) return;
+        bool const ok = bedd::android::gameOps().init(backend, &cancelled);
+        if (cancelled.load()) return;
         auto const st      = bedd::android::gameOps().getStatus();
         auto const anchors = bedd::android::gameOps().getAnchors();
         if (ok) {
@@ -1776,7 +1792,7 @@ private:
                 st.inputHooked,
                 anchors.errors.size()
             );
-            if (mInitStop.load(std::memory_order_acquire)) {
+            if (cancelled.load(std::memory_order_acquire)) {
                 return;
             }
             bool const netOk = bedd::android::netOps().init(backend);
@@ -1797,14 +1813,22 @@ private:
 
     void triggerAsyncStop() {
         std::lock_guard lock(mStopMutex);
-        if (mStopRequested.exchange(true, std::memory_order_acq_rel)) return;
+        if (!gEnabled.load(std::memory_order_acquire) || mStopRequested.exchange(true)) return;
         if (mStopThread.joinable()) mStopThread.join();
-        mStopThread = std::thread([this]() {
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            mServer.stop();
-            announceClosedIfNeeded();
-            removeRunFiles();
-        });
+        try {
+            mStopThread = std::thread([this]() {
+                try {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    mServer.stop();
+                    announceClosedIfNeeded();
+                    removeRunFiles();
+                } catch (...) {
+                    // The lifecycle owner still joins us and completes teardown on disable.
+                }
+            });
+        } catch (...) {
+            mStopRequested.store(false);
+        }
     }
 
     void announceClosedIfNeeded() {
@@ -1826,30 +1850,35 @@ private:
     }
 
     void shutdownAll() {
-        gEnabled.store(false, std::memory_order_release);
-        mInitStop.store(true, std::memory_order_release);
+        if (mInit.onWorker()) {
+            mInit.cancel(); // Only the lifecycle owner may tear down hooks and join us.
+            return;
+        }
+        std::lock_guard lifecycle(mLifecycle);
+        shutdownLocked();
+    }
+
+    void shutdownLocked() {
+        if (!gEnabled.exchange(false, std::memory_order_acq_rel)) return;
+        mInit.cancel();
         gCapturePending.store(false, std::memory_order_release);
         gFrameCv.notify_all();
         gCaptureCv.notify_all();
         stopStreamEncoderThread();
+        mInit.stop();
+
+        // Server::stop joins RPC callbacks. Never hold their stop mutex across that join.
+        std::thread closer;
         {
-            std::lock_guard lock(mInitMutex);
-            if (mInitThread.joinable()) {
-                mInitThread.join();
-            }
+            std::lock_guard lock(mStopMutex);
+            closer = std::move(mStopThread);
         }
-        mGameOpsInitDone.store(false, std::memory_order_release);
+        if (closer.joinable()) closer.join();
+        mServer.stop();
+        mStopRequested.store(false, std::memory_order_release);
         bedd::android::netOps().shutdown();
         bedd::android::gameOps().shutdown();
         bedd::android::oreUi().shutdown();
-        {
-            std::lock_guard lock(mStopMutex);
-            if (mStopThread.joinable()) {
-                mStopThread.join();
-            }
-            mStopRequested.store(false, std::memory_order_release);
-        }
-        mServer.stop();
         announceClosedIfNeeded();
         mEglHook.reset();
         gEglHooked.store(false, std::memory_order_release);
@@ -1862,16 +1891,18 @@ private:
     std::filesystem::path  mRunFilePath;
     std::filesystem::path  mSharedRunFilePath;
     std::atomic<int>       mBoundPort{0};
-    std::mutex             mInitMutex;
-    std::atomic<bool>      mInitStop{false};
-    std::atomic<bool>      mGameOpsInitDone{false};
-    std::thread            mInitThread;
+    std::mutex             mLifecycle;
+    bedd::android::InitWorker mInit;
     std::mutex             mStopMutex;
     std::atomic<bool>      mStopRequested{false};
     std::thread            mStopThread;
 };
 
 BeddAndroidMod& getModInstance() {
+    // Construct service singletons before the module so they outlive its fallback destructor.
+    (void)bedd::android::gameOps();
+    (void)bedd::android::netOps();
+    (void)bedd::android::oreUi();
     static BeddAndroidMod instance;
     return instance;
 }
