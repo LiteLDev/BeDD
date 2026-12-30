@@ -88,8 +88,7 @@ internal static class ManagerApp
         if (!window.Create())
             return 1;
         ManagerInstance.Publish("running", monitor);
-        double resolvedFps = monitor.Polling ? Math.Min(4, GameMonitor.ResolvePreviewFps(previewFps)) : monitor.StreamFps;
-        ManagerLog.Write($"manager started (home {Paths.Root}, watching {Paths.Run}, preview {resolvedFps.ToString("0.##", CultureInfo.InvariantCulture)} fps / {monitor.PreviewMaxWidth} px)");
+        ManagerLog.Write($"manager started (home {Paths.Root}, watching {Paths.Run}, scrcpy preview {monitor.StreamFps.ToString("0.##", CultureInfo.InvariantCulture)} fps / {monitor.PreviewMaxWidth} px)");
         var stopWait = ThreadPool.RegisterWaitForSingleObject(stop, (_, _) =>
         {
             ManagerLog.Write("stop event signalled");

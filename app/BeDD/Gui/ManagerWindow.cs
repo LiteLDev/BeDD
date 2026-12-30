@@ -831,7 +831,7 @@ internal sealed unsafe class ManagerWindow
     private void UpdateThumb(Game g, bool visible)
     {
         var source = (HWND)g.Hwnd;
-        if (g.Hwnd == 0 || !PInvoke.IsWindow(source))
+        if (g.IsAndroid || g.Hwnd == 0 || !PInvoke.IsWindow(source))
         {
             DropThumb(g);
             if (visible && g.UsesFrameStream)

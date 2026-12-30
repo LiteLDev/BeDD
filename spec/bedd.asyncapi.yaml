@@ -12,8 +12,7 @@ info:
     message that echoes `id`: `{id, ok:true, ...}` or `{id, ok:false, error, code?, key?}`. One
     connection is served in order, one request at a time; open several connections to run requests
     side by side. The tap (`{op:"tap", action:"subscribe"}`) turns a connection into a binary stream
-    of game packets, and Android hybrid `stream` (`{op:"stream", action:"start"}`) pushes binary
-    `BDFR` preview frames.
+    of game packets. Manager uses a separate scrcpy video connection for Android previews.
 
     The operations are written from the client's point of view: a client `send`s requests and
     receives replies (and tap frames).
@@ -94,10 +93,9 @@ channels:
     title: /v1
     summary: The one WebSocket of a game.
     description: |
-      Every request, reply, tap frame and preview stream frame goes over this connection (the
-      server's pathname `/v1`). Requests are text messages; replies are text messages that echo the
-      request's `id`; tap frames (`tap` subscribe) and `BDFR` preview frames (`stream` start) are
-      binary messages.
+      Every request, reply and tap frame goes over this connection (the server's pathname `/v1`).
+      Requests and replies are text messages. Replies echo the request's `id`. Tap frames
+      (`tap` subscribe) are binary messages.
     messages:
       pingRequest: { $ref: '#/components/messages/pingRequest' }
       pingReply: { $ref: '#/components/messages/pingReply' }
@@ -149,9 +147,6 @@ channels:
       windowReply: { $ref: '#/components/messages/windowReply' }
       screenshotRequest: { $ref: '#/components/messages/screenshotRequest' }
       screenshotReply: { $ref: '#/components/messages/screenshotReply' }
-      streamRequest: { $ref: '#/components/messages/streamRequest' }
-      streamReply: { $ref: '#/components/messages/streamReply' }
-      streamFrame: { $ref: '#/components/messages/streamFrame' }
       inputDoneReply: { $ref: '#/components/messages/inputDoneReply' }
       serverPingReply: { $ref: '#/components/messages/serverPingReply' }
       serverStateReply: { $ref: '#/components/messages/serverStateReply' }
@@ -516,25 +511,6 @@ operations:
       messages:
         - { $ref: '#/channels/v1/messages/screenshotReply' }
         - { $ref: '#/channels/v1/messages/errorReply' }
-  stream:
-    action: send
-    channel: { $ref: '#/channels/v1' }
-    title: stream
-    summary: Android hybrid live preview frame stream control (start, stop, status).
-    tags: [{ $ref: '#/components/tags/input' }]
-    messages: [{ $ref: '#/channels/v1/messages/streamRequest' }]
-    reply:
-      channel: { $ref: '#/channels/v1' }
-      messages:
-        - { $ref: '#/channels/v1/messages/streamReply' }
-        - { $ref: '#/channels/v1/messages/errorReply' }
-  streamFrames:
-    action: receive
-    channel: { $ref: '#/channels/v1' }
-    title: stream frames
-    summary: Binary `BDFR` image frames pushed on a connection that started `stream`.
-    tags: [{ $ref: '#/components/tags/input' }]
-    messages: [{ $ref: '#/channels/v1/messages/streamFrame' }]
 
   # ---- server build --------------------------------------------------------------------------
   server:
@@ -820,7 +796,7 @@ components:
               modes: { $ref: '#/components/schemas/Modes' }
               platform: { type: string, enum: [windows, android], description: 'Target platform (omitted on legacy Windows builds; `android` on Android).' }
               androidMode: { type: string, enum: [vm, device], description: 'Android target mode: `vm` (emulator AVD) or `device` (physical ADB device).' }
-              previewMode: { type: string, enum: [thumbnail, frame], description: 'Manager preview transport: `thumbnail` (DWM window thumbnail) or `frame` (WebSocket `BDFR` / screenshot frames).' }
+              previewMode: { type: string, enum: [thumbnail, frame], description: 'Manager preview: `thumbnail` (DWM window thumbnail on Windows) or `frame` (scrcpy video on Android).' }
               bridgeMode: { type: string, enum: [adb, hybrid], description: 'Android proxy bridge mode: `adb` (ADB-only) or `hybrid` (in-game `libbedd_android.so` attached).' }
               upstreamConnected: { type: boolean, description: 'Android hybrid bridge is currently connected to the in-game native mod WebSocket.' }
               serial: { type: string, description: 'ADB device or emulator serial (e.g. `emulator-5554`).' }
@@ -909,7 +885,7 @@ components:
                   port: { type: integer }
               platform: { type: string, enum: [windows, android], description: 'Target platform (omitted on legacy Windows builds; `android` on Android).' }
               androidMode: { type: string, enum: [vm, device], description: 'Android target mode: `vm` (emulator AVD) or `device` (physical ADB device).' }
-              previewMode: { type: string, enum: [thumbnail, frame], description: 'Manager preview transport: `thumbnail` (DWM window thumbnail) or `frame` (WebSocket `BDFR` / screenshot frames).' }
+              previewMode: { type: string, enum: [thumbnail, frame], description: 'Manager preview: `thumbnail` (DWM window thumbnail on Windows) or `frame` (scrcpy video on Android).' }
               bridgeMode: { type: string, enum: [adb, hybrid], description: 'Android proxy bridge mode: `adb` (ADB-only) or `hybrid` (in-game `libbedd_android.so` attached).' }
               upstreamConnected: { type: boolean, description: 'Android hybrid bridge is currently connected to the in-game native mod WebSocket.' }
               serial: { type: string, description: 'ADB device or emulator serial (e.g. `emulator-5554`).' }
@@ -955,8 +931,7 @@ components:
         `manager:false` the window stays hidden and the game never closes on its own.
 
         Actions:
-        - `attach`: attaches the manager connection (on Android VM, also cloaks the emulator window
-          off screen for DWM thumbnail capture).
+        - `attach`: attaches the manager connection and cloaks the emulator window on Android VMs.
         - `detach`: detaches the manager connection, releases any held pointer/keys, and restores a
           cloaked Android emulator window.
         - `status`: queries current manager attachment, audio, and Android bridge/preview status.
@@ -1066,8 +1041,8 @@ components:
               ignoredButtons: { type: integer, minimum: 0, description: 'Android middle-button events ignored in this batch, counting both presses and releases.' }
               platform: { type: string, enum: [windows, android] }
               androidMode: { type: string, enum: [vm, device] }
-              hwnd: { type: integer, description: 'Game or emulator window handle (0 when headless or frame-streamed).' }
-              previewMode: { type: string, enum: [thumbnail, frame] }
+              hwnd: { type: integer, description: 'Game or emulator window handle (0 when unavailable).' }
+              previewMode: { type: string, enum: [thumbnail, frame], description: 'Manager preview: `thumbnail` (DWM window thumbnail on Windows) or `frame` (scrcpy video on Android).' }
               bridgeMode: { type: string, enum: [adb, hybrid] }
               upstreamConnected: { type: boolean }
             additionalProperties: true
@@ -2108,78 +2083,6 @@ components:
               bytes: { type: integer, description: 'Encoded image size in bytes.' }
               source: { type: string, enum: [win32, egl, adb], description: 'Capture backend that produced the image (e.g. `egl` or `adb` on Android).' }
               data: { type: string, contentEncoding: base64 }
-    streamRequest:
-      name: stream
-      title: stream request
-      description: |
-        Android hybrid live preview frame stream (`libbedd_android.so` GLES 3.0 triple-PBO async
-        readback). `action: "start"` (alias `subscribe`) subscribes this WebSocket connection to
-        binary `BDFR` image frames; `action: "stop"` (alias `unsubscribe`) ends the subscription;
-        `action: "status"` (default when `action` is omitted) returns current stream status and
-        counters.
-      tags: [{ $ref: '#/components/tags/input' }]
-      payload:
-        type: object
-        required: [op]
-        properties:
-          id: { $ref: '#/components/schemas/Id' }
-          op: { const: stream }
-          action:
-            type: string
-            enum: [start, stop, status]
-            default: status
-            description: 'Stream control action (`start` / `stop` / `status`; `subscribe` and `unsubscribe` are also accepted as aliases).'
-          fps: { type: integer, minimum: 1, maximum: 60, default: 30, description: '`start`: target frames per second.' }
-          maxWidth: { type: integer, minimum: 160, maximum: 1920, default: 640, description: '`start`: maximum encoded frame width in pixels.' }
-          quality: { type: integer, minimum: 20, maximum: 95, default: 75, description: '`start`: JPEG quality (20-95).' }
-          format: { type: string, enum: [jpeg, png], default: jpeg, description: '`start`: encoded frame format (`jpeg` by default).' }
-      examples:
-        - name: start
-          payload: { id: 38, op: stream, action: start, fps: 30, maxWidth: 640, quality: 75, format: jpeg }
-        - name: status
-          payload: { id: 39, op: stream, action: status }
-        - name: stop
-          payload: { id: 40, op: stream, action: stop }
-    streamReply:
-      name: stream
-      title: stream reply
-      tags: [{ $ref: '#/components/tags/input' }]
-      payload:
-        allOf:
-          - $ref: '#/components/schemas/Reply'
-          - type: object
-            properties:
-              streaming: { type: boolean, description: 'Whether frame streaming is active for this connection (`start`/`stop`) or overall (`status`).' }
-              fps: { type: integer }
-              maxWidth: { type: integer }
-              quality: { type: integer }
-              format: { type: string, enum: [jpeg, png] }
-              magic: { type: string, const: BDFR, description: '4-byte binary frame magic prefix.' }
-              subscribers: { type: integer, description: 'Active stream subscribers.' }
-              pboActive: { type: boolean, description: '`status`: GLES 3.0 PBO async readback pipeline is active.' }
-              framesSent: { type: integer, description: '`status`: total `BDFR` frames sent.' }
-            additionalProperties: true
-    streamFrame:
-      name: streamFrame
-      title: stream frame (BDFR)
-      summary: One binary WebSocket message per preview frame.
-      description: |
-        Binary `BDFR` frame wire format (16-byte little-endian header followed immediately by the
-        encoded image payload):
-        - bytes `0..3`: 4-byte ASCII magic `"BDFR"` (`0x42 0x44 0x46 0x52`)
-        - byte `4`: `u8 version` (currently `1`)
-        - byte `5`: `u8 format` (`1` = JPEG, `2` = PNG)
-        - bytes `6..7`: `u16 width` (encoded frame width in pixels, LE)
-        - bytes `8..9`: `u16 height` (encoded frame height in pixels, LE)
-        - bytes `10..11`: `u16 origWidth` (original framebuffer width in pixels, LE)
-        - bytes `12..13`: `u16 origHeight` (original framebuffer height in pixels, LE)
-        - bytes `14..15`: `u16 flags` (reserved bitmask, currently `0`, LE)
-        - bytes `16..`: raw JPEG (`format == 1`) or PNG (`format == 2`) payload bytes
-      contentType: application/octet-stream
-      tags: [{ $ref: '#/components/tags/input' }]
-      payload:
-        type: string
-        format: binary
     inputDoneReply:
       name: inputDone
       title: input op reply

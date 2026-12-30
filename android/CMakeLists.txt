@@ -70,7 +70,6 @@ endif()
 add_library(bedd_android_core STATIC
     PosixWsServer.cpp
     MiniPng.cpp
-    MiniJpeg.cpp
     SymbolProbe.cpp
     OreUiAndroid.cpp
     GameAnchors.cpp

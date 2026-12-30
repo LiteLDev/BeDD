@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Manager now uses scrcpy video for Android previews. The Android proxy rejects the retired `stream` operation with `unknown_op`; one-shot `screenshot` and packet `tap` remain available.
+
 ## [0.5.0] - 2026-12-06
 
 ### Added

@@ -69,8 +69,8 @@ public static class ManagerInstance
             var data = new JsonObject
             {
                 ["pid"] = process.Id, ["start"] = process.StartTime.ToUniversalTime().Ticks, ["state"] = state,
-                ["previews"] = previews, ["previewMode"] = monitor?.Polling == true ? "poll" : "auto",
-                ["previewFps"] = monitor is null ? null : monitor.Polling ? 1000.0 / Math.Max(250, monitor.PreviewPeriodMs) : monitor.StreamFps,
+                ["previews"] = previews, ["previewMode"] = "scrcpy",
+                ["previewFps"] = monitor?.StreamFps,
                 ["previewMaxWidth"] = monitor?.PreviewMaxWidth,
             };
             Directory.CreateDirectory(Paths.Logs);

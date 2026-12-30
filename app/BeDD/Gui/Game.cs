@@ -20,14 +20,17 @@ internal sealed class Game(GameEndpoint endpoint)
     public int Pid => Endpoint.Pid;
 
     public GameClient? Client;
+    public event Action<Game>? PreviewEligibilityChanged;
     public bool Connected
     {
         get;
         set
         {
-            if (field != value)
-                ResetPreviewSample();
+            if (field == value)
+                return;
             field = value;
+            ResetPreviewSample();
+            PreviewEligibilityChanged?.Invoke(this);
         }
     }
     public bool Attached;
@@ -46,8 +49,9 @@ internal sealed class Game(GameEndpoint endpoint)
     public bool Grabbed;
     // The user controls this game (the window's keyboard and mouse go to it).
     public bool Controlled;
-    // Android / frame-stream preview state (Track B fallback when Hwnd == 0).
+    // Android previews use the device serial even when the emulator has a window.
     public bool IsAndroid;
+    public string Serial = "";
     public string AndroidMode = "";
     public string PreviewMode = "";
     public string BridgeMode = "";
@@ -57,9 +61,11 @@ internal sealed class Game(GameEndpoint endpoint)
         get;
         set
         {
-            if (field != value)
-                ResetPreviewSample();
+            if (field == value)
+                return;
             field = value;
+            ResetPreviewSample();
+            PreviewEligibilityChanged?.Invoke(this);
         }
     } = true;
     public byte[]? FrameBgra;
@@ -79,21 +85,21 @@ internal sealed class Game(GameEndpoint endpoint)
             field = value;
         }
     } = "none";
-    public string PreviewNote = "waiting for stream";
+    public string PreviewNote = "waiting for scrcpy";
     public double? MeasuredFps { get; private set; }
     private string? _sampleMode;
     private long _sampleAt;
     private long _samplePaintedCount;
 
     public string ActivePreview => !Connected || !TileVisible ? "none" :
-        Thumb != 0 ? "thumbnail" : HasFrame && UsesFrameStream ? FrameMode : "none";
+        !IsAndroid && Thumb != 0 ? "thumbnail" : HasFrame && UsesFrameStream ? FrameMode : "none";
     public string PreviewReason => !Connected ? "disconnected" : !TileVisible ? "hidden" :
-        Hwnd != 0 ? "DWM thumbnail unavailable" : UsesFrameStream ? PreviewNote : "waiting for window";
+        UsesFrameStream ? PreviewNote : Hwnd != 0 ? "DWM thumbnail unavailable" : "waiting for window";
     public string PreviewText => ActivePreview switch
     {
         "thumbnail" => "DWM",
-        "none" => "no preview",
-        var mode => MeasuredFps is double fps ? $"{mode} {fps:0.#} fps" : mode,
+        "scrcpy" => MeasuredFps is double fps ? $"scrcpy {fps:0.#} fps" : "scrcpy",
+        _ => "no preview",
     };
 
     // Called under the monitor lock with the generation captured when painting began.
@@ -112,14 +118,14 @@ internal sealed class Game(GameEndpoint endpoint)
         MeasuredFps = null;
     }
 
-    // Only stream and poll frames pass through the manager's paint path.
+    // Only scrcpy frames pass through the manager's paint path.
     public JsonObject SamplePreview(long now)
     {
         long elapsed = now - _sampleAt;
         string mode = ActivePreview;
         if (mode != _sampleMode || elapsed >= 500)
         {
-            MeasuredFps = mode == _sampleMode && (mode is "stream" or "poll")
+            MeasuredFps = mode == _sampleMode && mode == "scrcpy"
                 ? Math.Round(1000.0 * (PaintedFrameCount - _samplePaintedCount) / elapsed, 1)
                 : null;
             _sampleMode = mode;
@@ -138,7 +144,7 @@ internal sealed class Game(GameEndpoint endpoint)
     public string JobNote = "";
 
     public bool HasFrame => FrameBgra is { Length: > 0 } && FrameW > 0 && FrameH > 0;
-    public bool UsesFrameStream => Hwnd == 0 && (IsAndroid || string.Equals(PreviewMode, "frame", StringComparison.OrdinalIgnoreCase));
+    public bool UsesFrameStream => IsAndroid || (Hwnd == 0 && string.Equals(PreviewMode, "frame", StringComparison.OrdinalIgnoreCase));
 
     // UI thread only
     public nint Thumb;
@@ -164,11 +170,15 @@ internal sealed class Game(GameEndpoint endpoint)
     public void Apply(JsonObject reply, DateTime now)
     {
         bool wasFrameStream = UsesFrameStream;
+        bool wasAndroid = IsAndroid;
+        string oldSerial = Serial;
         if (reply["hwnd"] is JsonValue h && h.TryGetValue(out long hwnd))
             Hwnd = (nint)hwnd;
         if (reply["platform"] is JsonValue plat && plat.TryGetValue(out string? p) &&
             string.Equals(p, "android", StringComparison.OrdinalIgnoreCase))
             IsAndroid = true;
+        if (reply["serial"] is JsonValue device && device.TryGetValue(out string? serial) && !string.IsNullOrWhiteSpace(serial))
+            Serial = serial.Trim();
         if (reply["androidMode"] is JsonValue am && am.TryGetValue(out string? mode) && !string.IsNullOrWhiteSpace(mode))
             AndroidMode = mode.Trim();
         if (reply["previewMode"] is JsonValue pm && pm.TryGetValue(out string? pmode) && !string.IsNullOrWhiteSpace(pmode))
@@ -201,6 +211,8 @@ internal sealed class Game(GameEndpoint endpoint)
                 LastInput = now;
             Synthetic = synthetic;
         }
+        if (wasAndroid != IsAndroid || oldSerial != Serial)
+            PreviewEligibilityChanged?.Invoke(this);
     }
 
     // The status line on the tile's right and the colour of its dot.

@@ -16,7 +16,7 @@ internal static partial class AndroidCommands
             Summary = "start/attach an Android VM or physical device target and print its BeDD endpoint",
             Description =
                 "Unified one-shot entry point for both Android VM (emulator) and physical device targets.\n" +
-                "VMs start with -no-window and preview in BeDD Manager via BDFR. Use android vm auth\n" +
+                "VMs start with -no-window and preview in BeDD Manager via scrcpy H.264. Use android vm auth\n" +
                 "for Google sign-in. Launch optionally syncs the Android BeDD mod and launches\n" +
                 "LeviLauncher or Minecraft, auto-discovers a native Android BeDD mod endpoint for hybrid\n" +
                 "mode, spawns a detached `BeDD.exe android proxy`, and prints its standard GameEndpoint.",

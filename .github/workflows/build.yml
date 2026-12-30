@@ -114,6 +114,8 @@ jobs:
           name: ${{ github.event.repository.name }}-${{ github.sha }}-app-windows-x64
           path: |
             bin/app/BeDD.exe
+            bin/app/scrcpy-server.jar
+            bin/app/scrcpy-LICENSE.txt
 
       - uses: actions/upload-artifact@v7
         with:

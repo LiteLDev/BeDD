@@ -74,7 +74,6 @@ struct RpcCallbacks {
         std::shared_ptr<ws::Connection> const&,
         std::function<void()>&
     )>                                                                                                    runTap;
-    std::function<nlohmann::json(nlohmann::json const&, std::shared_ptr<ws::Connection> const&)>          runStream;
     std::function<nlohmann::json()>                                                                       getNetOpsStatus;
     std::function<void(uint64_t connId)>                                                                  onClientClosed;
     std::function<void()>                                                                                 onRelease;

@@ -69,14 +69,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             SingleWriter = false,
             FullMode = BoundedChannelFullMode.DropOldest,
         });
-    private readonly ConcurrentDictionary<WebSocket, SemaphoreSlim> _frameStreamSubscribers = new();
-    private readonly object _frameStreamLock = new();
-    private (int Fps, int MaxWidth, int Quality)? _frameStreamConfig;
-    private readonly object _frameStreamBufLock = new();
-    private byte[]? _pendingFrame;
-    private int _pendingFrameLen;
-    private byte[]? _spareFrame;
-    private readonly SemaphoreSlim _frameStreamSignal = new(0, 1);
     private readonly SemaphoreSlim _upstreamGate = new(1, 1);
     private readonly object _uiLock = new();
     private readonly Dictionary<string, (int X, int Y)> _uiNodeCenters = new(StringComparer.OrdinalIgnoreCase);
@@ -163,7 +155,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
     private Task _acceptLoop = Task.CompletedTask;
     private Task _tapPumpLoop = Task.CompletedTask;
-    private Task _frameStreamPumpLoop = Task.CompletedTask;
     private Task _autoDiscoverLoop = Task.CompletedTask;
     private volatile GameClient? _upstream;
     private bool _initialRenderDistanceSent;
@@ -256,7 +247,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 ObjectDisposedException.ThrowIf(Volatile.Read(ref _stopped) != 0, this);
                 _idleSince = Environment.TickCount64;
                 _tapPumpLoop = Task.Run(() => TapPumpLoopAsync(_stop.Token));
-                _frameStreamPumpLoop = Task.Run(() => FrameStreamPumpLoopAsync(_stop.Token));
                 _acceptLoop = Task.Run(() => AcceptLoopAsync(_stop.Token));
                 if (_options.ReplaceExisting)
                 {
@@ -352,7 +342,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 _stop.Dispose();
                 _abortClients.Dispose();
                 _upstreamGate.Dispose();
-                _frameStreamSignal.Dispose();
             }
             _shutdownTcs.TrySetResult();
         }
@@ -429,7 +418,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
         try
         {
-            await Task.WhenAll(_tapPumpLoop, _frameStreamPumpLoop, _autoDiscoverLoop).ConfigureAwait(false);
+            await Task.WhenAll(_tapPumpLoop, _autoDiscoverLoop).ConfigureAwait(false);
         }
         catch (Exception)
         {
@@ -472,21 +461,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         {
         }
 
-        lock (_frameStreamBufLock)
-        {
-            if (_pendingFrame is not null)
-            {
-                ArrayPool<byte>.Shared.Return(_pendingFrame);
-                _pendingFrame = null;
-                _pendingFrameLen = 0;
-            }
-            if (_spareFrame is not null)
-            {
-                ArrayPool<byte>.Shared.Return(_spareFrame);
-                _spareFrame = null;
-            }
-        }
-
         await _upstreamGate.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -508,11 +482,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         }
 
         _tapSubscribers.Clear();
-        lock (_frameStreamLock)
-        {
-            _frameStreamSubscribers.Clear();
-            _frameStreamConfig = null;
-        }
         _clientSendGates.Clear();
 
         RestoreCloakedWindow();
@@ -734,14 +703,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 _initialRenderDistanceSent = true;
                 _ = Task.Run(() => ApplyInitialRenderDistanceBestEffortAsync(client, rd));
             }
-            (int Fps, int MaxWidth, int Quality)? resumeStream = null;
-            lock (_frameStreamLock)
-            {
-                if (!_frameStreamSubscribers.IsEmpty)
-                    resumeStream = _frameStreamConfig;
-            }
-            if (resumeStream is { } cfg)
-                _ = Task.Run(() => ResumeUpstreamFrameStreamBestEffortAsync(client, cfg.Fps, cfg.MaxWidth, cfg.Quality));
             return client;
         }
         catch (GameClientException e)
@@ -830,74 +791,9 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         upstream.Message -= OnUpstreamMessage;
     }
 
-    private static bool IsBdfrFrame(ReadOnlySpan<byte> data) =>
-        data.Length >= 16 &&
-        data[0] == (byte)'B' &&
-        data[1] == (byte)'D' &&
-        data[2] == (byte)'F' &&
-        data[3] == (byte)'R';
-
     private void OnUpstreamBinary(GameClient sender, ReadOnlyMemory<byte> data)
     {
-        if (Volatile.Read(ref _stopped) != 0)
-            return;
-
-        if (IsBdfrFrame(data.Span))
-        {
-            if (_frameStreamSubscribers.IsEmpty)
-                return;
-
-            int len = data.Length;
-            byte[]? oldPending = null;
-            bool shouldSignal = false;
-            lock (_frameStreamBufLock)
-            {
-                if (_frameStreamSubscribers.IsEmpty || Volatile.Read(ref _stopped) != 0)
-                    return;
-
-                byte[]? buf = _spareFrame;
-                _spareFrame = null;
-                if (buf is not null && buf.Length < len)
-                {
-                    ArrayPool<byte>.Shared.Return(buf);
-                    buf = null;
-                }
-                buf ??= ArrayPool<byte>.Shared.Rent(len);
-                data.Span.CopyTo(buf);
-
-                oldPending = _pendingFrame;
-                _pendingFrame = buf;
-                _pendingFrameLen = len;
-                shouldSignal = oldPending is null;
-            }
-            if (oldPending is not null)
-            {
-                lock (_frameStreamBufLock)
-                {
-                    if (_spareFrame is null && Volatile.Read(ref _stopped) == 0)
-                    {
-                        _spareFrame = oldPending;
-                        oldPending = null;
-                    }
-                }
-                if (oldPending is not null)
-                    ArrayPool<byte>.Shared.Return(oldPending);
-            }
-            if (shouldSignal)
-            {
-                try
-                {
-                    if (_frameStreamSignal.CurrentCount == 0)
-                        _frameStreamSignal.Release();
-                }
-                catch (Exception e) when (e is SemaphoreFullException or ObjectDisposedException)
-                {
-                }
-            }
-            return;
-        }
-
-        if (_tapSubscribers.IsEmpty)
+        if (_tapSubscribers.IsEmpty || Volatile.Read(ref _stopped) != 0)
             return;
         // GameClient reuses its receive buffer after this callback returns: copy immediately.
         byte[] copy = data.ToArray();
@@ -938,67 +834,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         {
         }
         catch (ChannelClosedException)
-        {
-        }
-    }
-
-    private async Task FrameStreamPumpLoopAsync(CancellationToken cancel)
-    {
-        using var sendTimeout = new ReusableSendTimeout(_abortClients.Token);
-        try
-        {
-            while (!cancel.IsCancellationRequested)
-            {
-                await _frameStreamSignal.WaitAsync(cancel).ConfigureAwait(false);
-                while (!cancel.IsCancellationRequested)
-                {
-                    byte[]? frame;
-                    int frameLen;
-                    lock (_frameStreamBufLock)
-                    {
-                        frame = _pendingFrame;
-                        frameLen = _pendingFrameLen;
-                        _pendingFrame = null;
-                        _pendingFrameLen = 0;
-                    }
-                    if (frame is null)
-                        break;
-
-                    try
-                    {
-                        if (!_frameStreamSubscribers.IsEmpty)
-                        {
-                            var payload = frame.AsMemory(0, frameLen);
-                            foreach (var (ws, sendGate) in _frameStreamSubscribers)
-                            {
-                                cancel.ThrowIfCancellationRequested();
-                                bool sent = await TrySendClientFrameAsync(ws, sendGate, payload, WebSocketMessageType.Binary, sendTimeout).ConfigureAwait(false);
-                                if (!sent && RemoveFrameStreamSubscriber(ws) && Volatile.Read(ref _stopped) == 0 && IsHybrid)
-                                    _ = Task.Run(StopUpstreamFrameStreamBestEffortAsync);
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        byte[]? toReturn = frame;
-                        lock (_frameStreamBufLock)
-                        {
-                            if (_spareFrame is null && Volatile.Read(ref _stopped) == 0)
-                            {
-                                _spareFrame = toReturn;
-                                toReturn = null;
-                            }
-                        }
-                        if (toReturn is not null)
-                            ArrayPool<byte>.Shared.Return(toReturn);
-                    }
-                }
-            }
-        }
-        catch (OperationCanceledException)
-        {
-        }
-        catch (ObjectDisposedException)
         {
         }
     }
@@ -1138,71 +973,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         }
         catch (Exception e) when (e is GameClientException or OperationCanceledException or ObjectDisposedException)
         {
-        }
-    }
-
-    private bool RemoveFrameStreamSubscriber(WebSocket ws)
-    {
-        lock (_frameStreamLock)
-        {
-            bool removed = _frameStreamSubscribers.TryRemove(ws, out _);
-            if (_frameStreamSubscribers.IsEmpty)
-                _frameStreamConfig = null;
-            return removed && _frameStreamSubscribers.IsEmpty;
-        }
-    }
-
-    private async Task StopUpstreamFrameStreamBestEffortAsync()
-    {
-        if (!IsHybrid || Volatile.Read(ref _stopped) != 0)
-            return;
-
-        lock (_frameStreamLock)
-        {
-            if (!_frameStreamSubscribers.IsEmpty)
-                return;
-        }
-
-        if (_upstream is not { IsOpen: true } up)
-            return;
-
-        try
-        {
-            await up.CallAsync(
-                new JsonObject { ["op"] = "stream", ["action"] = "stop" },
-                TimeSpan.FromSeconds(2),
-                _stop.Token).ConfigureAwait(false);
-        }
-        catch (Exception e) when (e is GameClientException or OperationCanceledException or ObjectDisposedException)
-        {
-        }
-    }
-
-    private async Task ResumeUpstreamFrameStreamBestEffortAsync(GameClient client, int fps, int maxWidth, int quality)
-    {
-        if (Volatile.Read(ref _stopped) != 0)
-            return;
-        lock (_frameStreamLock)
-        {
-            if (_frameStreamSubscribers.IsEmpty)
-                return;
-        }
-        try
-        {
-            var req = new JsonObject
-            {
-                ["op"] = "stream",
-                ["action"] = "start",
-                ["fps"] = fps,
-                ["maxWidth"] = maxWidth,
-                ["quality"] = quality,
-            };
-            await client.CallAsync(req, TimeSpan.FromSeconds(5), _stop.Token).ConfigureAwait(false);
-            _options.Log?.Invoke($"resumed upstream frame stream (fps={fps}, maxWidth={maxWidth}, quality={quality})");
-        }
-        catch (Exception e)
-        {
-            _options.Log?.Invoke($"resume upstream frame stream failed (ignored): {e.Message}");
         }
     }
 
@@ -1378,7 +1148,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         finally
         {
             bool shouldUnsubscribeTap = RemoveTapSubscriber(ws);
-            bool shouldStopFrameStream = RemoveFrameStreamSubscriber(ws);
             _clientSendGates.TryRemove(ws, out _);
             lock (_clients)
             {
@@ -1432,8 +1201,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 RestoreCloakedWindow();
             if (shouldUnsubscribeTap)
                 await UnsubscribeUpstreamBestEffortAsync().ConfigureAwait(false);
-            if (shouldStopFrameStream)
-                _ = Task.Run(StopUpstreamFrameStreamBestEffortAsync);
         }
     }
 
@@ -1680,7 +1447,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 case "tap":
                     return (await HandleTapAsync(req, callerWs, cancel).ConfigureAwait(false), false, false);
                 case "stream":
-                    return (await HandleStreamAsync(req, callerWs, cancel).ConfigureAwait(false), false, false);
+                    // Block the retired operation even when a legacy mod still supports it.
+                    return (Error("unknown_op", $"unknown op '{op}'"), false, false);
             }
 
             // Hybrid mode: forward remaining non-ADB ops (e.g. custom mod ops) to Android native BeDD WS server.
@@ -1726,7 +1494,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     {
         obj["platform"] = "android";
         obj["androidMode"] = TargetMode;
-        obj["serial"] ??= Serial;
+        obj["serial"] = Serial;
         obj["targetMode"] = TargetMode;
         if (!string.IsNullOrWhiteSpace(_options.AvdName))
             obj["avd"] = _options.AvdName.Trim();
@@ -1737,7 +1505,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
         nint hwnd = DiscoverEmulatorHwnd(cloakIfAttached: true);
         obj["hwnd"] = (long)hwnd;
-        obj["previewMode"] = hwnd == 0 ? "frame" : "thumbnail";
+        obj["previewMode"] = "frame";
         obj["audio"] = !IsAudioMuted();
         obj["grabbed"] ??= false;
         int clientCount;
@@ -2186,117 +1954,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         return statusReply;
     }
 
-    private async Task<JsonObject> HandleStreamAsync(JsonObject req, WebSocket? callerWs, CancellationToken cancel)
-    {
-        if (!IsHybrid)
-        {
-            return _options.AutoDiscover
-                ? Error("upstream_unavailable", "Android upstream BeDD server is not yet discovered")
-                : Error("unsupported", "stream requires hybrid Android mod connection");
-        }
-
-        string action = ((string?)req["action"] ?? "").Trim().ToLowerInvariant();
-
-        if (action is "start" or "subscribe")
-        {
-            if (callerWs is null || !_clientSendGates.TryGetValue(callerWs, out var sendGate))
-                return Error("bad_request", "stream start requires an active WebSocket connection");
-
-            bool preRegistered = false;
-            lock (_frameStreamLock)
-            {
-                if (_frameStreamSubscribers.IsEmpty)
-                {
-                    _frameStreamSubscribers[callerWs] = sendGate;
-                    preRegistered = true;
-                }
-            }
-
-            var forwarded = await TryForwardUpstreamAsync(req, cancel).ConfigureAwait(false);
-            if (forwarded is null)
-            {
-                if (preRegistered)
-                    RemoveFrameStreamSubscriber(callerWs);
-                return Error("upstream_unavailable", "Android upstream BeDD server is not connected");
-            }
-
-            if (GameClient.IsOk(forwarded))
-            {
-                int fps = TryGetCoord(req, "fps", out int reqFps) && reqFps > 0
-                    ? reqFps
-                    : (TryGetCoord(forwarded, "fps", out int respFps) && respFps > 0 ? respFps : 30);
-                int maxWidth = TryGetCoord(req, "maxWidth", out int reqMaxW) && reqMaxW >= 0
-                    ? reqMaxW
-                    : (TryGetCoord(forwarded, "maxWidth", out int respMaxW) && respMaxW >= 0 ? respMaxW : 0);
-                int quality = TryGetCoord(req, "quality", out int reqQ) && reqQ > 0
-                    ? reqQ
-                    : (TryGetCoord(forwarded, "quality", out int respQ) && respQ > 0 ? respQ : 75);
-
-                lock (_frameStreamLock)
-                {
-                    if (_clientSendGates.ContainsKey(callerWs))
-                    {
-                        _frameStreamSubscribers[callerWs] = sendGate;
-                        _frameStreamConfig = (fps, maxWidth, quality);
-                    }
-                    else if (preRegistered)
-                    {
-                        _frameStreamSubscribers.TryRemove(callerWs, out _);
-                        if (_frameStreamSubscribers.IsEmpty)
-                            _frameStreamConfig = null;
-                    }
-                }
-            }
-            else if (preRegistered)
-            {
-                RemoveFrameStreamSubscriber(callerWs);
-            }
-
-            return forwarded;
-        }
-
-        if (action is "stop" or "unsubscribe")
-        {
-            int remainingCount;
-            lock (_frameStreamLock)
-            {
-                if (callerWs is not null)
-                    _frameStreamSubscribers.TryRemove(callerWs, out _);
-                remainingCount = _frameStreamSubscribers.Count;
-                if (remainingCount == 0)
-                    _frameStreamConfig = null;
-            }
-
-            if (remainingCount > 0)
-            {
-                return new JsonObject
-                {
-                    ["ok"] = true,
-                    ["streaming"] = false,
-                    ["subscribers"] = remainingCount,
-                };
-            }
-
-            var stopReq = new JsonObject
-            {
-                ["op"] = "stream",
-                ["action"] = "stop",
-            };
-            var forwarded = await TryForwardUpstreamAsync(stopReq, cancel).ConfigureAwait(false);
-            return forwarded ?? new JsonObject
-            {
-                ["ok"] = true,
-                ["streaming"] = false,
-            };
-        }
-
-        var statusReply = await TryForwardUpstreamAsync(req, cancel).ConfigureAwait(false);
-        if (statusReply is null)
-            return Error("upstream_unavailable", "Android upstream BeDD server is not connected");
-
-        return statusReply;
-    }
-
     private static JsonArray CreateStringArray(IEnumerable<string> items)
     {
         var arr = new JsonArray();
@@ -2309,14 +1966,13 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         return arr;
     }
 
-    private static List<string> ReadStringArray(JsonNode? node)
+    private static List<string> ReadPingOps(JsonArray arr)
     {
         var list = new List<string>();
-        if (node is not JsonArray arr)
-            return list;
         foreach (var item in arr)
         {
-            if (item is JsonValue v && v.TryGetValue(out string? s) && !string.IsNullOrWhiteSpace(s))
+            if (item is JsonValue v && v.TryGetValue(out string? s) && !string.IsNullOrWhiteSpace(s) &&
+                !s.Trim().Equals("stream", StringComparison.OrdinalIgnoreCase))
                 list.Add(s);
         }
         return list;
@@ -2327,7 +1983,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         var bedbooOps = new List<string>();
         if (upstreamModes?["bedboo"] is JsonArray upstreamBedboo)
         {
-            bedbooOps.AddRange(ReadStringArray(upstreamBedboo));
+            bedbooOps.AddRange(ReadPingOps(upstreamBedboo));
         }
         else if (upstreamModes?["bedboo"] is JsonValue bv && bv.TryGetValue(out bool hasBedboo) && hasBedboo)
         {
@@ -2336,18 +1992,18 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
         var inputOps = new List<string>();
         if (upstreamModes?["input"] is JsonArray upstreamInput)
-            inputOps.AddRange(ReadStringArray(upstreamInput));
+            inputOps.AddRange(ReadPingOps(upstreamInput));
         inputOps.AddRange(InputModeOps);
 
         var uiOps = new List<string>();
         bool hadUpstreamUiArray = upstreamModes?["ui"] is JsonArray;
         if (upstreamModes?["ui"] is JsonArray upstreamUi)
-            uiOps.AddRange(ReadStringArray(upstreamUi));
+            uiOps.AddRange(ReadPingOps(upstreamUi));
         uiOps.AddRange(UiModeBaseOps);
 
         if (upstreamModes?["oreui"] is JsonArray upstreamOreUi)
         {
-            var oreList = ReadStringArray(upstreamOreUi);
+            var oreList = ReadPingOps(upstreamOreUi);
             uiOps.AddRange(oreList);
             if (oreList.Count > 0)
                 uiOps.Add("oreui");
@@ -2377,8 +2033,9 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             var forwarded = await TryForwardUpstreamAsync(req, cancel).ConfigureAwait(false);
             if (forwarded is not null && GameClient.IsOk(forwarded))
             {
-                forwarded["platform"] ??= "android";
                 EnrichBridgeMetadata(forwarded, upstreamConnected: true);
+                if (forwarded["ops"] is JsonArray ops)
+                    forwarded["ops"] = CreateStringArray(ReadPingOps(ops));
                 forwarded["modes"] = NormalizePingModes(forwarded["modes"] as JsonObject);
                 EnsureClientSize(forwarded);
                 return forwarded;
@@ -4974,7 +4631,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                     ["platform"] = "android",
                     ["androidMode"] = TargetMode,
                     ["hwnd"] = (long)hwnd,
-                    ["previewMode"] = hwnd == 0 ? "frame" : "thumbnail",
+                    ["previewMode"] = "frame",
                 };
             }
             case "detach":
@@ -5103,7 +4760,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                     ["platform"] = "android",
                     ["androidMode"] = TargetMode,
                     ["hwnd"] = (long)hwnd,
-                    ["previewMode"] = hwnd == 0 ? "frame" : "thumbnail",
+                    ["previewMode"] = "frame",
                     ["bridgeMode"] = BridgeMode,
                     ["upstreamConnected"] = UpstreamConnected,
                 };

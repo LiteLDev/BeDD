@@ -9,7 +9,7 @@
 [![Docs](https://img.shields.io/badge/%E6%96%87%E6%A1%A3-levimc.org%2Fzh--Hans%2FBeDD-blue)](https://levimc.org/zh-Hans/BeDD/)
 
 Be.D.D.（Bedrock Deep Dive，得名自《绝区零》的 H.D.D.）让 [LeviLamina](https://github.com/LiteLDev/LeviLamina)
-客户端模组的端到端测试**在后台跑**：脚本或 agent 通过本机 WebSocket 玩 Minecraft 基岩版，你的鼠标、键盘和窗口照常归你用，
+客户端模组的端到端测试**在后台跑**：脚本通过本机 WebSocket 玩 Minecraft 基岩版，你的鼠标、键盘和窗口照常归你用，
 还能同时开多个游戏。它是测试工具，不是给玩家的模组：`BeDD.exe`（管理窗口和命令行）负责克隆、启动和显示游戏，并在每次运行时
 往每个游戏里放一个客户端 LeviLamina 模块。
 
@@ -29,6 +29,7 @@ Be.D.D.（Bedrock Deep Dive，得名自《绝区零》的 H.D.D.）让 [LeviLami
 | | |
 |---|---|
 | `BeDD/BeDD.exe` | 应用本身：管理窗口和命令行 |
+| `BeDD/scrcpy-server.jar`、`BeDD/scrcpy-LICENSE.txt` | Android 预览服务端及其许可证，两个文件都要与 `BeDD.exe` 放在同一目录 |
 | `BeDD/mod/BeDD/` | `BeDD.exe` 每次运行时放进游戏的默认（`1.26.60`）客户端模块 |
 | `BeDD/mod/BeDD-server/` | 基岩版专用服务器用的默认（`1.26.60`）模块（客户端与服务端模式） |
 | `BeDD/spec/` | `bedd.asyncapi.yaml`，WebSocket 协议 |
@@ -58,7 +59,7 @@ BeDD.exe launch --slot 2 --json
 （也写在 `%LOCALAPPDATA%\BeDD\run\<pid>.json`）后退出；游戏继续运行。`--detach` 在进程一启动就返回，`url` 和 `token` 为 null
 （游戏起来后从该文件或 `BeDD.exe ps --json` 读取）。
 
-按这个顺序驱动游戏。游戏层的回答精确又便宜，一个 `ui` 视图只有几百个字符，而截图让 agent 多花得多的 token，像素位置还会失效。
+按这个顺序驱动游戏。一个 `ui` 视图只需几百个字符就能给出准确的游戏数据。截图更大，而且界面布局一变，原来的像素坐标就可能失效。
 
 1. **[bedboo](https://github.com/LiteLDev/bedboo)**（`npm i bedboo`），在真实客户端上运行的 mineflayer 风格机器人：
 
@@ -109,14 +110,17 @@ BeDD.exe launch --slot 2 --json
   同一台电脑上的游戏共用一个联机登录，同时打开多个多人存档会报"发生错误"（代码 "Blaze"）。
 - **客户端与服务端**：`BeDD.exe server init|start|stop s1` 在游戏旁运行装有 BeDD 服务端模块的基岩版专用服务器，
   游戏速度以它为准（[世界模式](https://levimc.org/zh-Hans/BeDD/guide/modes)）。
-- **管理窗口**：不带参数的 `BeDD.exe`（第一次 `launch` 会启动它）是游戏唯一显示的地方；它从不抢焦点。关掉它会关掉里面所有游戏
+- **管理窗口**：不带参数的 `BeDD.exe`（第一次 `launch` 会启动它）通过 DWM 缩略图（`DwmRegisterThumbnail`）显示 PC 游戏，不抢焦点。关掉它会关掉里面所有游戏
   （先确认）；30 秒内没被它接管或失去它的游戏会自行关闭。`BeDD.exe manager open|status|stop`。
 - **Android（模拟器与真机）**：`BeDD.exe android` 通过 ADB 以同一套 WebSocket 协议驱动模拟器和真机：
   `android devices`、`android attach`、`android vm setup|list|create|config|auth|start|stop|remove`
   （纯 C# 下载 SDK、模拟器与 Play Store 镜像，无需 Android Studio 或 Java）、`android mod install [--download]`
   （本地构建或 GitHub Releases），以及 `android launch --avd <name> --version <ver> --json`
-  （校验 Google 登录、同步模组、直启 LeviLauncher 实例，并在管理窗口以 DWM 缩略图或面向 `--headless`
-  模拟器与真机的 GLES 3.0 三 PBO `BDFR` JPEG 推流预览）。
+  （校验 Google 登录、同步模组、直启 LeviLauncher 实例）。
+  - **预览**：模拟器与真机统一由 `scrcpy-server` v3.3.4 推送 H.264 视频流，BeDD 使用 Windows Media Foundation 解码。
+    Android 模组保留 `screenshot` RPC，用于单次截图。
+  - **模拟器显示模式**：默认以 `-no-window` 启动，只在 BeDD 管理窗口中显示。`--headless` 同样使用 `-no-window`，
+    并在管理窗口中隐藏该模拟器。维护时显式指定 `--window` 打开模拟器自己的窗口。
 - **测试框架**：
 
   ```

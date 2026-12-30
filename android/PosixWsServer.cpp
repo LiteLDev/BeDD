@@ -219,19 +219,15 @@ Wait waitFor(int fd, short events, std::atomic<bool> const* serverStopping, std:
     return r == 0 ? Wait::Timeout : Wait::Ready;
 }
 
-enum class SendIovResult { Sent, Dropped, Failed };
-
-SendIovResult sendAllIov(
+bool sendAllIov(
     int                      fd,
     iovec*                   iov,
     int                      iovcnt,
     std::atomic<bool> const* serverStopping,
     std::chrono::milliseconds stallLimit,
-    bool                     ignoreStop,
-    bool                     dropIfImmediateWouldBlock
+    bool                     ignoreStop
 ) {
-    int  idx        = 0;
-    bool anyWritten = false;
+    int  idx          = 0;
     auto lastProgress = Clock::now();
 
     while (idx < iovcnt) {
@@ -246,7 +242,6 @@ SendIovResult sendAllIov(
 
         ssize_t n = ::sendmsg(fd, &msg, MSG_NOSIGNAL);
         if (n > 0) {
-            anyWritten   = true;
             lastProgress = Clock::now();
             size_t rem   = static_cast<size_t>(n);
             while (idx < iovcnt && rem > 0) {
@@ -264,27 +259,24 @@ SendIovResult sendAllIov(
         }
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (dropIfImmediateWouldBlock && !anyWritten) {
-                return SendIovResult::Dropped;
-            }
             auto const elapsed = Clock::now() - lastProgress;
             if (elapsed > stallLimit) {
-                return SendIovResult::Failed;
+                return false;
             }
             auto const remainingMs =
                 std::chrono::duration_cast<std::chrono::milliseconds>(stallLimit - elapsed).count();
             int const waitMs = static_cast<int>(std::clamp<int64_t>(remainingMs, 1, kPollMs));
             pollfd    pfd{fd, POLLOUT, 0};
             int       pr = ::poll(&pfd, 1, waitMs);
-            if (pr < 0 && errno != EINTR) return SendIovResult::Failed;
+            if (pr < 0 && errno != EINTR) return false;
             if (!ignoreStop && serverStopping && serverStopping->load(std::memory_order_acquire)) {
-                return SendIovResult::Failed;
+                return false;
             }
             continue;
         }
-        return SendIovResult::Failed;
+        return false;
     }
-    return SendIovResult::Sent;
+    return true;
 }
 
 bool sendAll(int fd, std::string_view data, std::atomic<bool> const* serverStopping, bool ignoreStop = false) {
@@ -292,17 +284,9 @@ bool sendAll(int fd, std::string_view data, std::atomic<bool> const* serverStopp
     iovec iov{};
     iov.iov_base = const_cast<char*>(data.data());
     iov.iov_len  = data.size();
-    return sendAllIov(
-               fd,
-               &iov,
-               1,
-               serverStopping,
-               ignoreStop ? std::chrono::milliseconds(1000)
-                          : std::chrono::duration_cast<std::chrono::milliseconds>(kSendStall),
-               ignoreStop,
-               false
-           )
-        == SendIovResult::Sent;
+    auto const stall = ignoreStop ? std::chrono::milliseconds(1000)
+                                  : std::chrono::duration_cast<std::chrono::milliseconds>(kSendStall);
+    return sendAllIov(fd, &iov, 1, serverStopping, stall, ignoreStop);
 }
 
 size_t encodeWsFrameHeader(uint8_t opcode, uint64_t len, uint8_t head[10]) {
@@ -477,51 +461,13 @@ bool Connection::sendFrame(uint8_t opcode, std::initializer_list<std::string_vie
         }
     }
 
-    return sendAllIov(mFd, iov, count, mServerStopping, stall, closing, false) == SendIovResult::Sent;
+    return sendAllIov(mFd, iov, count, mServerStopping, stall, closing);
 }
 
 bool Connection::send(uint8_t opcode, std::initializer_list<std::string_view> parts) {
     std::lock_guard lock(mSendMutex);
     if (mClosed.load(std::memory_order_acquire) || mCloseSent) return false;
     if (sendFrame(opcode, parts)) return true;
-    mCloseSent = true;
-    mClosed.store(true, std::memory_order_release);
-    return false;
-}
-
-bool Connection::sendBinaryStream(std::string_view data, int maxStallMs, bool* droppedOut) {
-    if (droppedOut) *droppedOut = false;
-
-    std::unique_lock lock(mSendMutex, std::try_to_lock);
-    if (!lock.owns_lock()) {
-        if (droppedOut) *droppedOut = true;
-        return !mClosed.load(std::memory_order_acquire);
-    }
-    if (mClosed.load(std::memory_order_acquire) || mCloseSent) return false;
-
-    uint8_t      head[10]{};
-    size_t const headLen = encodeWsFrameHeader(kBinary, data.size(), head);
-
-    iovec iov[2]{};
-    int   count         = 0;
-    iov[count].iov_base = head;
-    iov[count].iov_len  = headLen;
-    ++count;
-    if (!data.empty()) {
-        iov[count].iov_base = const_cast<char*>(data.data());
-        iov[count].iov_len  = data.size();
-        ++count;
-    }
-
-    auto const          stall = std::chrono::milliseconds(std::max(1, maxStallMs));
-    SendIovResult const res   = sendAllIov(mFd, iov, count, mServerStopping, stall, false, true);
-    if (res == SendIovResult::Sent) {
-        return true;
-    }
-    if (res == SendIovResult::Dropped) {
-        if (droppedOut) *droppedOut = true;
-        return true;
-    }
     mCloseSent = true;
     mClosed.store(true, std::memory_order_release);
     return false;

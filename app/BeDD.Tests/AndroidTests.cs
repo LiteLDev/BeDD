@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.Drawing;
 using System.IO.Compression;
 using System.Net.Sockets;
@@ -7,6 +6,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Threading.Channels;
 using BeDD.Cli;
 using BeDD.Core;
 using BeDD.Gui;
@@ -2895,7 +2895,7 @@ public sealed class AndroidTests : IDisposable
             Assert.Equal("android", (string?)ping["platform"]);
             Assert.Equal("vm", (string?)ping["androidMode"]);
             Assert.Equal((long)fakeHwnd, (long?)ping["hwnd"]);
-            Assert.Equal("thumbnail", (string?)ping["previewMode"]);
+            Assert.Equal("frame", (string?)ping["previewMode"]);
             Assert.Equal(1280, (int?)ping["client"]?["w"]);
             Assert.Equal(720, (int?)ping["client"]?["h"]);
             Assert.Equal(1280, (int?)ping["client"]?["width"]);
@@ -3113,173 +3113,124 @@ public sealed class AndroidTests : IDisposable
         Assert.Equal(new Point(640, 360), android.ToGame(new Point(420, 230)));
     }
 
-    [Fact]
-    public void PngDecoderDecodesAndDownscalesRealPngToBgra32()
+    private sealed class FakePreviewSession(string serial, int maxSize, int maxFps,
+        Action<byte[], int, int> onFrame, ChannelWriter<FakePreviewSession> started) : IAndroidPreviewSession
     {
-        byte[] rgba =
-        [
-            255, 0, 0, 255,     0, 255, 0, 255,     0, 0, 255, 255,     255, 255, 255, 128,
-            10, 20, 30, 255,    40, 50, 60, 255,    70, 80, 90, 255,    100, 110, 120, 255,
-        ];
-        byte[] png = EncodeTestRgbaPng(4, 2, rgba);
+        public string Serial { get; } = serial;
+        public int MaxSize { get; } = maxSize;
+        public int MaxFps { get; } = maxFps;
+        public TaskCompletionSource Disposed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int StopCalls;
 
-        Assert.True(PngDecoder.TryDecodeBgra(png, maxWidth: 640, out byte[] bgra, out int w, out int h, out int origW, out int origH));
-        Assert.Equal(4, w);
-        Assert.Equal(2, h);
-        Assert.Equal(4, origW);
-        Assert.Equal(2, origH);
-        // Pixel (0,0): Red (R=255,G=0,B=0,A=255) -> BGRA = [0, 0, 255, 255]
-        Assert.Equal(new byte[] { 0, 0, 255, 255 }, bgra[0..4]);
-        // Pixel (2,0): Blue -> BGRA = [255, 0, 0, 255]
-        Assert.Equal(new byte[] { 255, 0, 0, 255 }, bgra[8..12]);
-        // Pixel (3,0): White alpha=128 -> BGRA = [255, 255, 255, 128]
-        Assert.Equal(new byte[] { 255, 255, 255, 128 }, bgra[12..16]);
-
-        // Downscaling 4x2 -> maxWidth 2 => 2x1
-        Assert.True(PngDecoder.TryDecodeBgra(png, maxWidth: 2, out byte[] small, out int sw, out int sh, out int sow, out int soh));
-        Assert.Equal(2, sw);
-        Assert.Equal(1, sh);
-        Assert.Equal(4, sow);
-        Assert.Equal(2, soh);
-        Assert.Equal(2 * 1 * 4, small.Length);
+        public void Start() => started.TryWrite(this);
+        public void PushFrame(byte[] bgra, int width, int height) => onFrame(bgra, width, height);
+        public Task StopAsync()
+        {
+            Interlocked.Increment(ref StopCalls);
+            return Task.CompletedTask;
+        }
+        public void Dispose() => Disposed.TrySetResult();
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task GameMonitorPollsFrameStreamForAndroidZeroHwndTile(bool poll)
+    [InlineData("device", "R5CR123456A", 0, true)]
+    [InlineData("vm", "emulator-5556", 1234, false)]
+    public async Task GameMonitorRunsOneScrcpySessionPerVisibleAndroidTile(
+        string mode, string serial, int hwnd, bool disconnect)
     {
         var ct = TestContext.Current.CancellationToken;
-        string run = Path.Combine(_dir, "monitor-android");
-        Directory.CreateDirectory(run);
-
-        byte[] rgba = new byte[4 * 2 * 4];
-        for (int i = 0; i < rgba.Length; i += 4)
+        int screenshotCalls = 0, streamCalls = 0, sessions = 0;
+        var stateApplied = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var server = new FakeGameServer(req =>
         {
-            rgba[i] = 12;
-            rgba[i + 1] = 34;
-            rgba[i + 2] = 56;
-            rgba[i + 3] = 255;
-        }
-        string pngB64 = Convert.ToBase64String(EncodeTestRgbaPng(4, 2, rgba));
-        int screenshotCalls = 0;
-        bool sawPreferNative = false;
-        int sawMaxWidth = 0;
-
-        await using var server = new FakeGameServer(req => (string?)req["op"] switch
-        {
-            "manager" when (string?)req["action"] == "attach" => new JsonObject { ["ok"] = true, ["attached"] = true },
-            "ping" or "state" => new JsonObject
-            {
-                ["ok"] = true,
-                ["platform"] = "android",
-                ["androidMode"] = "device",
-                ["hwnd"] = 0,
-                ["previewMode"] = "frame",
-                ["client"] = new JsonObject { ["w"] = 1280, ["h"] = 720 },
-            },
-            "screenshot" => HandleScreenshot(req),
-            _ => new JsonObject { ["ok"] = false, ["error"] = "unknown op" },
-        });
-
-        JsonObject HandleScreenshot(JsonObject req)
-        {
-            Interlocked.Increment(ref screenshotCalls);
-            if (req["preferNative"] is JsonValue pn && pn.TryGetValue(out bool b) && b)
-                sawPreferNative = true;
-            if (req["maxWidth"] is JsonValue mw && mw.TryGetValue(out int w))
-                sawMaxWidth = w;
+            string? op = (string?)req["op"];
+            if (op == "screenshot")
+                Interlocked.Increment(ref screenshotCalls);
+            if (op == "stream")
+                Interlocked.Increment(ref streamCalls);
+            if (op == "manager")
+                return new JsonObject { ["ok"] = true, ["attached"] = true };
             return new JsonObject
             {
-                ["ok"] = true,
-                ["format"] = "png",
-                ["width"] = 4,
-                ["height"] = 2,
-                ["data"] = pngB64,
+                ["ok"] = true, ["platform"] = "android", ["androidMode"] = mode, ["serial"] = serial,
+                ["hwnd"] = hwnd, ["previewMode"] = "frame", ["client"] = new JsonObject { ["w"] = 1280, ["h"] = 720 },
+                ["grabbed"] = op == "state",
             };
+        });
+        var ep = server.Endpoint() with { Instance = "android-device:stale-serial" };
+        await File.WriteAllTextAsync(Path.Combine(_dir, ep.Pid + ".json"),
+            JsonSerializer.Serialize(ep, DiscoveryJson.Default.GameEndpoint), ct);
+
+        var started = Channel.CreateUnbounded<FakePreviewSession>();
+        FakePreviewSession CreatePreview(string device, int maxSize, int maxFps,
+            Action<byte[], int, int> onFrame, Action<string> onStatus)
+        {
+            Interlocked.Increment(ref sessions);
+            return new FakePreviewSession(device, maxSize, maxFps, onFrame, started.Writer);
         }
 
-        using var monitor = new GameMonitor(run, useJobs: false, polling: poll);
-        monitor.Start();
-        var ep = server.Endpoint() with { Instance = "android-device:R5CR" };
-        await File.WriteAllTextAsync(
-            Path.Combine(run, ep.Pid + ".json"),
-            JsonSerializer.Serialize(ep, DiscoveryJson.Default.GameEndpoint),
-            ct);
-
-        var deadline = DateTime.UtcNow + Wait;
-        while (DateTime.UtcNow < deadline)
+        FakePreviewSession resumed;
+        using (var monitor = new GameMonitor(_dir, useJobs: false, previewFps: 45, previewWidth: 960, previewFactory: CreatePreview))
         {
+            monitor.Changed += () =>
+            {
+                lock (monitor.Sync)
+                    if (monitor.Games.Any(g => g.Grabbed))
+                        stateApplied.TrySetResult();
+            };
+            monitor.Scan();
+            var first = await started.Reader.ReadAsync(ct).AsTask().WaitAsync(Wait, ct);
+            Assert.Equal(serial, first.Serial);
+            Assert.Equal(960, first.MaxSize);
+            Assert.Equal(45, first.MaxFps);
+            byte[] bgra = [56, 34, 12, 255, 78, 90, 123, 255];
+            first.PushFrame(bgra, 2, 1);
+            await stateApplied.Task.WaitAsync(Wait, ct);
+            monitor.Scan();
+            Game game;
             lock (monitor.Sync)
             {
-                if (monitor.Games.Count == 1 && (poll ? monitor.Games[0].HasFrame : monitor.Games[0].PreviewNote != "waiting for stream"))
-                    break;
+                game = Assert.Single(monitor.Games);
+                Assert.Equal(serial, game.Serial);
+                Assert.Equal("scrcpy", game.ActivePreview);
+                Assert.Equal(2, game.FrameW);
+                Assert.Equal(1, game.FrameH);
+                Assert.Equal(bgra, game.FrameBgra);
+                Assert.Equal(1, Volatile.Read(ref sessions));
+                game.TileVisible = false;
             }
-            await Task.Delay(30, ct);
-        }
-
-        lock (monitor.Sync)
-        {
-            var g = Assert.Single(monitor.Games);
-            Assert.True(g.IsAndroid);
-            Assert.Equal(0, g.Hwnd);
-            if (!poll)
+            await first.Disposed.Task.WaitAsync(Wait, ct);
+            Assert.Equal(1, first.StopCalls);
+            lock (monitor.Sync)
             {
-                Assert.Equal("none", g.ActivePreview);
-                Assert.NotEqual("waiting for stream", g.PreviewNote);
-                Assert.Equal(0, Volatile.Read(ref screenshotCalls));
-                return;
+                Assert.Equal(1, Volatile.Read(ref sessions));
+                Assert.Equal("none", game.ActivePreview);
+                Assert.False(game.HasFrame);
+                game.TileVisible = true;
             }
-            Assert.Equal("poll", g.ActivePreview);
-            Assert.True(g.HasFrame);
-            Assert.Equal(4, g.FrameW);
-            Assert.Equal(2, g.FrameH);
-            Assert.NotEqual("starting", g.Status(DateTime.Now).Text);
-            Assert.Equal(new byte[] { 56, 34, 12, 255 }, g.FrameBgra![0..4]);
+            resumed = await started.Reader.ReadAsync(ct).AsTask().WaitAsync(Wait, ct);
+            Assert.NotSame(first, resumed);
+            Assert.Equal(serial, resumed.Serial);
+            resumed.PushFrame(bgra, 2, 1);
+            first.PushFrame([1, 2, 3, 255], 1, 1);
+            lock (monitor.Sync)
+            {
+                Assert.Equal("scrcpy", game.ActivePreview);
+                Assert.Equal(bgra, game.FrameBgra);
+            }
+            if (disconnect)
+            {
+                await server.CloseAllAsync();
+                await resumed.Disposed.Task.WaitAsync(Wait, ct);
+                Assert.Empty(monitor.Snapshot());
+            }
         }
-
-        Assert.True(Volatile.Read(ref screenshotCalls) >= 1);
-        Assert.True(sawPreferNative);
-        Assert.Equal(640, sawMaxWidth);
-    }
-
-    private static byte[] EncodeTestRgbaPng(int width, int height, byte[] rgba)
-    {
-        using var ms = new MemoryStream();
-        ms.Write([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
-
-        byte[] ihdr = new byte[13];
-        BinaryPrimitives.WriteInt32BigEndian(ihdr.AsSpan(0, 4), width);
-        BinaryPrimitives.WriteInt32BigEndian(ihdr.AsSpan(4, 4), height);
-        ihdr[8] = 8; // bit depth
-        ihdr[9] = 6; // RGBA
-        WritePngChunk(ms, "IHDR"u8, ihdr);
-
-        byte[] raw = new byte[height * (1 + width * 4)];
-        for (int y = 0; y < height; y++)
-        {
-            int dstRow = y * (1 + width * 4);
-            raw[dstRow] = 0; // filter None
-            Buffer.BlockCopy(rgba, y * width * 4, raw, dstRow + 1, width * 4);
-        }
-        using var zMs = new MemoryStream();
-        using (var zlib = new ZLibStream(zMs, CompressionLevel.Fastest, leaveOpen: true))
-            zlib.Write(raw, 0, raw.Length);
-        WritePngChunk(ms, "IDAT"u8, zMs.ToArray());
-        WritePngChunk(ms, "IEND"u8, []);
-        return ms.ToArray();
-    }
-
-    private static void WritePngChunk(Stream s, ReadOnlySpan<byte> type, ReadOnlySpan<byte> data)
-    {
-        Span<byte> lenBuf = stackalloc byte[4];
-        BinaryPrimitives.WriteInt32BigEndian(lenBuf, data.Length);
-        s.Write(lenBuf);
-        s.Write(type);
-        s.Write(data);
-        Span<byte> crcBuf = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32BigEndian(crcBuf, 0);
-        s.Write(crcBuf);
+        Assert.True(resumed.Disposed.Task.IsCompletedSuccessfully);
+        Assert.Equal(1, resumed.StopCalls);
+        Assert.Equal(2, Volatile.Read(ref sessions));
+        Assert.False(started.Reader.TryRead(out _));
+        Assert.Equal(0, Volatile.Read(ref screenshotCalls));
+        Assert.Equal(0, Volatile.Read(ref streamCalls));
     }
 
     private static async Task<string> SendRawHandshakeAsync(int port, string rawHttp, CancellationToken ct)
@@ -4366,39 +4317,6 @@ public sealed class AndroidTests : IDisposable
         Assert.False(File.Exists(Path.Combine(badSdkRoot, "platform-tools", "adb.exe")));
     }
 
-    // Minimal valid 8x8 solid-red (RGB ~221, 40, 21) baseline JFIF JPEG for offline WIC decode tests.
-    private static byte[] SampleRed8x8Jpeg() => Convert.FromBase64String(
-        "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/" +
-        "2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAAIAAgDASIAAhEBAxEB/" +
-        "8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/" +
-        "8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/" +
-        "9oADAMBAAIRAxEAPwDx+iiivxQ/vU//2Q==");
-
-    private static byte[] BuildBdfrFrame(
-        byte format,
-        ushort width,
-        ushort height,
-        ushort origWidth,
-        ushort origHeight,
-        ushort flags,
-        ReadOnlySpan<byte> payload)
-    {
-        byte[] frame = new byte[WicImageDecoder.BdfrHeaderSize + payload.Length];
-        frame[0] = (byte)'B';
-        frame[1] = (byte)'D';
-        frame[2] = (byte)'F';
-        frame[3] = (byte)'R';
-        frame[4] = 1;
-        frame[5] = format;
-        BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(6, 2), width);
-        BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(8, 2), height);
-        BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(10, 2), origWidth);
-        BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(12, 2), origHeight);
-        BinaryPrimitives.WriteUInt16LittleEndian(frame.AsSpan(14, 2), flags);
-        payload.CopyTo(frame.AsSpan(WicImageDecoder.BdfrHeaderSize));
-        return frame;
-    }
-
     [Fact]
     public void EmulatorWindowTitleMatchingDisambiguatesMultiVmPrefixesAndPorts()
     {
@@ -4409,59 +4327,6 @@ public sealed class AndroidTests : IDisposable
     }
 
     [Fact]
-    public void WicImageDecoderParsesBdfrHeaderAndDecodesRealJpegToBgra()
-    {
-        byte[] jpeg = SampleRed8x8Jpeg();
-        byte[] frame = BuildBdfrFrame(
-            WicImageDecoder.BdfrFormatJpeg,
-            width: 8,
-            height: 8,
-            origWidth: 1280,
-            origHeight: 720,
-            flags: 0x0003,
-            jpeg);
-
-        Assert.True(WicImageDecoder.TryParseBdfrFrame(frame, out BdfrFrameHeader header, out ReadOnlySpan<byte> payload));
-        Assert.Equal((byte)1, header.Version);
-        Assert.Equal(WicImageDecoder.BdfrFormatJpeg, header.Format);
-        Assert.Equal(8, header.Width);
-        Assert.Equal(8, header.Height);
-        Assert.Equal(1280, header.OrigWidth);
-        Assert.Equal(720, header.OrigHeight);
-        Assert.Equal((ushort)0x0003, header.Flags);
-        Assert.True(payload.SequenceEqual(jpeg));
-
-        // Rejects malformed / truncated headers.
-        Assert.False(WicImageDecoder.TryParseBdfrFrame(frame.AsSpan(0, WicImageDecoder.BdfrHeaderSize), out _, out _));
-        byte[] badMagic = [.. frame];
-        badMagic[0] = (byte)'X';
-        Assert.False(WicImageDecoder.TryParseBdfrFrame(badMagic, out _, out _));
-        byte[] badVersion = [.. frame];
-        badVersion[4] = 2;
-        Assert.False(WicImageDecoder.TryParseBdfrFrame(badVersion, out _, out _));
-        byte[] badFormat = [.. frame];
-        badFormat[5] = 9;
-        Assert.False(WicImageDecoder.TryParseBdfrFrame(badFormat, out _, out _));
-
-        // Real WIC JPEG -> 32bpp BGRA decode on Windows + buffer reuse.
-        Assert.True(WicImageDecoder.TryDecodeBgra(payload, reuseBuffer: null, out byte[] bgra, out int w, out int h));
-        Assert.Equal(8, w);
-        Assert.Equal(8, h);
-        Assert.Equal(8 * 8 * 4, bgra.Length);
-        // Solid red (R~221, G~40, B~21, A=255) -> BGRA layout: [B, G, R, A].
-        Assert.InRange(bgra[0], 0, 60);
-        Assert.InRange(bgra[1], 0, 80);
-        Assert.InRange(bgra[2], 180, 255);
-        Assert.Equal(255, bgra[3]);
-
-        // Second decode reuses the provided BGRA buffer without reallocating.
-        Assert.True(WicImageDecoder.TryDecodeBgra(payload, reuseBuffer: bgra, out byte[] bgra2, out int w2, out int h2));
-        Assert.True(ReferenceEquals(bgra, bgra2));
-        Assert.Equal(8, w2);
-        Assert.Equal(8, h2);
-    }
-
-    [Fact]
     public void GameMonitorResolvePreviewFpsAcceptsUpTo60Fps()
     {
         string? prevEnv = Environment.GetEnvironmentVariable(GameMonitor.PreviewFpsEnvVar);
@@ -4469,265 +4334,14 @@ public sealed class AndroidTests : IDisposable
         {
             Environment.SetEnvironmentVariable(GameMonitor.PreviewFpsEnvVar, null);
             Assert.Equal(60.0, GameMonitor.MaxPreviewFps);
-            Assert.Equal(30.0, GameMonitor.DefaultStreamFps);
-            Assert.Equal(4.0, GameMonitor.DefaultPreviewFps);
+            Assert.Equal(30.0, GameMonitor.DefaultPreviewFps);
             Assert.Equal(60.0, GameMonitor.ResolvePreviewFps(60));
             Assert.Equal(60.0, GameMonitor.ResolvePreviewFps(120));
-            Assert.Equal(4.0, GameMonitor.ResolvePreviewFps());
+            Assert.Equal(30.0, GameMonitor.ResolvePreviewFps());
         }
         finally
         {
             Environment.SetEnvironmentVariable(GameMonitor.PreviewFpsEnvVar, prevEnv);
-        }
-    }
-
-    [Fact]
-    public async Task GameMonitorReceivesBdfrJpegStreamFramesWhenSupported()
-    {
-        var ct = TestContext.Current.CancellationToken;
-        string? prevEnv = Environment.GetEnvironmentVariable(GameMonitor.PreviewFpsEnvVar);
-        try
-        {
-            Environment.SetEnvironmentVariable(GameMonitor.PreviewFpsEnvVar, null);
-            string run = Path.Combine(_dir, "monitor-android-stream");
-            Directory.CreateDirectory(run);
-
-            var streamStartedTcs = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var streamStoppedTcs = new TaskCompletionSource<JsonObject>(TaskCreationOptions.RunContinuationsAsynchronously);
-            int screenshotCalls = 0;
-
-            await using var server = new FakeGameServer(req =>
-            {
-                string op = (string?)req["op"] ?? "";
-                if (op == "manager" && (string?)req["action"] == "attach")
-                    return new JsonObject { ["ok"] = true, ["attached"] = true };
-                if (op is "ping" or "state")
-                {
-                    return new JsonObject
-                    {
-                        ["ok"] = true,
-                        ["platform"] = "android",
-                        ["androidMode"] = "device",
-                        ["hwnd"] = 0,
-                        ["previewMode"] = "frame",
-                        ["client"] = new JsonObject { ["w"] = 1280, ["h"] = 720 },
-                    };
-                }
-                if (op == "stream")
-                {
-                    string action = (string?)req["action"] ?? "";
-                    if (action == "start")
-                    {
-                        streamStartedTcs.TrySetResult((JsonObject)req.DeepClone());
-                        return new JsonObject { ["ok"] = true, ["streaming"] = true };
-                    }
-                    if (action == "stop")
-                    {
-                        streamStoppedTcs.TrySetResult((JsonObject)req.DeepClone());
-                        return new JsonObject { ["ok"] = true, ["streaming"] = false };
-                    }
-                }
-                if (op == "screenshot")
-                {
-                    Interlocked.Increment(ref screenshotCalls);
-                    return new JsonObject { ["ok"] = false, ["error"] = "should not poll screenshots while streaming" };
-                }
-                return new JsonObject { ["ok"] = false, ["error"] = "unknown op" };
-            });
-
-            using var monitor = new GameMonitor(run, useJobs: false);
-            monitor.Start();
-            var ep = server.Endpoint() with { Instance = "android-device:STREAM1" };
-            await File.WriteAllTextAsync(
-                Path.Combine(run, ep.Pid + ".json"),
-                JsonSerializer.Serialize(ep, DiscoveryJson.Default.GameEndpoint),
-                ct);
-
-            JsonObject startReq = await streamStartedTcs.Task.WaitAsync(Wait, ct);
-            Assert.Equal(30, (int?)startReq["fps"]);
-            Assert.Equal(640, (int?)startReq["maxWidth"]);
-            Assert.Equal(75, (int?)startReq["quality"]);
-
-            byte[] bdfrFrame = BuildBdfrFrame(
-                WicImageDecoder.BdfrFormatJpeg,
-                width: 8,
-                height: 8,
-                origWidth: 1280,
-                origHeight: 720,
-                flags: 0,
-                SampleRed8x8Jpeg());
-            await server.BroadcastAsync(bdfrFrame, WebSocketMessageType.Binary);
-
-            var deadline = DateTime.UtcNow + Wait;
-            while (DateTime.UtcNow < deadline)
-            {
-                lock (monitor.Sync)
-                {
-                    if (monitor.Games.Count == 1 && monitor.Games[0].HasFrame)
-                        break;
-                }
-                await Task.Delay(20, ct);
-            }
-
-            lock (monitor.Sync)
-            {
-                var g = Assert.Single(monitor.Games);
-                Assert.True(g.HasFrame);
-                Assert.Equal(8, g.FrameW);
-                Assert.Equal(8, g.FrameH);
-                Assert.InRange(g.FrameBgra![0], 0, 60);
-                Assert.InRange(g.FrameBgra![1], 0, 80);
-                Assert.InRange(g.FrameBgra![2], 180, 255);
-                Assert.Equal(255, g.FrameBgra![3]);
-                g.TileVisible = false;
-            }
-
-            JsonObject stopReq = await streamStoppedTcs.Task.WaitAsync(Wait, ct);
-            Assert.Equal("stream", (string?)stopReq["op"]);
-            Assert.Equal("stop", (string?)stopReq["action"]);
-            Assert.Equal(0, Volatile.Read(ref screenshotCalls));
-        }
-        finally
-        {
-            Environment.SetEnvironmentVariable(GameMonitor.PreviewFpsEnvVar, prevEnv);
-        }
-    }
-
-    [Fact]
-    public async Task AndroidProxyServerRoutesBdfrFramesOnlyToStreamSubscribersNotTap()
-    {
-        var ct = TestContext.Current.CancellationToken;
-
-        await using var upstream = new FakeGameServer(req =>
-        {
-            string op = (string?)req["op"] ?? "";
-            if (op == "tap")
-            {
-                string action = (string?)req["action"] ?? "";
-                if (action == "subscribe")
-                    return new JsonObject { ["ok"] = true, ["subscribed"] = true };
-                if (action == "unsubscribe")
-                    return new JsonObject { ["ok"] = true, ["subscribed"] = false };
-                return new JsonObject { ["ok"] = true, ["enabled"] = true };
-            }
-            if (op == "stream")
-            {
-                string action = (string?)req["action"] ?? "";
-                if (action == "start")
-                    return new JsonObject { ["ok"] = true, ["streaming"] = true };
-                if (action == "stop")
-                    return new JsonObject { ["ok"] = true, ["streaming"] = false };
-                return new JsonObject { ["ok"] = true, ["streaming"] = false };
-            }
-            if (op == "ping")
-                return new JsonObject { ["ok"] = true, ["protocol"] = 2, ["kind"] = "client" };
-            if (op == "close")
-                return new JsonObject { ["ok"] = true };
-            return new JsonObject { ["ok"] = false, ["code"] = "unknown_op", ["error"] = "unknown" };
-        });
-
-        var adb = new MockAdbClient { ForwardReturnPort = upstream.Port };
-        await using var server = new AndroidProxyServer(new AndroidProxyOptions
-        {
-            Serial = "emulator-5554",
-            RemotePort = 19135,
-            RemoteToken = upstream.Token,
-            RunDir = _dir,
-            Adb = adb,
-        });
-        await server.StartAsync(ct);
-
-        var tapFramesA = new List<byte[]>();
-        var streamFramesB = new List<byte[]>();
-        var clientAGotTap = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var clientBGotBdfr1 = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var clientBGotBdfr2 = new TaskCompletionSource<byte[]>(TaskCreationOptions.RunContinuationsAsynchronously);
-
-        await using var clientA = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
-        await using var clientB = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
-
-        clientA.Binary += (_, data) =>
-        {
-            byte[] copy = data.ToArray();
-            lock (tapFramesA)
-                tapFramesA.Add(copy);
-            clientAGotTap.TrySetResult(copy);
-        };
-        clientB.Binary += (_, data) =>
-        {
-            byte[] copy = data.ToArray();
-            int count;
-            lock (streamFramesB)
-            {
-                streamFramesB.Add(copy);
-                count = streamFramesB.Count;
-            }
-            if (count == 1)
-                clientBGotBdfr1.TrySetResult(copy);
-            else if (count == 2)
-                clientBGotBdfr2.TrySetResult(copy);
-        };
-
-        // Client A subscribes to packet tap; Client B subscribes to binary frame stream.
-        var tapSub = await clientA.CallAsync(new JsonObject
-        {
-            ["op"] = "tap",
-            ["action"] = "subscribe",
-        }, Wait, ct);
-        Assert.True(GameClient.IsOk(tapSub));
-
-        var streamStart = await clientB.CallAsync(new JsonObject
-        {
-            ["op"] = "stream",
-            ["action"] = "start",
-            ["fps"] = 30,
-            ["maxWidth"] = 640,
-            ["quality"] = 75,
-        }, Wait, ct);
-        Assert.True(GameClient.IsOk(streamStart));
-        Assert.True((bool?)streamStart["streaming"]);
-
-        // 1. Upstream pushes BDFR frame -> only Client B (stream subscriber) receives it.
-        byte[] bdfr1 = BuildBdfrFrame(
-            WicImageDecoder.BdfrFormatJpeg,
-            width: 8,
-            height: 8,
-            origWidth: 1280,
-            origHeight: 720,
-            flags: 1,
-            SampleRed8x8Jpeg());
-        await upstream.BroadcastAsync(bdfr1, WebSocketMessageType.Binary);
-        Assert.Equal(bdfr1, await clientBGotBdfr1.Task.WaitAsync(Wait, ct));
-
-        // 2. Upstream pushes non-BDFR tap binary frame -> only Client A (tap subscriber) receives it.
-        byte[] tapPayload = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
-        await upstream.BroadcastAsync(tapPayload, WebSocketMessageType.Binary);
-        Assert.Equal(tapPayload, await clientAGotTap.Task.WaitAsync(Wait, ct));
-
-        // 3. Second BDFR frame acts as FIFO barrier for Client B.
-        byte[] bdfr2 = BuildBdfrFrame(
-            WicImageDecoder.BdfrFormatJpeg,
-            width: 8,
-            height: 8,
-            origWidth: 1280,
-            origHeight: 720,
-            flags: 2,
-            SampleRed8x8Jpeg());
-        await upstream.BroadcastAsync(bdfr2, WebSocketMessageType.Binary);
-        Assert.Equal(bdfr2, await clientBGotBdfr2.Task.WaitAsync(Wait, ct));
-
-        await Task.Delay(50, ct);
-
-        lock (tapFramesA)
-        {
-            byte[] only = Assert.Single(tapFramesA);
-            Assert.Equal(tapPayload, only);
-        }
-        lock (streamFramesB)
-        {
-            Assert.Equal(2, streamFramesB.Count);
-            Assert.Equal(bdfr1, streamFramesB[0]);
-            Assert.Equal(bdfr2, streamFramesB[1]);
         }
     }
 
@@ -5038,7 +4652,40 @@ public sealed class AndroidTests : IDisposable
     }
 
     [Fact]
-    public async Task AndroidProxyServerAutoDiscoverAdbModeStreamReturnsUpstreamUnavailableAndStateCachesPropsAndUsesRotatedDisplaySize()
+    public async Task AndroidProxyServerRejectsStreamWithoutForwardingToConnectedLegacyMod()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        int streamCalls = 0;
+        await using var upstream = new FakeGameServer(req =>
+        {
+            if ((string?)req["op"] == "stream")
+                Interlocked.Increment(ref streamCalls);
+            return new JsonObject { ["ok"] = true };
+        });
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554",
+            RemotePort = 19135,
+            RemoteToken = upstream.Token,
+            RunDir = _dir,
+            Adb = new MockAdbClient { ForwardReturnPort = upstream.Port },
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        Assert.True(server.UpstreamConnected);
+        foreach (string action in new[] { "start", "stop" })
+        {
+            var reply = await client.CallAsync(new JsonObject { ["op"] = "stream", ["action"] = action }, Wait, ct);
+            Assert.False(GameClient.IsOk(reply));
+            Assert.Equal("unknown_op", (string?)reply["code"]);
+        }
+        var ping = await client.CallAsync("ping", Wait, ct);
+        Assert.True((bool?)ping["upstreamConnected"]);
+        Assert.Equal(0, Volatile.Read(ref streamCalls));
+    }
+
+    [Fact]
+    public async Task AndroidProxyServerAdbModeRejectsStreamCachesPropsAndUsesRotatedDisplaySize()
     {
         var ct = TestContext.Current.CancellationToken;
         var adb = new MockAdbClient
@@ -5068,7 +4715,7 @@ public sealed class AndroidTests : IDisposable
             ["action"] = "start",
         }, Wait, ct);
         Assert.False(GameClient.IsOk(streamStart));
-        Assert.Equal("upstream_unavailable", (string?)streamStart["code"]);
+        Assert.Equal("unknown_op", (string?)streamStart["code"]);
         Assert.False(string.IsNullOrWhiteSpace((string?)streamStart["error"]));
 
         var state1 = await client.CallAsync("state", Wait, ct);
@@ -6423,78 +6070,7 @@ public sealed class AndroidTests : IDisposable
     }
 
     [Fact]
-    public void WicImageDecoderTryDecodeBgraWithMaxWidthDownscalesRealPng()
-    {
-        const int srcW = 160;
-        const int srcH = 80;
-        byte[] rgba = new byte[srcW * srcH * 4];
-        for (int i = 0; i < rgba.Length; i += 4)
-        {
-            rgba[i] = 240;     // R
-            rgba[i + 1] = 120; // G
-            rgba[i + 2] = 30;  // B
-            rgba[i + 3] = 255; // A
-        }
-        byte[] png = EncodeTestRgbaPng(srcW, srcH, rgba);
-
-        // Downscale 160x80 -> maxWidth 80 exercises live Windows COM IWICBitmapScaler vtable.
-        Assert.True(WicImageDecoder.TryDecodeBgra(
-            png,
-            reuseBuffer: null,
-            out byte[] bgra,
-            out int width,
-            out int height,
-            out int origWidth,
-            out int origHeight,
-            maxWidth: 80));
-
-        Assert.Equal(80, width);
-        Assert.Equal(40, height);
-        Assert.Equal(160, origWidth);
-        Assert.Equal(80, origHeight);
-        Assert.Equal(80 * 40 * 4, bgra.Length);
-
-        int center = ((20 * 80) + 40) * 4;
-        Assert.InRange(bgra[center], 26, 34);       // B
-        Assert.InRange(bgra[center + 1], 116, 124); // G
-        Assert.InRange(bgra[center + 2], 236, 244); // R
-        Assert.Equal(255, bgra[center + 3]);        // A
-
-        // Buffer reuse path with scaler still active.
-        Assert.True(WicImageDecoder.TryDecodeBgra(
-            png,
-            reuseBuffer: bgra,
-            out byte[] bgraReused,
-            out int rw,
-            out int rh,
-            out int row,
-            out int roh,
-            maxWidth: 80));
-        Assert.True(ReferenceEquals(bgra, bgraReused));
-        Assert.Equal(80, rw);
-        Assert.Equal(40, rh);
-        Assert.Equal(160, row);
-        Assert.Equal(80, roh);
-
-        // maxWidth larger than source width does not upscale.
-        Assert.True(WicImageDecoder.TryDecodeBgra(
-            png,
-            reuseBuffer: null,
-            out byte[] fullBgra,
-            out int fw,
-            out int fh,
-            out int fow,
-            out int foh,
-            maxWidth: 320));
-        Assert.Equal(160, fw);
-        Assert.Equal(80, fh);
-        Assert.Equal(160, fow);
-        Assert.Equal(80, foh);
-        Assert.Equal(160 * 80 * 4, fullBgra.Length);
-    }
-
-    [Fact]
-    public async Task ProxyServerPingModesReturnsOpNameArraysNotBooleans()
+    public async Task ProxyServerPingReturnsOpNameArraysAndFiltersLegacyStream()
     {
         var ct = TestContext.Current.CancellationToken;
 
@@ -6510,6 +6086,7 @@ public sealed class AndroidTests : IDisposable
                     var val = Assert.IsAssignableFrom<JsonValue>(item);
                     Assert.True(val.TryGetValue(out string? opName));
                     Assert.False(string.IsNullOrWhiteSpace(opName));
+                    Assert.NotEqual("stream", opName);
                 }
             }
         }
@@ -6543,11 +6120,12 @@ public sealed class AndroidTests : IDisposable
                     ["ok"] = true,
                     ["protocol"] = 2,
                     ["kind"] = "client",
+                    ["ops"] = new JsonArray("tap", "stream", "screenshot"),
                     ["modes"] = new JsonObject
                     {
-                        ["bedboo"] = new JsonArray("world", "slot", "look"),
-                        ["input"] = new JsonArray("release", "flush", "window", "screenshot"),
-                        ["ui"] = new JsonArray("ui", "oreui"),
+                        ["bedboo"] = new JsonArray("world", "slot", "look", "stream"),
+                        ["input"] = new JsonArray("stream", "release", "flush", "window", "screenshot"),
+                        ["ui"] = new JsonArray("ui", "stream", "oreui"),
                     },
                     ["client"] = new JsonObject { ["width"] = 1280, ["height"] = 720 },
                 },
@@ -6568,6 +6146,11 @@ public sealed class AndroidTests : IDisposable
 
             var ping = await client.CallAsync("ping", Wait, ct);
             Assert.True(GameClient.IsOk(ping));
+            Assert.True((bool?)ping["upstreamConnected"]);
+            var ops = Assert.IsType<JsonArray>(ping["ops"]);
+            Assert.DoesNotContain(ops, n => (string?)n == "stream");
+            Assert.Contains(ops, n => (string?)n == "tap");
+            Assert.Contains(ops, n => (string?)n == "screenshot");
             AssertModesAreOpNameArrays(ping);
             Assert.Contains(Assert.IsType<JsonArray>(ping["modes"]!["bedboo"]), n => (string?)n == "world");
             Assert.Contains(Assert.IsType<JsonArray>(ping["modes"]!["input"]), n => (string?)n == "key");

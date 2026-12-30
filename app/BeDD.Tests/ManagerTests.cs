@@ -61,11 +61,11 @@ public class GameTileTests
     private static Game NewGame(string label = "e2e", string instance = "base-3") =>
         new(new GameEndpoint { Pid = 42, Url = "ws://127.0.0.1:5000/v1", Token = "ab", Label = label, Instance = instance });
 
-    private static Game StreamingGame()
+    private static Game ScrcpyGame()
     {
         var g = NewGame();
         g.Connected = g.IsAndroid = true;
-        g.FrameMode = "stream";
+        g.FrameMode = "scrcpy";
         g.FrameBgra = new byte[4];
         g.FrameW = g.FrameH = 1;
         g.FrameSeq = 1;
@@ -75,8 +75,8 @@ public class GameTileTests
     [Fact]
     public void RepaintingACapturedGenerationCountsOncePerGame()
     {
-        var g = StreamingGame();
-        var other = StreamingGame();
+        var g = ScrcpyGame();
+        var other = ScrcpyGame();
         long captured = g.FrameSeq;
         g.FrameSeq = 8; // A newer decode completed while the captured frame was being drawn.
         g.RecordPaintedFrame(captured);
@@ -91,8 +91,10 @@ public class GameTileTests
     [Fact]
     public void PreviewFpsCountsOnlyPaintedGenerationsAndDropsToZeroWhenIdle()
     {
-        var g = StreamingGame();
-        Assert.Null(g.SamplePreview(0)["fps"]);
+        var g = ScrcpyGame();
+        var initial = g.SamplePreview(0);
+        Assert.Equal("scrcpy", (string?)initial["mode"]);
+        Assert.Null(initial["fps"]);
         g.RecordPaintedFrame(g.FrameSeq);
         Assert.Equal(1d, (double)g.SamplePreview(1000)["fps"]!);
 
@@ -108,7 +110,7 @@ public class GameTileTests
     [Fact]
     public void HiddenThumbnailDisconnectedAndUnavailablePreviewsHaveNoFps()
     {
-        var g = StreamingGame();
+        var g = ScrcpyGame();
         g.SamplePreview(0);
         g.RecordPaintedFrame(g.FrameSeq);
         Assert.Equal(1d, (double)g.SamplePreview(1000)["fps"]!);
@@ -117,10 +119,13 @@ public class GameTileTests
         Assert.Null(g.SamplePreview(1100)["fps"]);
         g.TileVisible = true;
         g.Thumb = 1;
+        Assert.Equal("scrcpy", g.ActivePreview);
+        g.IsAndroid = false;
         var thumbnail = g.SamplePreview(2100);
         Assert.Equal("thumbnail", (string?)thumbnail["mode"]);
         Assert.Null(thumbnail["fps"]);
         g.Thumb = 0;
+        g.IsAndroid = true;
         g.Connected = false;
         Assert.Null(g.SamplePreview(3100)["fps"]);
         g.Connected = true;
@@ -131,10 +136,11 @@ public class GameTileTests
     [Fact]
     public void ModeAndVisibilityChangesStartFreshPaintSamples()
     {
-        var g = StreamingGame();
+        var g = ScrcpyGame();
         g.SamplePreview(0);
         g.RecordPaintedFrame(g.FrameSeq);
-        g.FrameMode = "poll";
+        g.FrameMode = "none";
+        g.FrameMode = "scrcpy";
         Assert.Null(g.SamplePreview(1000)["fps"]);
         g.RecordPaintedFrame(++g.FrameSeq);
         Assert.Equal(1d, (double)g.SamplePreview(2000)["fps"]!);
@@ -150,7 +156,9 @@ public class GameTileTests
         g.Connected = false;
         g.Connected = true;
         Assert.Null(g.SamplePreview(5000)["fps"]);
-        g.FrameMode = "stream";
+        g.FrameMode = "none";
+        Assert.Null(g.SamplePreview(5500)["fps"]);
+        g.FrameMode = "scrcpy";
         Assert.Null(g.SamplePreview(6000)["fps"]);
         Assert.Equal(0d, (double)g.SamplePreview(7000)["fps"]!);
     }

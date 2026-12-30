@@ -4,7 +4,7 @@
 
 ## 使用与破坏性变更
 
-完整解压运行包，保留 `BeDD.exe` 旁的 `mod/android/` 目录。现有实例优先使用独立的测试目录。下面的检查不会启动游戏。
+完整解压运行包，保留 `BeDD.exe` 旁的 `scrcpy-server.jar`、`scrcpy-LICENSE.txt` 和 `mod/android/` 目录。现有实例优先使用独立的测试目录。下面的检查不会启动游戏。
 
 ```powershell
 .\BeDD.exe version --json
@@ -16,7 +16,8 @@
 | --- | --- | --- |
 | 批量停止 BED-6 | `stop --all --yes` 可以关闭所有标签，包括真机 | 先用 `stop --all --label smoke --dry-run --json` 核对目标。按标签停止用 `stop --all --label smoke --yes`，区分大小写。跨标签需显式加 `--force` 代替 `--label`。两者均默认跳过真机，确需包含时另加 `--include-devices`。`--yes` 只免确认。单 PID、实例名和 `manager stop` 不受此过滤保护，后者仍会关闭该 Manager 的全部游戏。 |
 | CLI 输出 BED-4 | 公共 JSON 输出器生成多行文本 | `--json` 经公共输出器返回单行 JSON，包括 `android vm start`。字段保持兼容。按整行或整个文档解析，勿依赖缩进。 |
-| Manager 预览 BED-10 | 推流不可用时自动截图轮询 | 有窗口优先 DWM。无窗口默认请求 30 fps 二进制流，失败显示原因。旧 Mod 或纯 ADB 需要启动新 Manager 时使用 `manager open --preview-mode poll` 或设置 `BEDD_PREVIEW_MODE=poll`。轮询上限 4 fps。已运行的 Manager 不会实时切换策略，勿为切换预览而中断正在运行的游戏。 |
+| Manager 预览 BED-10 | Android 预览方式取决于设备类型和窗口状态 | 模拟器与真机统一由 `scrcpy-server` v3.3.4 推送 H.264 视频流，BeDD 使用 Windows Media Foundation 解码。Android 模组保留 `screenshot` RPC，用于单次截图。PC 继续使用 DWM 缩略图（`DwmRegisterThumbnail`）。 |
+| 模拟器显示模式 | 通过模拟器窗口控制预览 | 默认以 `-no-window` 启动，只在 BeDD Manager 中显示。`--headless` 同样使用 `-no-window`，并在 Manager 中隐藏该模拟器。维护时显式指定 `--window` 打开模拟器自己的窗口。 |
 | 窗口状态 BED-12 | 依靠互斥锁和窗口推断，隐藏可能被当作关闭 | `manager status --json` 兼容 `running`，另看 `state` 和 `previews[]`。状态包括 stopped、starting、running、hidden、stopping。按同一个登录会话和 BEDD_HOME 查询。每秒采集解码帧数，DWM 的 fps 为 null。顶层 previewFps 是目标值。 |
 | Android 代理 BED-13 | 拉起前先清旧，后台代理可能持续存在 | 同一 BEDD_HOME 和设备序列号只保留新登记的代理，标签不同也会替换。新代理监听并完成原子文件发布后才请求旧代理退出。后台 launch/attach 无客户端连续 15 分钟后只关闭代理，保留游戏和 VM。长时间空闲的脚本应保持连接或重新 attach。前台 android proxy 没有此空闲期限。 |
 | Android 输入 BED-1、2、3 | 队满删除较早事件，Ctrl 被忽略，数字发送物理键 | 支持 down/up 和 button。先提供坐标或 move，再发左键按下和抬起。每批最多 512 项。遇到 input_busy 退避后重发整批，batch_too_large 先拆批，invalid_arg 先修正。GUI 分批重试。数字含小键盘按文本输入，游戏物理快捷键可用直接 key 操作。Ctrl 组合键需要系统支持 input keycombination。Ctrl 加左 Alt 仍释放控制。 |
@@ -49,6 +50,6 @@
 
 1. 在 Android arm64 上执行 `bedd_android_selftest --test-init`，预期退出码 0。实际加载模组，反复启停并在初始化中卸载。取消是协作式的，正在执行的单个扫描或外部调用仍需返回，无法保证硬性退出时限。
 2. 使用测试 AVD 重复 launch/attach，观察代理数量和 logd CPU，再模拟脚本中断、原生端点断开及恢复。旧代理退役为异步请求，短时可能有两个登记文件。无登记文件或无法通过认证的旧版代理不会被强杀。探测退避可能增加重连等待，实际 logd、ANR 和回放超时改善程度尚未验证。
-3. 对有窗口 VM、无头 VM、真机、PC 分别检查缩略图、流、不可用提示和显式轮询。对照状态中的模式及采样值。无游戏环境，未验证 DWM 帧率或真机推流吞吐。
+3. 分别检查模拟器默认、`--headless`、`--window` 三种模式下的窗口可见性。核对模拟器和真机的 H.264 预览、单次 `screenshot` RPC 以及 PC 的 DWM 缩略图，对照 `manager status --json` 中的模式及采样值。无游戏环境，未验证 DWM 帧率或真机推流吞吐。
 4. 在游戏和编辑器各测 Ctrl+A、数字、小键盘、Shift+数字及快速逐帧点击。队列保证主机侧的顺序和容量反馈，实际系统输入支持、暂停菜单是否仍被触发及游戏是否逐帧消费需在目标版本确认。
 5. 在独立测试目录混合不同标签的 PC、VM 和真机，先 dry-run 对照 PID，再仅停止测试标签。标签用于选择范围，不能证明调用者的所有权。

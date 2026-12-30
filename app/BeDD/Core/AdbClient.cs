@@ -277,6 +277,23 @@ public sealed class AdbClient : IAdbClient
         throw CliError.Failure("ERR_ADB_FORWARD", $"adb forward returned unexpected port output: '{trimmed}'");
     }
 
+    public int ForwardLocalAbstract(string serial, string remoteSocketName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(serial);
+        ArgumentException.ThrowIfNullOrWhiteSpace(remoteSocketName);
+
+        string remote = $"localabstract:{remoteSocketName}";
+        var (exit, stdout, stderr) = RunText(["-s", serial, "forward", "tcp:0", remote], 15000);
+        if (exit != 0)
+            throw CliError.Failure("ERR_ADB_FORWARD",
+                $"adb forward failed for {serial} (tcp:0 -> {remote}, exit {exit}): {stderr.Trim()}");
+
+        string trimmed = stdout.Trim();
+        if (int.TryParse(trimmed, NumberStyles.None, CultureInfo.InvariantCulture, out int port) && port is > 0 and <= 65535)
+            return port;
+        throw CliError.Failure("ERR_ADB_FORWARD", $"adb forward returned unexpected port output: '{trimmed}'");
+    }
+
     public void RemoveForward(string serial, int localPort)
     {
         if (string.IsNullOrWhiteSpace(serial) || localPort <= 0)

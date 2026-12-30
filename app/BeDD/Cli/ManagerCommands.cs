@@ -24,14 +24,12 @@ internal static class ManagerCommands
                           "existing window to the front. Preview settings apply when starting a new manager.",
             Flags =
             [
-                Flag.String("preview-mode", "", "<auto|poll>", "DWM or binary stream (auto), or opt in to legacy screenshot polling (poll)"),
                 Flag.String("preview-fps", "", "<float>",
-                    $"frame-stream preview FPS ({GameMonitor.MinPreviewFps.ToString("0.0", CultureInfo.InvariantCulture)}-" +
+                    $"scrcpy preview FPS ({GameMonitor.MinPreviewFps.ToString("0", CultureInfo.InvariantCulture)}-" +
                     $"{GameMonitor.MaxPreviewFps.ToString("0", CultureInfo.InvariantCulture)}; default: {GameMonitor.PreviewFpsEnvVar}, else " +
-                    $"{GameMonitor.DefaultStreamFps.ToString("0", CultureInfo.InvariantCulture)} for binary push stream, " +
-                    $"{GameMonitor.DefaultPreviewFps.ToString("0", CultureInfo.InvariantCulture)} for legacy polling)"),
+                    $"{GameMonitor.DefaultStreamFps.ToString("0", CultureInfo.InvariantCulture)})"),
                 Flag.Int("preview-width", "", "<int>",
-                    $"frame-stream preview max width in pixels ({GameMonitor.MinPreviewWidth}..{GameMonitor.MaxPreviewWidth}; " +
+                    $"scrcpy maximum dimension in pixels ({GameMonitor.MinPreviewWidth}..{GameMonitor.MaxPreviewWidth}; " +
                     $"default: {GameMonitor.PreviewWidthEnvVar}, else {GameMonitor.DefaultPreviewWidth})"),
                 Flag.Bool("foreground", "", "run the manager window in this process instead of detaching"),
                 Flag.Int("timeout", "", "seconds", "how long to wait for the manager to start", 15),
@@ -82,25 +80,8 @@ internal static class ManagerCommands
         if (timeout <= 0)
             throw CliError.Usage("--timeout must be at least 1");
 
-        string mode = (ctx.String("preview-mode") ?? Environment.GetEnvironmentVariable(GameMonitor.PreviewModeEnvVar) ?? "auto")
-            .Trim().ToLowerInvariant();
-        if (mode is not ("auto" or "poll"))
-            throw CliError.Usage("--preview-mode must be auto or poll");
-        using var settings = new GameMonitor(previewFps: previewFps, previewWidth: previewWidth, polling: mode == "poll");
-        double resolvedFps = settings.Polling ? Math.Min(4, GameMonitor.ResolvePreviewFps(previewFps)) : settings.StreamFps;
-        int targetPeriodMs = (int)Math.Round(1000 / resolvedFps);
-        int maxPreviewWidth = settings.PreviewMaxWidth;
-
         if (ctx.Bool("foreground"))
-        {
-            string? saved = Environment.GetEnvironmentVariable(GameMonitor.PreviewModeEnvVar);
-            try
-            {
-                Environment.SetEnvironmentVariable(GameMonitor.PreviewModeEnvVar, mode);
-                return ManagerApp.Run(previewFps, previewWidth);
-            }
-            finally { Environment.SetEnvironmentVariable(GameMonitor.PreviewModeEnvVar, saved); }
-        }
+            return ManagerApp.Run(previewFps, previewWidth);
 
         if (ManagerInstance.IsRunning())
         {
@@ -111,7 +92,7 @@ internal static class ManagerCommands
                 PInvoke.ShowWindow(h, SHOW_WINDOW_CMD.SW_RESTORE);
                 PInvoke.SetForegroundWindow(h);
             }
-            if (ctx.Has("preview-mode") || previewFps.HasValue || previewWidth.HasValue)
+            if (previewFps.HasValue || previewWidth.HasValue)
                 ctx.Warn("the manager is already running; preview settings apply when starting a new manager");
             var existing = Describe();
             existing["started"] = false;
@@ -124,14 +105,16 @@ internal static class ManagerCommands
             });
         }
 
+        using var settings = new GameMonitor(previewFps: previewFps, previewWidth: previewWidth);
+        double resolvedFps = settings.StreamFps;
+        int targetPeriodMs = (int)Math.Round(1000 / resolvedFps);
+        int maxPreviewWidth = settings.PreviewMaxWidth;
         string self = Environment.ProcessPath ?? throw CliError.Failure("ERR_MANAGER", "cannot tell where BeDD.exe is");
         var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            [GameMonitor.PreviewModeEnvVar] = mode,
+            [GameMonitor.PreviewFpsEnvVar] = resolvedFps.ToString(CultureInfo.InvariantCulture),
             [GameMonitor.PreviewWidthEnvVar] = maxPreviewWidth.ToString(CultureInfo.InvariantCulture),
         };
-        if (previewFps.HasValue)
-            env[GameMonitor.PreviewFpsEnvVar] = resolvedFps.ToString(CultureInfo.InvariantCulture);
 
         ctx.Notice("starting the manager window");
         var (pid, process) = Launcher.Start(self, null, Path.GetDirectoryName(self)!, env, [], detached: true);
@@ -153,7 +136,7 @@ internal static class ManagerCommands
         var o = Describe();
         o["pid"] ??= pid;
         o["started"] = true;
-        o["previewMode"] = mode;
+        o["previewMode"] = "scrcpy";
         o["previewFps"] = resolvedFps;
         o["previewPeriodMs"] = targetPeriodMs;
         o["previewMaxWidth"] = maxPreviewWidth;
