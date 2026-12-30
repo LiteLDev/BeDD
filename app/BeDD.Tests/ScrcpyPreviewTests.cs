@@ -203,4 +203,185 @@ public class ScrcpyPreviewTests
         Assert.True(closed);
         Assert.False(retried);
     }
+
+    [Fact]
+    public async Task PreFirstFrameStallTimesOutClosesSourceAndRetries()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var notes = new List<string>();
+        var delays = new List<int>();
+        var streaming = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int attempts = 0;
+        int firstCloses = 0;
+        int frames = 0;
+        Decoder? firstDecoder = null;
+        using var preview = new ScrcpyPreviewSession("device", (_, _, _) => frames++, note =>
+        {
+            lock (notes)
+                notes.Add(note);
+            if (note == "streaming")
+                streaming.TrySetResult();
+        }, _ =>
+        {
+            int attempt = Interlocked.Increment(ref attempts);
+            if (attempt == 1)
+            {
+                var blocked = new TaskCompletionSource<Packet?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                return Task.FromResult(new PacketSource(Meta,
+                    _ => new ValueTask<Packet?>(blocked.Task),
+                    () =>
+                    {
+                        Interlocked.Increment(ref firstCloses);
+                        blocked.TrySetResult(null);
+                        return ValueTask.CompletedTask;
+                    }));
+            }
+            bool sentFrame = false;
+            var idle = new TaskCompletionSource<Packet?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            return Task.FromResult(new PacketSource(Meta,
+                _ =>
+                {
+                    if (!sentFrame)
+                    {
+                        sentFrame = true;
+                        return ValueTask.FromResult<Packet?>(Frame(1, true, [1]));
+                    }
+                    return new ValueTask<Packet?>(idle.Task);
+                },
+                () =>
+                {
+                    idle.TrySetResult(null);
+                    return ValueTask.CompletedTask;
+                }));
+        }, _ =>
+        {
+            var decoder = new Decoder();
+            firstDecoder ??= decoder;
+            return decoder;
+        }, (ms, _) =>
+        {
+            delays.Add(ms);
+            return Task.CompletedTask;
+        }, firstFrameTimeout: TimeSpan.FromMilliseconds(80));
+
+        preview.Start();
+        await streaming.Task.WaitAsync(TimeoutLimit, ct);
+        await preview.StopAsync().WaitAsync(TimeoutLimit, ct);
+
+        Assert.Equal(2, attempts);
+        Assert.Equal(1, firstCloses);
+        Assert.Equal(1, frames);
+        Assert.Equal(new[] { 500 }, delays);
+        Assert.NotNull(firstDecoder);
+        Assert.True(firstDecoder.Flushed);
+        Assert.True(firstDecoder.Disposed);
+        Assert.Contains(notes, n => n.Contains("first frame", StringComparison.OrdinalIgnoreCase) && n.Contains("retrying in 500 ms"));
+    }
+
+    [Fact]
+    public async Task ConfigOnlyBeforeFirstFrameStallStillTimesOutAndRetries()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var notes = new List<string>();
+        var retried = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int closes = 0;
+        Decoder? firstDecoder = null;
+        using var preview = new ScrcpyPreviewSession("device", (_, _, _) => { }, note =>
+        {
+            lock (notes)
+                notes.Add(note);
+        }, _ =>
+        {
+            bool sentConfig = false;
+            var blocked = new TaskCompletionSource<Packet?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            return Task.FromResult(new PacketSource(Meta,
+                _ =>
+                {
+                    if (!sentConfig)
+                    {
+                        sentConfig = true;
+                        return ValueTask.FromResult<Packet?>(Config([0, 0, 1, 0x67]));
+                    }
+                    return new ValueTask<Packet?>(blocked.Task);
+                },
+                () =>
+                {
+                    Interlocked.Increment(ref closes);
+                    blocked.TrySetResult(null);
+                    return ValueTask.CompletedTask;
+                }));
+        }, _ =>
+        {
+            var decoder = new Decoder();
+            firstDecoder ??= decoder;
+            return decoder;
+        }, (_, token) =>
+        {
+            retried.TrySetResult();
+            return Task.Delay(Timeout.Infinite, token);
+        }, firstFrameTimeout: TimeSpan.FromMilliseconds(80));
+
+        preview.Start();
+        await retried.Task.WaitAsync(TimeoutLimit, ct);
+        await preview.StopAsync().WaitAsync(TimeoutLimit, ct);
+
+        Assert.Equal(1, closes);
+        Assert.NotNull(firstDecoder);
+        Assert.True(firstDecoder.Flushed);
+        Assert.True(firstDecoder.Disposed);
+        Assert.Contains(notes, n => n.Contains("first frame", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task IdleScreenAfterFirstFrameStaysConnectedPastDeadline()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var notes = new List<string>();
+        var streaming = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int connects = 0;
+        int closes = 0;
+        int frames = 0;
+        using var preview = new ScrcpyPreviewSession("device", (_, _, _) => Interlocked.Increment(ref frames), note =>
+        {
+            lock (notes)
+                notes.Add(note);
+            if (note == "streaming")
+                streaming.TrySetResult();
+        }, _ =>
+        {
+            Interlocked.Increment(ref connects);
+            bool sentFrame = false;
+            var idle = new TaskCompletionSource<Packet?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            return Task.FromResult(new PacketSource(Meta,
+                _ =>
+                {
+                    if (!sentFrame)
+                    {
+                        sentFrame = true;
+                        return ValueTask.FromResult<Packet?>(Frame(1, true, [1]));
+                    }
+                    return new ValueTask<Packet?>(idle.Task);
+                },
+                () =>
+                {
+                    Interlocked.Increment(ref closes);
+                    idle.TrySetResult(null);
+                    return ValueTask.CompletedTask;
+                }));
+        }, _ => new Decoder(), (_, token) => Task.Delay(Timeout.Infinite, token),
+            firstFrameTimeout: TimeSpan.FromMilliseconds(80));
+
+        preview.Start();
+        await streaming.Task.WaitAsync(TimeoutLimit, ct);
+        await Task.Delay(TimeSpan.FromMilliseconds(300), ct);
+
+        Assert.Equal(1, connects);
+        Assert.Equal(0, closes);
+        Assert.Equal(1, frames);
+        lock (notes)
+            Assert.Equal(new[] { "connecting scrcpy", "streaming" }, notes);
+
+        await preview.StopAsync().WaitAsync(TimeoutLimit, ct);
+        Assert.Equal(1, closes);
+    }
 }

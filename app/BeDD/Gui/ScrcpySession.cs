@@ -9,6 +9,10 @@ namespace BeDD.Gui;
 
 internal sealed class ScrcpySession : IAsyncDisposable
 {
+    internal static readonly TimeSpan DefaultStartupTimeout = TimeSpan.FromSeconds(15);
+    internal static readonly TimeSpan DefaultRetryInitialDelay = TimeSpan.FromMilliseconds(50);
+    internal static readonly TimeSpan DefaultRetryMaxDelay = TimeSpan.FromMilliseconds(250);
+
     internal interface IShell : IDisposable
     {
         CancellationToken Exited { get; }
@@ -18,6 +22,7 @@ internal sealed class ScrcpySession : IAsyncDisposable
     internal sealed record Transport(
         Action<string, string, string> Push,
         Func<string, string, int> Forward,
+        Func<List<AdbForward>> ListForwards,
         Action<string, int> RemoveForward,
         Action<string, string> RemoveJar,
         Func<string[], IShell> StartShell,
@@ -28,7 +33,7 @@ internal sealed class ScrcpySession : IAsyncDisposable
     private readonly object _disposeLock = new();
     private Task? _cleanup;
     private string? _remoteJar;
-    private int _localPort;
+    private AdbForward? _ownedForward;
     private IShell? _shell;
     private TcpClient? _client;
 
@@ -40,23 +45,38 @@ internal sealed class ScrcpySession : IAsyncDisposable
 
     public ScrcpyCodecMeta CodecMeta { get; private set; }
 
-    public static Task<ScrcpySession> StartAsync(AdbClient adb, string serial, int maxSize, int maxFps, CancellationToken ct) =>
+    public static Task<ScrcpySession> StartAsync(
+        AdbClient adb, string serial, int maxSize, int maxFps, CancellationToken ct,
+        TimeSpan? startupTimeout = null) =>
         StartAsync(new Transport(
-            adb.Push, adb.ForwardLocalAbstract, adb.RemoveForward,
+            adb.Push, adb.ForwardLocalAbstract, adb.ListForwards, adb.RemoveForward,
             (device, path) => adb.Shell(device, $"rm -f {path}", 5000),
             args => new AdbShell(adb.ResolveAdbPath(), args),
             static (client, port, token) => client.ConnectAsync(IPAddress.Loopback, port, token)),
-            serial, maxSize, maxFps, ct);
+            serial, maxSize, maxFps, ct, startupTimeout);
 
-    internal static async Task<ScrcpySession> StartAsync(Transport transport, string serial, int maxSize, int maxFps, CancellationToken ct)
+    internal static async Task<ScrcpySession> StartAsync(
+        Transport transport, string serial, int maxSize, int maxFps, CancellationToken ct,
+        TimeSpan? startupTimeout = null, TimeSpan? retryInitialDelay = null, TimeSpan? retryMaxDelay = null)
     {
         ct.ThrowIfCancellationRequested();
+        TimeSpan connectTimeout = startupTimeout ?? DefaultStartupTimeout;
+        TimeSpan initialDelay = retryInitialDelay ?? DefaultRetryInitialDelay;
+        TimeSpan maxDelay = retryMaxDelay ?? DefaultRetryMaxDelay;
+        if (connectTimeout <= TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(startupTimeout), "Startup timeout must be positive.");
+        if (initialDelay < TimeSpan.Zero)
+            throw new ArgumentOutOfRangeException(nameof(retryInitialDelay), "Retry delay cannot be negative.");
+        if (maxDelay < initialDelay)
+            maxDelay = initialDelay;
+
         string jar = Path.Combine(AppContext.BaseDirectory, "scrcpy-server.jar");
         if (!File.Exists(jar))
             throw new FileNotFoundException("Missing scrcpy-server.jar beside the executable.", jar);
 
         string scid = RandomNumberGenerator.GetInt32(1, int.MaxValue).ToString("x8");
         string remoteJar = $"/data/local/tmp/bedd-scrcpy-{scid}.jar";
+        string socketName = $"scrcpy_{scid}";
         var session = new ScrcpySession(transport, serial);
         try
         {
@@ -66,7 +86,8 @@ internal sealed class ScrcpySession : IAsyncDisposable
                 transport.Push(serial, jar, remoteJar);
                 session._remoteJar = remoteJar;
                 ct.ThrowIfCancellationRequested();
-                session._localPort = transport.Forward(serial, $"scrcpy_{scid}");
+                int localPort = transport.Forward(serial, socketName);
+                session._ownedForward = new AdbForward(serial, localPort, $"localabstract:{socketName}");
                 ct.ThrowIfCancellationRequested();
                 return transport.StartShell([
                     "-s", serial, "shell", $"CLASSPATH={remoteJar}", "app_process", "/", "com.genymobile.scrcpy.Server",
@@ -74,7 +95,7 @@ internal sealed class ScrcpySession : IAsyncDisposable
                 ]);
             }, ct).ConfigureAwait(false);
 
-            await session.ConnectAsync(session._shell, ct).ConfigureAwait(false);
+            await session.ConnectAsync(session._shell, connectTimeout, initialDelay, maxDelay, ct).ConfigureAwait(false);
             return session;
         }
         catch
@@ -84,23 +105,35 @@ internal sealed class ScrcpySession : IAsyncDisposable
         }
     }
 
-    private async Task ConnectAsync(IShell shell, CancellationToken ct)
+    private async Task ConnectAsync(
+        IShell shell, TimeSpan startupTimeout, TimeSpan retryInitialDelay, TimeSpan retryMaxDelay, CancellationToken ct)
     {
         using var startup = CancellationTokenSource.CreateLinkedTokenSource(ct, shell.Exited);
-        startup.CancelAfter(TimeSpan.FromSeconds(5));
+        startup.CancelAfter(startupTimeout);
         CancellationToken token = startup.Token;
         byte[] probe = new byte[1];
+        TimeSpan delay = retryInitialDelay;
+        int localPort = _ownedForward!.LocalPort;
         try
         {
-            for (int attempt = 0; attempt < 40; attempt++)
+            for (int attempt = 0; ; attempt++)
             {
                 if (attempt != 0)
-                    await Task.Delay(100, token).ConfigureAwait(false);
+                {
+                    if (delay > TimeSpan.Zero)
+                        await Task.Delay(delay, token).ConfigureAwait(false);
+                    if (delay < retryMaxDelay)
+                    {
+                        delay = delay.Ticks > retryMaxDelay.Ticks / 2
+                            ? retryMaxDelay
+                            : TimeSpan.FromTicks(delay.Ticks == 0 ? retryMaxDelay.Ticks : delay.Ticks * 2);
+                    }
+                }
                 token.ThrowIfCancellationRequested();
                 _client = new TcpClient(AddressFamily.InterNetwork);
                 try
                 {
-                    await _transport.Connect(_client, _localPort, token).ConfigureAwait(false);
+                    await _transport.Connect(_client, localPort, token).ConfigureAwait(false);
                     _client.NoDelay = true;
                     // adb can accept and immediately close before the Android socket is ready.
                     // Leave the dummy byte in the stream for the protocol reader.
@@ -116,8 +149,6 @@ internal sealed class ScrcpySession : IAsyncDisposable
             }
 
             token.ThrowIfCancellationRequested();
-            if (_client is null)
-                throw new TimeoutException($"scrcpy did not connect on port {_localPort}. {shell.Diagnostics}");
             CodecMeta = await ScrcpyProtocol.ReadHandshakeAsync(_client.GetStream(), token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
         }
@@ -152,9 +183,14 @@ internal sealed class ScrcpySession : IAsyncDisposable
     {
         try { _client?.Dispose(); } catch (Exception) { }
         try { _shell?.Dispose(); } catch (Exception) { }
-        if (_localPort > 0)
+        if (_ownedForward is { LocalPort: > 0 } owned)
         {
-            try { _transport.RemoveForward(_serial, _localPort); } catch (Exception) { }
+            try
+            {
+                if (AdbClient.IsUniqueForward(_transport.ListForwards(), owned))
+                    _transport.RemoveForward(owned.Serial, owned.LocalPort);
+            }
+            catch (Exception) { }
         }
         if (_remoteJar is not null)
         {

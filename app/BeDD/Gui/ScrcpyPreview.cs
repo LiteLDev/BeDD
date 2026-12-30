@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
 using BeDD.Core;
@@ -20,6 +21,8 @@ internal delegate IAndroidPreviewSession AndroidPreviewSessionFactory(
 
 internal sealed class ScrcpyPreviewSession : IAndroidPreviewSession
 {
+    internal static readonly TimeSpan DefaultFirstFrameTimeout = TimeSpan.FromSeconds(10);
+
     internal sealed record PacketSource(
         ScrcpyCodecMeta Meta,
         Func<CancellationToken, ValueTask<Packet?>> Read,
@@ -52,6 +55,7 @@ internal sealed class ScrcpyPreviewSession : IAndroidPreviewSession
     private readonly Func<CancellationToken, Task<PacketSource>> _connect;
     private readonly Func<ScrcpyCodecMeta, IDecoder> _createDecoder;
     private readonly Func<int, CancellationToken, Task> _delay;
+    private readonly TimeSpan _firstFrameTimeout;
     private bool _started;
     private Task? _stopping;
 
@@ -68,13 +72,17 @@ internal sealed class ScrcpyPreviewSession : IAndroidPreviewSession
 
     internal ScrcpyPreviewSession(string serial, Action<byte[], int, int> onFrame, Action<string> onStatus,
         Func<CancellationToken, Task<PacketSource>> connect, Func<ScrcpyCodecMeta, IDecoder> createDecoder,
-        Func<int, CancellationToken, Task>? delay = null)
+        Func<int, CancellationToken, Task>? delay = null, TimeSpan? firstFrameTimeout = null)
     {
+        TimeSpan timeout = firstFrameTimeout ?? DefaultFirstFrameTimeout;
+        if (timeout <= TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan)
+            throw new ArgumentOutOfRangeException(nameof(firstFrameTimeout), "First-frame timeout must be positive or infinite.");
         _onFrame = onFrame;
         _onStatus = onStatus;
         _connect = connect;
         _createDecoder = createDecoder;
         _delay = delay ?? Task.Delay;
+        _firstFrameTimeout = timeout;
         _worker = new Thread(Run) { IsBackground = true, Name = $"bedd-scrcpy-{serial}" };
         _worker.SetApartmentState(ApartmentState.MTA);
     }
@@ -171,10 +179,31 @@ internal sealed class ScrcpyPreviewSession : IAndroidPreviewSession
     private void Stream(PacketSource source, Action firstFrame, CancellationToken ct)
     {
         using var connection = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var firstFrameDeadline = CancellationTokenSource.CreateLinkedTokenSource(connection.Token);
         // Closing the socket also wakes reads that are already in progress when cancellation arrives.
         var close = new Lazy<Task>(() => source.Close().AsTask());
         using var registration = ct.Register(() => _ = close.Value);
+        int streamState = 0; // 0 = awaiting first frame, 1 = streaming, 2 = timed out
+        using var timeoutRegistration = firstFrameDeadline.Token.Register(() =>
+        {
+            if (connection.IsCancellationRequested || ct.IsCancellationRequested)
+                return;
+            if (Interlocked.CompareExchange(ref streamState, 2, 0) != 0)
+                return;
+            _ = close.Value;
+            try { connection.Cancel(); } catch (ObjectDisposedException) { }
+        });
+
+        void OnFirstFrame()
+        {
+            if (Interlocked.CompareExchange(ref streamState, 1, 0) != 0)
+                return;
+            try { firstFrameDeadline.CancelAfter(Timeout.InfiniteTimeSpan); } catch (ObjectDisposedException) { }
+            firstFrame();
+        }
+
         Task producer = Task.CompletedTask;
+        Exception? streamError = null;
         try
         {
             ct.ThrowIfCancellationRequested();
@@ -185,21 +214,35 @@ internal sealed class ScrcpyPreviewSession : IAndroidPreviewSession
                 SingleWriter = true,
                 FullMode = BoundedChannelFullMode.Wait,
             });
+            if (_firstFrameTimeout != Timeout.InfiniteTimeSpan)
+                firstFrameDeadline.CancelAfter(_firstFrameTimeout);
             producer = Task.Run(() => PumpAsync(source, packets.Writer, connection.Token));
             try
             {
-                Decode(packets.Reader, decoder, firstFrame, ct);
+                Decode(packets.Reader, decoder, OnFirstFrame, connection.Token);
             }
             finally
             {
                 decoder.Flush();
             }
         }
+        catch (Exception ex)
+        {
+            streamError = ex;
+        }
         finally
         {
+            timeoutRegistration.Dispose();
             connection.Cancel();
             Task.WhenAll(close.Value, producer).GetAwaiter().GetResult();
         }
+
+        if (Volatile.Read(ref streamState) == 2 && !ct.IsCancellationRequested)
+            throw new TimeoutException(
+                $"timed out waiting for first frame after {_firstFrameTimeout.TotalSeconds:0.##}s",
+                streamError);
+        if (streamError is not null)
+            ExceptionDispatchInfo.Capture(streamError).Throw();
     }
 
     private static async Task PumpAsync(PacketSource source, ChannelWriter<Packet> writer, CancellationToken ct)

@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using BeDD.Core;
 using BeDD.Gui;
 
 namespace BeDD.Tests;
@@ -24,8 +26,13 @@ public class ScrcpySessionTests
         public string[] ShellArgs { get; private set; } = [];
         public int Attempts { get; private set; }
         public Action<int>? OnConnect { get; init; }
+        public Func<string, List<AdbForward>>? OnListForwards { get; init; }
 
-        public Task<ScrcpySession> StartAsync(CancellationToken ct)
+        public Task<ScrcpySession> StartAsync(
+            CancellationToken ct,
+            TimeSpan? startupTimeout = null,
+            TimeSpan? retryInitialDelay = null,
+            TimeSpan? retryMaxDelay = null)
         {
             var transport = new ScrcpySession.Transport(
                 (serial, local, remote) =>
@@ -40,6 +47,9 @@ public class ScrcpySessionTests
                     SocketName = name;
                     return port;
                 },
+                () => OnListForwards is not null
+                    ? OnListForwards(SocketName)
+                    : [new AdbForward("test-device", port, $"localabstract:{SocketName}")],
                 (serial, localPort) => RemovedForwards.Add((serial, localPort)),
                 (serial, path) => RemovedJars.Add((serial, path)),
                 args =>
@@ -54,7 +64,9 @@ public class ScrcpySessionTests
                     OnConnect?.Invoke(Attempts);
                     return client.ConnectAsync(IPAddress.Loopback, localPort, token);
                 });
-            return ScrcpySession.StartAsync(transport, "test-device", 1280, 30, ct);
+            return ScrcpySession.StartAsync(
+                transport, "test-device", 1280, 30, ct,
+                startupTimeout, retryInitialDelay, retryMaxDelay);
         }
 
         public void AssertCleanedUp()
@@ -159,6 +171,124 @@ public class ScrcpySessionTests
         await Assert.ThrowsAsync<InvalidDataException>(() => starting);
         Assert.Equal(0, await peer.GetStream().ReadAsync(new byte[1], ct));
         Assert.Equal(1, adb.Attempts);
+        adb.AssertCleanedUp();
+    }
+
+    [Theory]
+    [InlineData("different-socket")]
+    [InlineData("tcp-target")]
+    [InlineData("different-serial")]
+    [InlineData("duplicate-port")]
+    [InlineData("missing")]
+    [InlineData("list-throws")]
+    public async Task CleanupSkipsForwardRemovalWhenForwardOwnershipDoesNotMatch(string scenario)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        var ct = timeout.Token;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var adb = new FakeAdb(port)
+        {
+            OnListForwards = socketName => scenario switch
+            {
+                "different-socket" => [new AdbForward("test-device", port, "localabstract:scrcpy_other")],
+                "tcp-target" => [new AdbForward("test-device", port, "tcp:19135")],
+                "different-serial" => [new AdbForward("other-device", port, $"localabstract:{socketName}")],
+                "duplicate-port" =>
+                [
+                    new AdbForward("test-device", port, $"localabstract:{socketName}"),
+                    new AdbForward("other-device", port, "tcp:19135"),
+                ],
+                "missing" => [],
+                "list-throws" => throw new InvalidOperationException("adb forward --list failed"),
+                _ => throw new ArgumentOutOfRangeException(nameof(scenario), scenario, null),
+            },
+        };
+        var starting = adb.StartAsync(ct);
+        using var peer = await listener.AcceptTcpClientAsync(ct);
+        byte[] handshake = [0, 0x68, 0x32, 0x36, 0x34, 0, 0, 5, 0, 0, 0, 2, 0xd0];
+        await peer.GetStream().WriteAsync(handshake, ct);
+
+        await using (var session = await starting)
+        {
+            Assert.Equal(new ScrcpyCodecMeta(ScrcpyProtocol.CodecH264, 1280, 720), session.CodecMeta);
+        }
+
+        Assert.Equal(1, adb.Shell.DisposeCount);
+        Assert.Empty(adb.RemovedForwards);
+        Assert.Equal(("test-device", adb.RemoteJar), Assert.Single(adb.RemovedJars));
+    }
+
+    [Fact]
+    public async Task ColdStartRetriesPastFortyFastFailuresAndSucceedsWithinDeadline()
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        var ct = timeout.Token;
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var adb = new FakeAdb(((IPEndPoint)listener.LocalEndpoint).Port)
+        {
+            OnConnect = attempt =>
+            {
+                if (attempt < 45)
+                    throw new SocketException((int)SocketError.ConnectionRefused);
+            },
+        };
+        var starting = adb.StartAsync(
+            ct,
+            startupTimeout: TimeSpan.FromSeconds(5),
+            retryInitialDelay: TimeSpan.FromMilliseconds(5),
+            retryMaxDelay: TimeSpan.FromMilliseconds(10));
+        using var peer = await listener.AcceptTcpClientAsync(ct);
+        byte[] handshake = [0, 0x68, 0x32, 0x36, 0x34, 0, 0, 5, 0, 0, 0, 2, 0xd0];
+        await peer.GetStream().WriteAsync(handshake, ct);
+
+        await using var session = await starting;
+        Assert.Equal(45, adb.Attempts);
+        Assert.Equal(new ScrcpyCodecMeta(ScrcpyProtocol.CodecH264, 1280, 720), session.CodecMeta);
+    }
+
+    [Fact]
+    public async Task ColdStartTimesOutWhenStartupDeadlineExpires()
+    {
+        var adb = new FakeAdb(12347)
+        {
+            OnConnect = _ => throw new SocketException((int)SocketError.ConnectionRefused),
+        };
+        await Assert.ThrowsAsync<TimeoutException>(() => adb.StartAsync(
+            TestContext.Current.CancellationToken,
+            startupTimeout: TimeSpan.FromMilliseconds(120),
+            retryInitialDelay: TimeSpan.FromMilliseconds(10),
+            retryMaxDelay: TimeSpan.FromMilliseconds(20)));
+        Assert.True(adb.Attempts >= 2);
+        adb.AssertCleanedUp();
+    }
+
+    [Fact]
+    public async Task ColdStartCancellationAbortsPromptlyDuringBackoff()
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var adb = new FakeAdb(12348)
+        {
+            OnConnect = attempt =>
+            {
+                if (attempt == 1)
+                    stop.Cancel();
+                throw new SocketException((int)SocketError.ConnectionRefused);
+            },
+        };
+        var elapsed = Stopwatch.StartNew();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => adb.StartAsync(
+            stop.Token,
+            startupTimeout: TimeSpan.FromSeconds(15),
+            retryInitialDelay: TimeSpan.FromSeconds(10),
+            retryMaxDelay: TimeSpan.FromSeconds(10)));
+        elapsed.Stop();
+        Assert.Equal(1, adb.Attempts);
+        Assert.True(elapsed.Elapsed < TimeSpan.FromSeconds(2));
         adb.AssertCleanedUp();
     }
 }

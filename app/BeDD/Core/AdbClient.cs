@@ -308,6 +308,39 @@ public sealed class AdbClient : IAdbClient
         }
     }
 
+    internal static bool IsUniqueForward(IEnumerable<AdbForward> forwards, AdbForward owned)
+    {
+        bool found = false;
+        foreach (var entry in forwards)
+        {
+            if (entry.LocalPort != owned.LocalPort)
+                continue;
+            if (found || entry != owned)
+                return false;
+            found = true;
+        }
+        return found;
+    }
+
+    public bool RemoveForwardIfOwned(AdbForward owned)
+    {
+        ArgumentNullException.ThrowIfNull(owned);
+        if (string.IsNullOrWhiteSpace(owned.Serial) || owned.LocalPort <= 0 || string.IsNullOrWhiteSpace(owned.Remote))
+            return false;
+        try
+        {
+            if (!IsUniqueForward(ListForwards(), owned))
+                return false;
+        }
+        catch (Exception)
+        {
+            // Skip removal when current forward ownership cannot be verified.
+            return false;
+        }
+        RemoveForward(owned.Serial, owned.LocalPort);
+        return true;
+    }
+
     public (int ExitCode, string Stdout, string Stderr) Shell(string serial, string args, int timeoutMs = 15000)
     {
         if (string.IsNullOrWhiteSpace(serial))
