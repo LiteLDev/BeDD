@@ -138,6 +138,10 @@ dotnet build packaging/wix/Bundle/BeDD.Bundle.wixproj -c Release -p:Platform=x64
   `setup.exe` with an English/Chinese UI from `bin\release\BeDD`, which `.github/actions/stage` makes from `bin\app`,
   `bin\BeDD`, `bin\BeDD-server` and the spec. The version comes from `app/BeDD/BeDD.csproj`, or `-p:ProductVersion=`.
 
+#### CGL Windows bundle
+
+Build the compatible CGL host first. Pass its generated `BLoader.dll` to `tools/windows-bloader/build.ps1` with `-CopperBLoader`, and set `-Destination` to the bundle’s `loader` directory. The script stages the same DLL and builds `BeDDPrepare.exe` using CGL’s PE library. Keep the CGL and BeDD source trees side by side. The preparation tool is used for CGL-source clones.
+
 #### Android native mod (`android/`, ARM64)
 
 Cross-compile `libbedd_android.so`, the standalone `bedd_android_selftest` binary, and the `.levipack` archive with

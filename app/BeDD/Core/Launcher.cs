@@ -14,6 +14,7 @@ namespace BeDD.Core;
 // What "launch" asks for. Dir is the instance folder (it holds Minecraft.Windows.exe).
 public sealed record LaunchOptions
 {
+    internal CglStarter? Cgl { get; init; }
     public required string Dir { get; init; }
     public required string Instance { get; init; }
     public required string Label { get; init; }
@@ -93,7 +94,9 @@ public static class Launcher
                 ["BEDD_LABEL"] = o.Label,
                 ["BEDD_RETURN_FOCUS"] = ((nint)PInvoke.GetForegroundWindow()).ToString(CultureInfo.InvariantCulture),
             };
-            (pid, process) = Start(exe, null, dir, env, [signaling.Handle], detached: false);
+            (pid, process) = o.Cgl == null
+                ? Start(exe, null, dir, env, [signaling.Handle], detached: false)
+                : o.Cgl.Start(o, signaling.Handle, env["BEDD_RETURN_FOCUS"]);
             progress?.Invoke($"started {o.Instance} (pid {pid}, {(signaling.Exclusive ? "exclusive" : "shared")} signaling lock)");
         }
 
@@ -102,6 +105,8 @@ public static class Launcher
             if (o.Detach)
                 return new LaunchResult(pid, o.Instance, dir, o.Label, null);
             var ep = WaitForEndpoint(pid, process, dir, o.Timeout, progress, cancel);
+            if (o.Cgl != null && (!SamePath(ep.InstanceDir, dir) || ep.Instance != o.Instance || !IsBeDDProcess(ep)))
+                throw CglClient.Error("endpoint_mismatch");
             return new LaunchResult(pid, o.Instance, dir, o.Label, ep);
         }
     }
@@ -117,7 +122,7 @@ public static class Launcher
 
     // locks\launch-<hash of the folder>.lock, held without sharing; a second launch of the same
     // folder fails at once.
-    private static SafeFileHandle LaunchLock(string dir, string instance)
+    internal static SafeFileHandle LaunchLock(string dir, string instance)
     {
         Directory.CreateDirectory(Paths.Locks);
         string key = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
@@ -228,7 +233,7 @@ public static class Launcher
     // detached) and CREATE_NEW_PROCESS_GROUP keep CreateProcessW from implicitly duplicating the
     // caller's console or redirected stdin/stdout/stderr pipes into the child.
     public static unsafe (int Pid, SafeProcessHandle Process) Start(string exe, string? arguments, string workDir,
-        IReadOnlyDictionary<string, string>? env, IReadOnlyList<SafeHandle> inherit, bool detached)
+        IReadOnlyDictionary<string, string>? env, IReadOnlyList<SafeHandle> inherit, bool detached, Action<int>? beforeResume = null)
     {
         string commandLine = "\"" + exe + "\"" + (string.IsNullOrEmpty(arguments) ? "" : " " + arguments);
         char[] cmd = (commandLine + "\0").ToCharArray();
@@ -308,6 +313,14 @@ public static class Launcher
                         HANDLE dup;
                         PInvoke.DuplicateHandle(pi.hProcess, new HANDLE(h), pi.hProcess, &dup, 0, false,
                             DUPLICATE_HANDLE_OPTIONS.DUPLICATE_SAME_ACCESS | DUPLICATE_HANDLE_OPTIONS.DUPLICATE_CLOSE_SOURCE);
+                    }
+                    try { beforeResume?.Invoke((int)pi.dwProcessId); }
+                    catch
+                    {
+                        PInvoke.TerminateProcess(pi.hProcess, 1);
+                        PInvoke.CloseHandle(pi.hThread);
+                        PInvoke.CloseHandle(pi.hProcess);
+                        throw;
                     }
                     if (PInvoke.ResumeThread(pi.hThread) == uint.MaxValue)
                     {

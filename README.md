@@ -40,17 +40,12 @@ administrator rights, into `%LOCALAPPDATA%\Programs\BeDD`, `BeDD.exe` on `PATH`,
 For Android, `bedd_android-<version>-arm64-v8a.levipack` (with its `.sha256` checksum) is the native ARM64
 PreLoader module for Android LeviLauncher, downloaded automatically by `BeDD.exe android mod install --download`.
 
-Supports Minecraft Bedrock **1.26.10**–**1.26.60** (GDK) as [LeviLauncher](https://github.com/LiteLDev/LeviLauncher)
-**1.1 or newer** instances. Prebuilt Windows releases ship the default **1.26.60** (LeviLamina **26.60.x**) module;
+On Windows, BeDD can clone a GDK base from [LeviLauncher](https://github.com/LiteLDev/LeviLauncher) (LL, 1.1 or newer) or a BeDD v2-compatible [CopperGolemLauncher](https://github.com/copper-lamp/CopperGolemLauncher) (CGL). BeDD runs its own clone and leaves the base untouched. Use CGL to debug with different Xbox accounts at the same time.
+
+BeDD supports Minecraft Bedrock **1.26.10**–**1.26.60** (GDK). Prebuilt Windows releases ship the default **1.26.60** (LeviLamina **26.60.x**) module;
 **1.26.10**–**1.26.51** can be built from source (`xmake f -y --mc_version=26.40 && xmake -y`) into
 `mod/versions/<game>/` or `bin/versions/<game>/` and targeted with `--mc-version <ver>`. Not a lip package, not on
 LeviMC Mods; only the test PC needs it.
-
-`BeDD.exe` only reads your LeviLauncher instance (`LeviLauncher.exe instance list --json`; set `BEDD_LEVILAUNCHER`
-when it is elsewhere) and never writes into it. Every game, slot 1 included, runs in a clone
-`%LOCALAPPDATA%\BeDD\instances\<gameVersion>-<slot>`: hardlinked game files (copies across volumes), its own
-`mods\`, logs, worlds and options, refreshed when the instance changes. All of Be.D.D.'s data lives under
-`%LOCALAPPDATA%\BeDD` (`BEDD_HOME` moves it). `BeDD.exe instance list [--bases [--all]] | clone --slot N | remove <name>`.
 
 ## Quick start
 
@@ -62,6 +57,22 @@ Starts the game of slot 2 headless in the manager window without taking the focu
 listens, prints `pid`, `instance`, `url`, `token` and `label` (also in `%LOCALAPPDATA%\BeDD\run\<pid>.json`) and exits; the
 game keeps running. `--detach` returns as soon as the process starts, with `url` and `token` null (read them from
 that file or `BeDD.exe ps --json` once the game is up).
+
+The shortcut above uses LL, as does the getting-started tutorial. To use CGL, open PowerShell in the matching Windows x64 integration bundle. Have a LeviLamina runtime and BeDD mod matching the base, then sign in to two test accounts in CGL:
+
+```powershell
+. .\Use-BeDD.ps1 -Authorize
+& $BeDD instance list --bases --source cgl --all
+& $BeDD account list --source cgl --json
+$base = "base ID"
+$first = "first account alias"
+$second = "second account alias"
+& $BeDD launch --source cgl --base $base --account $first --slot 1 --label player-a --timeout 4m
+& $BeDD launch --source cgl --base $base --account $second --slot 2 --label player-b --timeout 4m
+& $BeDD ps --all
+```
+
+Replace `$base` with a usable base ID and the account variables with the `id` values from the account list, not gamertags. Find the two windows by label in Manager and check their in-game gamertags. Neither launch changes the CGL default account. If an account needs sign-in, sign in again in CGL first. When finished, stop each instance by PID and run `. .\Use-BeDD.ps1 -Revoke`.
 
 Drive the game in this order. A `ui` view gives exact game data in a few hundred characters. Screenshots are
 larger, and pixel coordinates can change when the layout shifts.

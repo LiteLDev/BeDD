@@ -35,6 +35,8 @@ internal static class DevCommands
         Examples = ["dev", "dev --slot 3 --label mytest", "dev --from C:\\src\\BeDD\\bin\\BeDD --keep", "dev --watch-only"],
         Flags =
         [
+            .. CglCommands.Flags,
+            Flag.String("base","","<id>","base instance"),
             Flag.Int("slot", "", "<n>", "the slot of the dev clone", 9),
             Flag.String("from", "", "<dir>", "the built mod (default: bin\\BeDD of the checkout)"),
             Flag.String("label", "", "<label>", "the label the game shows in the manager window", "dev"),
@@ -194,7 +196,7 @@ internal static class DevCommands
         argv.Add("--json");
         if (ctx.IsVerbose)
             argv.Add("-v");
-        ctx.Verbose($"> {Dispatcher.ProgramName} {string.Join(' ', argv)}");
+        ctx.Verbose($"> {Dispatcher.ProgramName} {command}");
         var output = new StringWriter();
         int code = Dispatcher.Run([.. argv], output, ctx.Err);
         if (code != 0)
@@ -214,7 +216,7 @@ internal static class DevCommands
     // The dev clone for slot, created or refreshed from the base instance.
     private static (string Name, string Dir) Clone(Ctx ctx, int slot)
     {
-        var clone = Step(ctx, "instance clone", "--slot", slot.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        var clone = Step(ctx, "instance clone", ["--slot", slot.ToString(System.Globalization.CultureInfo.InvariantCulture), .. CglCommands.Forward(ctx,true)]);
         string? name = StringField(clone, "name");
         string? dir = StringField(clone, "dir");
         if (name is null || dir is null)
@@ -235,7 +237,7 @@ internal static class DevCommands
         // The window that has the foreground now gets it back when the game window appears.
         Environment.SetEnvironmentVariable("BEDD_RETURN_FOCUS",
             ForegroundWatch.ForegroundHandle().ToString(System.Globalization.CultureInfo.InvariantCulture));
-        var launched = Step(ctx, "launch", name, "--label", label);
+        var launched = Step(ctx, "launch", [name, "--label", label, .. CglCommands.Forward(ctx,false)]);
         int pid = IntField(launched, "pid") ?? 0;
         ctx.Notice($"launched {name}" + (pid > 0 ? $" (pid {pid})" : ""));
         return new DevGame(name, dir, pid);

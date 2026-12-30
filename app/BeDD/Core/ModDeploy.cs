@@ -112,6 +112,7 @@ public static class ModDeploy
     {
         var config = new JsonObject();
         Apply(config, settings);
+        using var launching = i.Cgl == null ? null : Launcher.LaunchLock(i.Dir,i.Name);
         using var _ = SetupLock.Acquire();
         RefuseRunning(i);
         string dest = ModDir(i);
@@ -189,6 +190,7 @@ public static class ModDeploy
         if (SameBuild(source, dest))
             return new EnsureResult("current", to, to);
         string? from = Cloner.ModVersion(dest);
+        using var launching = i.Cgl == null ? null : Launcher.LaunchLock(i.Dir,i.Name);
         using var _ = SetupLock.Acquire();
         if (FileLinks.ProcessesIn(i.Dir).Count > 0)
             return new EnsureResult("running", from, to);
@@ -222,6 +224,7 @@ public static class ModDeploy
     // Removes mods\BeDD; false when it was not there.
     public static bool Uninstall(InstanceInfo i)
     {
+        using var launching = i.Cgl == null ? null : Launcher.LaunchLock(i.Dir,i.Name);
         using var _ = SetupLock.Acquire();
         RefuseRunning(i);
         string dir = ModDir(i);
@@ -238,6 +241,7 @@ public static class ModDeploy
             throw CliError.NotFound("ERR_MOD_NOT_INSTALLED", $"{i.Name} has no BeDD mod", $"{Dispatcher.ProgramName} mod install {i.Name}");
         if (settings.Empty)
             return ReadConfig(i);
+        using var launching = i.Cgl == null ? null : Launcher.LaunchLock(i.Dir,i.Name);
         using var _ = SetupLock.Acquire();
         var config = ReadConfig(i);
         Apply(config, settings);

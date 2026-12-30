@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Windows launches from compatible CopperGolemLauncher builds, with per-instance Xbox account selection for multi-account testing.
+
 ## [0.6.0] - 2026-12-30
 
 ### Breaking
