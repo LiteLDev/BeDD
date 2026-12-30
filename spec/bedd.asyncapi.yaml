@@ -3,7 +3,7 @@ id: 'urn:levimc:bedd:websocket'
 
 info:
   title: Be.D.D. WebSocket API
-  version: 0.5.0
+  version: 0.6.0
   description: |
     The control API of a Minecraft Bedrock game (or a Bedrock Dedicated Server) that runs the BeDD
     LeviLamina mod. Test scripts, agents, bedboo and the BeDD manager all talk to a game this way.
@@ -12,7 +12,8 @@ info:
     message that echoes `id`: `{id, ok:true, ...}` or `{id, ok:false, error, code?, key?}`. One
     connection is served in order, one request at a time; open several connections to run requests
     side by side. The tap (`{op:"tap", action:"subscribe"}`) turns a connection into a binary stream
-    of game packets. Manager uses a separate scrcpy video connection for Android previews.
+    of game packets. Manager uses a separate scrcpy video connection for Android previews (Android
+    native mod `0.2.0`, bridge `android-bridge-0.2.0`).
 
     The operations are written from the client's point of view: a client `send`s requests and
     receives replies (and tap frames).
@@ -42,6 +43,8 @@ info:
     WebSocket server listens and deletes it at exit; ignore a file whose process is gone:
     `{protocol: 2, kind: "client"|"server", pid, url: "ws://127.0.0.1:<port>/v1", token, instance,
     instanceDir, label, modVersion, startedAt}`. `BeDD.exe ps --json` lists the same endpoints.
+    The Windows-hosted Android proxy publishes `modVersion: "android-bridge-0.2.0"` (matching
+    Android native mod `0.2.0`).
   license:
     name: LGPL-3.0-or-later
     url: https://www.gnu.org/licenses/lgpl-3.0.html
@@ -618,8 +621,11 @@ components:
     ErrorCode:
       type: string
       description: |
-        Why an op failed. Errors without a `code` (an unknown op, a malformed request, a game
-        thread that did not process input in time) carry only `error`.
+        Why an op failed. On the Windows game mod, errors without a `code` (an unknown op, a
+        malformed request, a game thread that did not process input in time) carry only `error`.
+        By contrast, the Windows-hosted Android bridge/proxy (`android-bridge-0.2.0`) returns
+        `unknown_op` for retired or unknown ops, while direct Android native RPC (`BeddRpc.cpp`
+        in `libbedd_android.so` `0.2.0`) falls back to `unsupported`.
         - `disabled`: the op's config key is `false` (the reply names it in `key`), or BeDD is unloading.
         - `not_in_level`: the client is not in a world (no client tick within 20 tick intervals, at least 1 s); on the server build, the server has not started.
         - `refused`: the game refused the request (a packet id outside `sendAllow`, no block targeted for `releaseOn:"blockChange"`, ...).
@@ -638,11 +644,12 @@ components:
         - `stale_ref`: no such ref (its screen closed), or its control is gone or is another control now; `candidates` lists look-alike controls with their refs.
         - `occluded`: the control is hidden, outside the window, or covered at the point an action would hit (`occludedBy`).
         - `not_ready`: no UI to read yet (the game is loading, no scene), or the Ore UI page did not answer in time.
-        - `unsupported`: the target cannot do that (a whole Ore UI page), this game version's UI could not be read, or Android `keycombination` failed.
+        - `unsupported`: the target cannot do that (a whole Ore UI page), this game version's UI could not be read, Android `keycombination` failed, or direct Android native RPC (`BeddRpc.cpp`) received an unrecognized op (`"unsupported op on android"`).
         - `invalid_arg`: invalid Android request. For `manager input` the proxy rejects the entire malformed batch before dispatch.
         - `input_busy`: Android input queue full. Retry the entire batch after a short delay.
         - `batch_too_large`: split Android `manager input` into ordered batches of at most 512 events.
         - `upstream_unavailable`: the Android hybrid proxy is not currently connected to the in-game native mod WebSocket.
+        - `unknown_op`: returned by the Windows-hosted Android bridge/proxy (`android-bridge-0.2.0`) for retired or unknown operations (such as retired `op:"stream"`, even when connected to a legacy Android mod that still supports it). Direct Android native RPC (`BeddRpc.cpp`) falls back to `unsupported` instead, and the Windows game mod omits `code` for unknown ops.
       enum:
         - disabled
         - not_in_level
@@ -667,6 +674,7 @@ components:
         - input_busy
         - batch_too_large
         - upstream_unavailable
+        - unknown_op
     FeatureKey:
       type: string
       description: The config key that turns the op off when `false` (all default to `true`).
@@ -696,7 +704,9 @@ components:
         id: { $ref: '#/components/schemas/Id' }
         ok: { type: boolean, const: false }
         error: { type: string, description: 'Lower-case English for humans; match on `code`, not on this.' }
-        code: { $ref: '#/components/schemas/ErrorCode' }
+        code:
+          allOf: [{ $ref: '#/components/schemas/ErrorCode' }]
+          description: 'Machine-readable error code. The Windows-hosted Android bridge/proxy (`android-bridge-0.2.0`) emits `unknown_op` for retired/unknown ops; direct Android native RPC (`BeddRpc.cpp`) emits `unsupported`; the Windows game mod omits `code` for unknown ops.'
         key: { $ref: '#/components/schemas/FeatureKey' }
       additionalProperties: true
 
@@ -1079,7 +1089,7 @@ components:
       name: symbols
       title: symbols request
       description: |
-        Android hybrid diagnostic op (`libbedd_android.so`). Probes loaded native libraries via
+        Android hybrid diagnostic op (`libbedd_android.so` `0.2.0`). Probes loaded native libraries via
         `dl_iterate_phdr`, inspects `libminecraftpe.so`'s dynamic symbol table (`DT_HASH` /
         `DT_GNU_HASH`), and reports runtime game-hook anchor resolution details.
       tags: [{ $ref: '#/components/tags/system' }]
@@ -2164,5 +2174,9 @@ components:
           payload: { id: 6, ok: false, code: not_in_level, error: the client is not in a world }
         - name: stale snapshot
           payload: { id: 21, ok: false, code: stale_snapshot, error: the screens changed since snapshot s17 }
-        - name: unknown op
+        - name: unknown op (Windows game mod)
           payload: { id: 99, ok: false, error: "unknown op 'fly'" }
+        - name: retired or unknown op (Android proxy)
+          payload: { id: 100, ok: false, code: unknown_op, error: "unknown op 'stream'" }
+        - name: unrecognized op (direct Android native RPC)
+          payload: { id: 101, ok: false, code: unsupported, error: unsupported op on android }

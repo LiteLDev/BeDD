@@ -36,7 +36,7 @@ internal static partial class AndroidCommands
                 "android mod install --download --json",
                 "android mod install --version 1.26.60.05 --force --json",
                 "android mod install --levipack --mode vm --open-installer --json",
-                "android mod install --serial R5CR123456A --from path\\to\\bedd_android-0.1.0-arm64-v8a.levipack",
+                "android mod install --serial R5CR123456A --from path\\to\\bedd_android-0.2.0-arm64-v8a.levipack",
             ],
             Run = ModInstall,
         });
