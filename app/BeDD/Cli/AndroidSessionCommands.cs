@@ -10,6 +10,9 @@ internal static partial class AndroidCommands
 {
     private static void RegisterSessionCommands()
     {
+        var autoDiscover = Flag.Bool("auto-discover", "",
+            "discover the native mod via logcat or bedd_run.json (on by default unless --remote-port or --auto-discover=false is set)");
+
         Registry.Register(new Command
         {
             Path = "android launch",
@@ -18,8 +21,8 @@ internal static partial class AndroidCommands
                 "Unified one-shot entry point for both Android VM (emulator) and physical device targets.\n" +
                 "VMs start with -no-window and preview in BeDD Manager via scrcpy H.264. Use android vm auth\n" +
                 "for Google sign-in. Launch optionally syncs the Android BeDD mod and launches\n" +
-                "LeviLauncher or Minecraft, auto-discovers a native Android BeDD mod endpoint for hybrid\n" +
-                "mode, spawns a detached `BeDD.exe android proxy`, and prints its standard GameEndpoint.",
+                "LeviLauncher or Minecraft. It discovers the native mod by default, starts a detached\n" +
+                "`BeDD.exe android proxy`, and prints its standard GameEndpoint.",
             Flags =
             [
                 Flag.String("mode", "", "<auto|vm|device>", "target mode: auto, vm (emulator), or device (physical)", "auto"),
@@ -37,7 +40,7 @@ internal static partial class AndroidCommands
                 Flag.String("mc-version", "", "<ver>", "optional Minecraft version filter for automatic mod sync"),
                 Flag.Bool("auto-auth", "", "accepted for compatibility; launch only checks sign-in and never opens a sign-in window"),
                 Flag.Int("auth-timeout", "", "<sec>", "accepted for compatibility; use android vm auth --timeout for interactive sign-in", 300),
-                Flag.Bool("auto-discover", "", "auto-discover native BeDD Android mod endpoint via logcat or bedd_run.json"),
+                autoDiscover,
                 Flag.Int("discover-timeout", "", "<sec>", "seconds to wait for native mod discovery (default 25 with LeviLauncher, 10 with Minecraft, else 0)"),
                 Flag.Int("remote-port", "", "<port>", "device TCP port of a native Android BeDD WS server (explicit hybrid mode)"),
                 Flag.String("remote-token", "", "<token>", "auth token for the native Android BeDD WS server"),
@@ -50,8 +53,8 @@ internal static partial class AndroidCommands
             ],
             Examples =
             [
-                "android launch --mode vm --avd mc-test --app auto --auto-discover --stop-vm-on-close --json",
-                "android launch --mode device --app levilauncher --auto-discover --json",
+                "android launch --mode vm --avd mc-test --app auto --stop-vm-on-close --json",
+                "android launch --mode device --app levilauncher --json",
                 "android launch --serial emulator-5554 --label smoke --json",
             ],
             Run = Launch,
@@ -64,14 +67,14 @@ internal static partial class AndroidCommands
             Description =
                 "Spawns a detached `BeDD.exe android proxy` process for an Android VM or physical device,\n" +
                 "waits up to 15 s for its discovery file (run\\<pid>.json), and prints its WebSocket\n" +
-                "endpoint and token. With --remote-port or --auto-discover, runs in hybrid mode forwarding\n" +
-                "mod ops over `adb forward` while serving ADB-native screenshot, UI, and input ops locally.",
+                "endpoint and token. The proxy discovers the native mod by default and forwards mod ops\n" +
+                "over `adb forward` when connected. Screenshot, UI, and input ops also work via ADB.",
             Flags =
             [
                 Flag.String("serial", "s", "<id>", "ADB device serial (default: the only online matching device)"),
                 Flag.String("mode", "", "<auto|vm|device>", "target mode filter: auto, vm (emulator), or device (physical)", "auto"),
                 Flag.String("avd", "", "<name>", "AVD name recorded in the endpoint instance identifier"),
-                Flag.Bool("auto-discover", "", "auto-discover native BeDD Android mod endpoint via logcat or bedd_run.json"),
+                autoDiscover,
                 Flag.Int("remote-port", "", "<port>", "device TCP port of a native Android BeDD WS server (hybrid mode)"),
                 Flag.String("remote-token", "", "<token>", "auth token for the native Android BeDD WS server"),
                 Flag.Int("render-distance", "", "<chunks>", "initial Minecraft render distance to apply when native mod connects (2..128, 0 = unchanged)", 0),
@@ -82,7 +85,7 @@ internal static partial class AndroidCommands
             Examples =
             [
                 "android attach --json",
-                "android attach --mode device --auto-discover --label smoke --json",
+                "android attach --mode device --auto-discover=false --label smoke --json",
                 "android attach --mode vm --serial emulator-5554 --avd mc-test --stop-vm-on-close --json",
             ],
             Run = Attach,
@@ -93,15 +96,15 @@ internal static partial class AndroidCommands
             Path = "android proxy",
             Summary = "run an Android ADB bridge WebSocket server in the foreground",
             Description =
-                "Hosts a local BeDD v2 WebSocket server on 127.0.0.1 backed by ADB (and optionally an\n" +
-                "Android native BeDD WS server via --remote-port or --auto-discover). Registers\n" +
+                "Hosts a local BeDD v2 WebSocket server on 127.0.0.1 backed by ADB. Discovers the native\n" +
+                "Android BeDD server by default or uses the port supplied via --remote-port. Registers\n" +
                 "run\\<pid>.json and exits cleanly on `close` or Ctrl+C.",
             Flags =
             [
                 Flag.String("serial", "s", "<id>", "ADB device serial (required)"),
                 Flag.String("mode", "", "<auto|vm|device>", "target mode: auto, vm (emulator), or device (physical)", "auto"),
                 Flag.String("avd", "", "<name>", "AVD name recorded in the endpoint instance identifier"),
-                Flag.Bool("auto-discover", "", "auto-discover native BeDD Android mod endpoint via logcat or bedd_run.json"),
+                autoDiscover,
                 Flag.Int("remote-port", "", "<port>", "device TCP port of a native Android BeDD WS server (hybrid mode)"),
                 Flag.String("remote-token", "", "<token>", "auth token for the native Android BeDD WS server"),
                 Flag.Int("render-distance", "", "<chunks>", "initial Minecraft render distance to apply when native mod connects (2..128, 0 = unchanged)", 0),
@@ -113,7 +116,7 @@ internal static partial class AndroidCommands
             Examples =
             [
                 "android proxy --serial emulator-5554 --mode vm --avd mc-test",
-                "android proxy --serial R5CR123456A --mode device --auto-discover",
+                "android proxy --serial R5CR123456A --mode device --auto-discover=false",
             ],
             Run = Proxy,
         });
@@ -151,14 +154,11 @@ internal static partial class AndroidCommands
             throw CliError.Usage("--auth-timeout must be a positive number of seconds");
         var (hideFromManager, noManager) = ResolveManagerMode(ctx);
 
-        bool autoDiscover = ctx.Has("auto-discover") ? ctx.Bool("auto-discover") : hasVersionFlag;
         int? explicitDiscoverTimeout = ctx.Has("discover-timeout") ? ctx.Int("discover-timeout") : null;
         if (explicitDiscoverTimeout is < 0)
             throw CliError.Usage("--discover-timeout must be 0 or greater");
 
-        int? remotePort = ctx.Int("remote-port");
-        if (remotePort is <= 0)
-            throw CliError.Usage("--remote-port must be a positive port number");
+        var (remotePort, autoDiscover) = ResolveDiscovery(ctx);
         string? remoteToken = ctx.String("remote-token");
         int? renderDistance = ParseRenderDistance(ctx);
         bool stopVmOnClose = ctx.Bool("stop-vm-on-close");
@@ -324,19 +324,25 @@ internal static partial class AndroidCommands
         return (hideFromManager, noManager);
     }
 
+    internal static (int? RemotePort, bool AutoDiscover) ResolveDiscovery(Ctx ctx)
+    {
+        int? remotePort = ctx.Int("remote-port");
+        if (remotePort is <= 0)
+            throw CliError.Usage("--remote-port must be a positive port number");
+        bool autoDiscover = ctx.Has("auto-discover") ? ctx.Bool("auto-discover") : !remotePort.HasValue;
+        return (remotePort, autoDiscover);
+    }
+
     private static int Attach(Ctx ctx)
     {
         var mode = ParseTargetMode(ctx.String("mode"));
         string? serial = ctx.String("serial");
         string avdName = ctx.String("avd")?.Trim() ?? "";
-        bool autoDiscover = ctx.Bool("auto-discover");
-        int? remotePort = ctx.Int("remote-port");
+        var (remotePort, autoDiscover) = ResolveDiscovery(ctx);
         string? remoteToken = ctx.String("remote-token");
         int? renderDistance = ParseRenderDistance(ctx);
         bool stopVmOnClose = ctx.Bool("stop-vm-on-close");
         string? stopAppOnClose = ctx.String("stop-app-on-close")?.Trim();
-        if (remotePort is <= 0)
-            throw CliError.Usage("--remote-port must be a positive port number");
 
         var adb = new AdbClient();
         var target = ResolveOnlineDevice(adb, serial, mode);
@@ -372,13 +378,10 @@ internal static partial class AndroidCommands
         var mode = ParseTargetMode(ctx.String("mode"));
         ValidateSerialMatchesMode(serial, mode);
 
-        int? remotePort = ctx.Int("remote-port");
-        if (remotePort is <= 0)
-            throw CliError.Usage("--remote-port must be a positive port number");
+        var (remotePort, autoDiscover) = ResolveDiscovery(ctx);
         string? remoteToken = ctx.String("remote-token");
         int? renderDistance = ParseRenderDistance(ctx);
         string avdName = ctx.String("avd")?.Trim() ?? "";
-        bool autoDiscover = ctx.Bool("auto-discover");
         bool stopVmOnClose = ctx.Bool("stop-vm-on-close");
         string? stopAppOnClose = ctx.String("stop-app-on-close")?.Trim();
         string label = ctx.String("label") ?? "";
@@ -469,8 +472,7 @@ internal static partial class AndroidCommands
             childArgs.AddRange(["--mode", mode]);
         if (!string.IsNullOrWhiteSpace(avdName))
             childArgs.AddRange(["--avd", avdName]);
-        if (autoDiscover)
-            childArgs.Add("--auto-discover");
+        childArgs.Add(autoDiscover ? "--auto-discover" : "--auto-discover=false");
         if (remotePort is int rp)
             childArgs.AddRange(["--remote-port", rp.ToString(CultureInfo.InvariantCulture)]);
         if (!string.IsNullOrEmpty(remoteToken))

@@ -3717,6 +3717,38 @@ public sealed class AndroidTests : IDisposable
     }
 
     [Theory]
+    [InlineData(null, null, true)]
+    [InlineData("--auto-discover=false", null, false)]
+    [InlineData(null, 12345, false)]
+    [InlineData("--auto-discover", 12345, true)]
+    [InlineData("--auto-discover=true", 12345, true)]
+    public void AndroidSessionDiscoveryAndProxyArguments(string? flag, int? remotePort, bool expected)
+    {
+        static (int? RemotePort, bool AutoDiscover) Parse(string verb, List<string> options)
+        {
+            var (command, _) = Registry.Find(["android", verb]);
+            Assert.NotNull(command);
+            var (args, flags) = Dispatcher.Parse(command, options);
+            var ctx = new Ctx(command, args, flags, true, false, false, TextWriter.Null, TextWriter.Null);
+            return AndroidCommands.ResolveDiscovery(ctx);
+        }
+
+        List<string> options = flag is null ? [] : [flag];
+        if (remotePort.HasValue)
+            options.Add($"--remote-port={remotePort}");
+        Assert.Equal((remotePort, expected), Parse("proxy", options));
+        foreach (string verb in new[] { "launch", "attach" })
+        {
+            var parent = Parse(verb, options);
+            Assert.Equal((remotePort, expected), parent);
+            var child = AndroidCommands.BuildProxyChildArgs("test-device", "device", "", parent.AutoDiscover,
+                parent.RemotePort, null, false, null, "");
+            Assert.Contains(expected ? "--auto-discover" : "--auto-discover=false", child);
+            Assert.Equal(parent, Parse("proxy", child[2..]));
+        }
+    }
+
+    [Theory]
     [InlineData(null, false, false)]
     [InlineData("--no-manager", false, true)]
     [InlineData("--headless", true, true)]

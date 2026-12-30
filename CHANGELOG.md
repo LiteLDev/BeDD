@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Bumped host version to `0.6.0`, Android native mod to `0.2.0` (`android/manifest.json`, `android/BeddRpc.h`), and Android proxy bridge version to `android-bridge-0.2.0`.
+- `android launch`, `android attach`, and `android proxy` now discover the native mod by default unless you pass `--remote-port` or `--auto-discover=false`.
 - Standardized CLI `--json` output via the shared emitter as single-line JSON and masked email addresses in host, Manager, and server diagnostic logs (`efe59a1`).
 - Hardened `ScrcpySession` startup and cleanup (`687d9f5`, updated for `0.6.0`): configurable `15s` default cold-start deadline (`DefaultStartupTimeout`) with `50–250ms` exponential backoff (no 40-attempt cap), shell-exit detection, and `CancellationToken` support; configurable `10s` default pre-first-frame stall deadline (`DefaultFirstFrameTimeout`) in `ScrcpyPreviewSession` guarding handshake-to-first-decoded-frame and disarmed once the first frame arrives so idle screens stay connected; and deterministic cleanup of sockets, shell process, remote JAR, and `adb forward` ports only after verifying unique forward ownership via `AdbClient.IsUniqueForward` (never removing reassigned, duplicate, or unverifiable forwards).
 
