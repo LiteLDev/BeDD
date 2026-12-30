@@ -142,8 +142,8 @@ public static class ManagerInstance
     }
 
     // The games a manager would show: the running clients in the run folder.
-    public static int CountGames() =>
-        Discovery.List().Count(e => string.Equals(e.Kind, "client", StringComparison.OrdinalIgnoreCase));
+    public static int CountGames(string? runDir = null) =>
+        Discovery.List(runDir: runDir).Count(e => !e.HideFromManager && string.Equals(e.Kind, "client", StringComparison.OrdinalIgnoreCase));
 
     // Asks the running manager to close its games and exit. False when none runs.
     public static bool SignalStop()

@@ -16,7 +16,8 @@ internal static partial class AndroidCommands
             Summary = "start/attach an Android VM or physical device target and print its BeDD endpoint",
             Description =
                 "Unified one-shot entry point for both Android VM (emulator) and physical device targets.\n" +
-                "In VM mode, starts or reuses an AVD; optionally syncs the Android BeDD mod and launches\n" +
+                "VMs start with -no-window and preview in BeDD Manager via BDFR. Use android vm auth\n" +
+                "for Google sign-in. Launch optionally syncs the Android BeDD mod and launches\n" +
                 "LeviLauncher or Minecraft, auto-discovers a native Android BeDD mod endpoint for hybrid\n" +
                 "mode, spawns a detached `BeDD.exe android proxy`, and prints its standard GameEndpoint.",
             Flags =
@@ -24,8 +25,7 @@ internal static partial class AndroidCommands
                 Flag.String("mode", "", "<auto|vm|device>", "target mode: auto, vm (emulator), or device (physical)", "auto"),
                 Flag.String("avd", "", "<name>", "AVD name to start or reuse (implies --mode vm)"),
                 Flag.String("serial", "s", "<id>", "explicit ADB device serial"),
-                Flag.Bool("headless", "", "run emulator without a GUI window (-no-window; uses binary JPEG stream in Manager, VM mode)"),
-                Flag.Bool("window", "", "show the emulator GUI window on the desktop on start (VM mode)"),
+                Flag.Bool("headless", "", "skip Manager startup and hide this session from Manager; CLI ps and stop still work"),
                 Flag.Int("port", "", "<int>", "even emulator console port in 5554..5680 (0 = auto, VM mode)", 0),
                 Flag.String("gpu", "", "<mode>", "emulator GPU acceleration mode (VM mode)", "host"),
                 Flag.Int("memory", "", "<int>", "runtime RAM override in MB (1024..32768, 0 = AVD default, VM mode)", 0),
@@ -35,8 +35,8 @@ internal static partial class AndroidCommands
                 Flag.String("version", "", "<ver>", "LeviLauncher Minecraft version directory to launch directly via native shortcut (e.g. 1.26.66.1; implies --app levilauncher)"),
                 Flag.Bool("no-mod-sync", "", "skip automatic Android mod deployment/update before launching LeviLauncher"),
                 Flag.String("mc-version", "", "<ver>", "optional Minecraft version filter for automatic mod sync"),
-                Flag.Bool("auto-auth", "", "if a --headless VM requires Google sign-in, temporarily restart windowed to authenticate then restart --headless"),
-                Flag.Int("auth-timeout", "", "<sec>", "seconds to wait if interactive Google sign-in is triggered", 300),
+                Flag.Bool("auto-auth", "", "accepted for compatibility; launch only checks sign-in and never opens a sign-in window"),
+                Flag.Int("auth-timeout", "", "<sec>", "accepted for compatibility; use android vm auth --timeout for interactive sign-in", 300),
                 Flag.Bool("auto-discover", "", "auto-discover native BeDD Android mod endpoint via logcat or bedd_run.json"),
                 Flag.Int("discover-timeout", "", "<sec>", "seconds to wait for native mod discovery (default 25 with LeviLauncher, 10 with Minecraft, else 0)"),
                 Flag.Int("remote-port", "", "<port>", "device TCP port of a native Android BeDD WS server (explicit hybrid mode)"),
@@ -45,7 +45,7 @@ internal static partial class AndroidCommands
                 Flag.Bool("stop-vm-on-close", "", "shut down the emulator when the proxy closes or is stopped"),
                 Flag.Bool("stop-app-on-close", "", "force-stop the launched app when the proxy closes or is stopped"),
                 Flag.Bool("auto-setup", "", "download Android platform-tools, emulator, and system image if missing (VM mode)"),
-                Flag.Bool("no-manager", "", "do not start the BeDD manager window automatically"),
+                Flag.Bool("no-manager", "", "skip Manager startup; an already-running Manager can still show this session"),
                 Flag.String("label", "", "<text>", "label recorded in the endpoint (default: BEDD_LABEL, else caller folder)"),
             ],
             Examples =
@@ -108,6 +108,7 @@ internal static partial class AndroidCommands
                 Flag.Bool("stop-vm-on-close", "", "shut down the emulator when the proxy closes"),
                 Flag.String("stop-app-on-close", "", "<pkg>", "Android package name to force-stop when the proxy closes"),
                 Flag.String("label", "", "<text>", "label recorded in the endpoint"),
+                Flag.Bool("hide-from-manager", "", "hide this endpoint from Manager while keeping CLI discovery"),
             ],
             Examples =
             [
@@ -123,7 +124,7 @@ internal static partial class AndroidCommands
         var mode = ParseTargetMode(ctx.String("mode"));
         string avdName = ctx.String("avd")?.Trim() ?? "";
         string serial = ctx.String("serial")?.Trim() ?? "";
-        var (headless, showWindow) = ResolveHeadless(ctx);
+        var (headless, showWindow) = ResolveHeadless();
         int port = ctx.Int("port") ?? 0;
         if (port < 0)
             throw CliError.Usage("--port must be 0 (auto) or an even port in 5554..5680");
@@ -145,11 +146,10 @@ internal static partial class AndroidCommands
         if (hasVersionFlag && appChoice == "none")
             appChoice = "levilauncher";
 
-        bool autoAuth = ctx.Bool("auto-auth");
         int authTimeout = ctx.Int("auth-timeout") ?? 300;
         if (authTimeout <= 0)
             throw CliError.Usage("--auth-timeout must be a positive number of seconds");
-        bool noManager = ctx.Bool("no-manager");
+        var (hideFromManager, noManager) = ResolveManagerMode(ctx);
 
         bool autoDiscover = ctx.Has("auto-discover") ? ctx.Bool("auto-discover") : hasVersionFlag;
         int? explicitDiscoverTimeout = ctx.Has("discover-timeout") ? ctx.Int("discover-timeout") : null;
@@ -245,15 +245,7 @@ internal static partial class AndroidCommands
         }
 
         if (effectiveMode == "vm")
-        {
-            var authStatus = AndroidGoogleAuth.CheckStatus(adb, serial);
-            if (AndroidGoogleAuth.ShouldGateLaunch(authStatus))
-            {
-                ctx.Notice("Google account not signed in on VM; starting interactive sign-in flow");
-                (serial, avdName, _) = EnsureVmGoogleAuthenticated(
-                    ctx, adb, vm, serial, avdName, authTimeout, autoAuth, port, gpu, proxy, memory, cores);
-            }
-        }
+            CheckVmForLaunch(adb, serial, avdName);
 
         string? launchedPkg = null;
         if (appChoice != "none")
@@ -316,12 +308,20 @@ internal static partial class AndroidCommands
             stopVmOnClose: stopVmOnClose && effectiveMode == "vm",
             stopAppOnClose: stopAppOnClose ? launchedPkg : null,
             label: label,
+            hideFromManager: hideFromManager,
             renderDistance: renderDistance);
 
         if (!noManager && OperatingSystem.IsWindows())
             Launcher.EnsureManager(TimeSpan.FromSeconds(10), ctx.Notice);
 
         return SpawnDetachedProxyAndRender(ctx, serial, childArgs);
+    }
+
+    internal static (bool HideFromManager, bool NoManager) ResolveManagerMode(Ctx ctx)
+    {
+        bool hideFromManager = ctx.Bool("headless");
+        bool noManager = ctx.Bool("no-manager") || hideFromManager;
+        return (hideFromManager, noManager);
     }
 
     private static int Attach(Ctx ctx)
@@ -426,6 +426,7 @@ internal static partial class AndroidCommands
                 StopVmOnClose = stopVmOnClose,
                 StopAppOnClose = string.IsNullOrEmpty(stopAppOnClose) ? null : stopAppOnClose,
                 Label = label,
+                HideFromManager = ctx.Bool("hide-from-manager"),
                 Log = ctx.Verbose,
                 InitialRenderDistance = renderDistance,
             }, cts.Token).GetAwaiter().GetResult();
@@ -448,7 +449,7 @@ internal static partial class AndroidCommands
         return rd;
     }
 
-    private static List<string> BuildProxyChildArgs(
+    internal static List<string> BuildProxyChildArgs(
         string serial,
         string mode,
         string avdName,
@@ -458,9 +459,12 @@ internal static partial class AndroidCommands
         bool stopVmOnClose,
         string? stopAppOnClose,
         string label,
-        int? renderDistance = null)
+        int? renderDistance = null,
+        bool hideFromManager = false)
     {
         var childArgs = new List<string> { "android", "proxy", "--serial", serial };
+        if (hideFromManager)
+            childArgs.Add("--hide-from-manager");
         if (!string.IsNullOrWhiteSpace(mode))
             childArgs.AddRange(["--mode", mode]);
         if (!string.IsNullOrWhiteSpace(avdName))

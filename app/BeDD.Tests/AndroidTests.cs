@@ -903,6 +903,28 @@ public sealed class AndroidTests : IDisposable
     }
 
     [Fact]
+    public async Task HiddenAndroidProxyRemainsDiscoverableButManagerSkipsIt()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554", RunDir = _dir, Adb = new MockAdbClient(), HideFromManager = true,
+        });
+        await server.StartAsync(ct);
+
+        using var monitor = new GameMonitor(_dir, useJobs: false);
+        monitor.Scan();
+        Assert.Empty(monitor.Snapshot());
+        Assert.Equal(0, ManagerInstance.CountGames(_dir));
+        var ep = Assert.Single(Discovery.List(runDir: _dir));
+        Assert.Equal("client", ep.Kind);
+        Assert.True(ep.HideFromManager);
+        Assert.True(Launcher.IsBeDDProcess(ep));
+        await using var client = await GameClient.ConnectAsync(ep, Wait, ct);
+        Assert.True(GameClient.IsOk(await client.CallAsync("ping", Wait, ct)));
+    }
+
+    [Fact]
     public async Task ProxyServerAdbOnlyLoopbackOpsAndCloseLifecycle()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -921,6 +943,8 @@ public sealed class AndroidTests : IDisposable
         var ep = Assert.Single(discovered);
         Assert.Equal(2, ep.Protocol);
         Assert.Equal("client", ep.Kind);
+        Assert.False(ep.HideFromManager);
+        Assert.Equal(1, ManagerInstance.CountGames(_dir));
         Assert.Equal("android-vm:emulator-5554", ep.Instance);
         Assert.Equal("", ep.InstanceDir);
         Assert.Equal(AndroidProxyServer.BridgeVersion, ep.ModVersion);
@@ -934,6 +958,8 @@ public sealed class AndroidTests : IDisposable
         Assert.Equal("android", (string?)ping["platform"]);
         Assert.Equal("emulator-5554", (string?)ping["serial"]);
         Assert.Equal("vm", (string?)ping["targetMode"]);
+        Assert.Equal(0L, (long?)ping["hwnd"]);
+        Assert.Equal("frame", (string?)ping["previewMode"]);
         Assert.Equal("adb", (string?)ping["bridgeMode"]);
         Assert.Equal("input", (string?)ping["defaultMode"]);
 
@@ -3710,15 +3736,18 @@ public sealed class AndroidTests : IDisposable
         var defaults = new AndroidVmStartOptions("mc-test");
         Assert.Equal(0, defaults.MemoryMb);
         Assert.Equal(0, defaults.Cores);
-        Assert.False(defaults.Headless);
+        Assert.True(defaults.Headless);
+        Assert.False(defaults.ShowWindow);
 
         List<string> defaultArgs = AndroidVmManager.BuildEmulatorArgs("mc-test", 5554, defaults);
         Assert.DoesNotContain("-memory", defaultArgs);
         Assert.DoesNotContain("-cores", defaultArgs);
-        Assert.DoesNotContain("-no-window", defaultArgs);
+        Assert.Contains("-no-window", defaultArgs);
 
         List<string> headlessArgs = AndroidVmManager.BuildEmulatorArgs("mc-test", 5554, new AndroidVmStartOptions("mc-test", Headless: true));
         Assert.Contains("-no-window", headlessArgs);
+        var auth = defaults with { Headless = false, ShowWindow = true };
+        Assert.DoesNotContain("-no-window", AndroidVmManager.BuildEmulatorArgs("mc-test", 5554, auth));
 
         var withOverrides = new AndroidVmStartOptions("mc-test", MemoryMb: 4096, Cores: 4);
         List<string> overrideArgs = AndroidVmManager.BuildEmulatorArgs("mc-test", 5554, withOverrides);
@@ -3734,6 +3763,46 @@ public sealed class AndroidTests : IDisposable
             "mc-test", 5554, new AndroidVmStartOptions("mc-test", MemoryMb: 512)));
         Assert.Throws<CliError>(() => AndroidVmManager.BuildEmulatorArgs(
             "mc-test", 5554, new AndroidVmStartOptions("mc-test", Cores: 32)));
+    }
+
+    [Theory]
+    [InlineData(null, false, false)]
+    [InlineData("--no-manager", false, true)]
+    [InlineData("--headless", true, true)]
+    public void AndroidLaunchManagerVisibilityAndProxyArguments(string? flag, bool hidden, bool skipStartup)
+    {
+        var (launch, _) = Registry.Find(["android", "launch"]);
+        Assert.NotNull(launch);
+        var (args, flags) = Dispatcher.Parse(launch, flag is null ? [] : [flag]);
+        var ctx = new Ctx(launch, args, flags, true, false, false, TextWriter.Null, TextWriter.Null);
+        var mode = AndroidCommands.ResolveManagerMode(ctx);
+        Assert.Equal((hidden, skipStartup), mode);
+
+        var child = AndroidCommands.BuildProxyChildArgs("emulator-5554", "vm", "mc-test", false,
+            null, null, false, null, "", hideFromManager: mode.HideFromManager);
+        var (proxy, _) = Registry.Find(["android", "proxy"]);
+        Assert.NotNull(proxy);
+        var (_, proxyFlags) = Dispatcher.Parse(proxy, child[2..]);
+        Assert.Equal(hidden, proxyFlags.ContainsKey("hide-from-manager"));
+    }
+
+    [Fact]
+    public void AndroidVmLaunchRejectsWindowedReuseAndRequiresExplicitSignIn()
+    {
+        var adb = new MockAdbClient();
+        var gui = new MockEmulatorWindowController(123);
+        var conflict = Assert.Throws<CliError>(() => AndroidCommands.CheckVmForLaunch(adb, "emulator-5554", "mc-test", gui));
+        Assert.Equal("ERR_AVD_WINDOWED", conflict.Code);
+        Assert.Empty(gui.Cloaked);
+        Assert.Empty(gui.Revealed);
+
+        var headless = new MockEmulatorWindowController(0);
+        var auth = Assert.Throws<CliError>(() => AndroidCommands.CheckVmForLaunch(adb, "emulator-5554", "mc-test", headless));
+        Assert.Equal("ERR_GOOGLE_AUTH_HEADLESS", auth.Code);
+        Assert.Contains("android vm auth mc-test --auto-window", auth.Hint);
+        Assert.Empty(adb.KilledEmulators);
+        Assert.Empty(adb.StartedApps);
+        Assert.DoesNotContain(adb.ShellCommands, cmd => cmd.StartsWith("monkey ") || cmd.StartsWith("am start "));
     }
 
     [Fact]
@@ -4751,6 +4820,10 @@ public sealed class AndroidTests : IDisposable
         Assert.Contains(launchCmd.Flags, f => f.Name == "auto-auth");
         Assert.Contains(launchCmd.Flags, f => f.Name == "auth-timeout");
         Assert.Contains(launchCmd.Flags, f => f.Name == "no-manager");
+        Assert.Throws<CliError>(() => Dispatcher.Parse(launchCmd, ["--window"]));
+        var (startCmd, _) = Registry.Find(["android", "vm", "start"]);
+        Assert.NotNull(startCmd);
+        Assert.Throws<CliError>(() => Dispatcher.Parse(startCmd, ["mc-test", "--window"]));
 
         var (vmAuthCmd, _) = Registry.Find(["android", "vm", "auth"]);
         Assert.NotNull(vmAuthCmd);

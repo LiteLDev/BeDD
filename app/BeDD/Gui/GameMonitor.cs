@@ -174,7 +174,7 @@ internal sealed class GameMonitor : IDisposable
                 return;
             foreach (var ep in endpoints)
             {
-                if (!string.Equals(ep.Kind, "client", StringComparison.OrdinalIgnoreCase))
+                if (ep.HideFromManager || !string.Equals(ep.Kind, "client", StringComparison.OrdinalIgnoreCase))
                     continue;
                 string key = Key(ep);
                 if (_dropped.Contains(key) || _games.Any(g => Key(g.Endpoint) == key))

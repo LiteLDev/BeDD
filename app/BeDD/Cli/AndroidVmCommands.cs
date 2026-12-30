@@ -113,13 +113,12 @@ internal static partial class AndroidCommands
             MinArgs = 1,
             MaxArgs = 1,
             Description =
-                "Starts a BeDD-managed AVD with the Android emulator (off-screen DWM-ready window by default\n" +
-                "for 60 FPS Manager thumbnails; pass --headless for -no-window or --window to show on desktop)\n" +
-                "and waits until sys.boot_completed=1. Reuses the emulator if it is already running.",
+                "Starts an AVD with -no-window or reuses a running windowless AVD. Waits for boot and\n" +
+                "checks Google sign-in. Use android vm auth for interactive sign-in and android launch\n" +
+                "for a BeDD Manager preview.",
             Flags =
             [
-                Flag.Bool("headless", "", "run without a GUI window (-no-window; uses binary JPEG stream in Manager)"),
-                Flag.Bool("window", "", "show the emulator GUI window on the desktop on start"),
+                Flag.Bool("headless", "", "accepted for compatibility; vm start always uses -no-window and starts no Manager"),
                 Flag.Int("port", "", "<int>", "even emulator console port in 5554..5680 (0 = auto)", 0),
                 Flag.String("gpu", "", "<mode>", "emulator GPU acceleration mode", "host"),
                 Flag.Int("memory", "", "<int>", "runtime RAM override in MB (1024..32768, 0 = AVD default)", 0),
@@ -131,7 +130,7 @@ internal static partial class AndroidCommands
             Examples =
             [
                 "android vm start mc-test --json",
-                "android vm start mc-test --window --gpu host",
+                "android vm start mc-test --gpu host",
             ],
             Run = VmStart,
         });
@@ -171,13 +170,13 @@ internal static partial class AndroidCommands
                 "Checks whether a Google account (type=com.google) is signed in on the target Android VM\n" +
                 "(without ever printing account emails). If none is signed in, temporarily reveals the\n" +
                 "emulator window, opens Play Store or Google sign-in, waits for completion, and re-cloaks\n" +
-                "the window. Pass --auto-window to temporarily restart a --headless VM with a window.",
+                "the window. Pass --auto-window to temporarily restart a windowless VM with a window.",
             Flags =
             [
                 Flag.String("serial", "s", "<id>", "running emulator serial (optional when AVD name is given or only one emulator is online)"),
                 Flag.Int("timeout", "", "<sec>", "seconds to wait for interactive Google sign-in", 300),
                 Flag.Bool("check-only", "", "only check authentication status without revealing the window or opening sign-in"),
-                Flag.Bool("auto-window", "", "if the VM is running in --headless mode without a GUI window, temporarily restart it windowed to sign in and switch back to --headless"),
+                Flag.Bool("auto-window", "", "temporarily restart a windowless VM for sign-in and switch back to -no-window after success"),
                 Flag.String("gpu", "", "<mode>", "GPU mode if starting/restarting the VM", "host"),
                 Flag.Int("memory", "", "<int>", "runtime RAM override in MB if starting/restarting the VM", 0),
                 Flag.Int("cores", "", "<int>", "runtime vCPU override if starting/restarting the VM", 0),
@@ -418,7 +417,7 @@ internal static partial class AndroidCommands
     private static int VmStart(Ctx ctx)
     {
         string name = ctx.Arg(0)!.Trim();
-        var (headless, showWindow) = ResolveHeadless(ctx);
+        var (headless, showWindow) = ResolveHeadless();
         int port = ctx.Int("port") ?? 0;
         if (port < 0)
             throw CliError.Usage("--port must be 0 (auto) or an even port in 5554..5680");
@@ -430,8 +429,10 @@ internal static partial class AndroidCommands
             throw CliError.Usage("--timeout must be a positive number of seconds");
         string? proxy = ctx.String("proxy");
 
-        var vm = new AndroidVmManager();
+        var adb = new AdbClient();
+        var vm = new AndroidVmManager(adb);
         var started = vm.StartAvd(new AndroidVmStartOptions(name, headless, port, gpu, wipeData, timeout, proxy, memory, cores, ShowWindow: showWindow), ctx.Notice);
+        CheckVmForLaunch(adb, started.Serial, started.AvdName);
         return RenderVmStart(ctx, started);
     }
 
@@ -654,7 +655,7 @@ internal static partial class AndroidCommands
 
                 if (result.Authenticated)
                 {
-                    ctx.Notice($"Google account verified on '{avdName}'; restarting in --headless mode");
+                    ctx.Notice($"Google account verified on '{avdName}'; restarting with -no-window");
                     vm.StopAvd(serial);
                     var headless = vm.StartAvd(
                         new AndroidVmStartOptions(avdName, Headless: true, ConsolePort: port, GpuMode: gpu, HttpProxy: proxy, MemoryMb: memory, Cores: cores, ShowWindow: false),
@@ -712,13 +713,20 @@ internal static partial class AndroidCommands
         return (memory, cores);
     }
 
-    private static (bool Headless, bool ShowWindow) ResolveHeadless(Ctx ctx)
+    private static (bool Headless, bool ShowWindow) ResolveHeadless() => (Headless: true, ShowWindow: false);
+
+    internal static void CheckVmForLaunch(IAdbClient adb, string serial, string avdName, IEmulatorWindowController? window = null)
     {
-        bool window = ctx.Bool("window");
-        bool headlessFlag = ctx.Bool("headless");
-        if (window && headlessFlag)
-            throw CliError.Usage("pass either --headless or --window, not both");
-        return (headlessFlag, window);
+        window ??= OperatingSystem.IsWindows() ? new Win32EmulatorWindowController() : NullEmulatorWindowController.Instance;
+        if (window.FindWindow(serial, avdName) != 0)
+            throw CliError.Conflict("ERR_AVD_WINDOWED",
+                $"{serial} is already running with a GUI window. It cannot switch to -no-window without a restart.",
+                "Stop the AVD when safe, then retry. BeDD has left it running.");
+
+        if (AndroidGoogleAuth.ShouldGateLaunch(AndroidGoogleAuth.CheckStatus(adb, serial)))
+            throw CliError.Failure("ERR_GOOGLE_AUTH_HEADLESS",
+                $"No Google account is signed in on {serial}. Use android vm auth for interactive sign-in.",
+                $"{P} android vm auth {(avdName.Length > 0 ? avdName : "--serial " + serial)} --auto-window");
     }
 
     private static string QueryRunningAvdName(AdbClient adb, string serial)

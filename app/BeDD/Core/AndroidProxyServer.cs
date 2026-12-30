@@ -22,6 +22,7 @@ public sealed record AndroidProxyOptions
     public int? RemotePort { get; init; }
     public string? RemoteToken { get; init; }
     public string Label { get; init; } = "";
+    public bool HideFromManager { get; init; } = false;
     internal bool ReplaceExisting { get; init; }
     internal TimeSpan? IdleTimeout { get; init; }
     public string? RunDir { get; init; }
@@ -562,6 +563,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         {
             Protocol = 2,
             Kind = "client",
+            HideFromManager = _options.HideFromManager,
             Pid = pid,
             Url = Url,
             Token = Token,

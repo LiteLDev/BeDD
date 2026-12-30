@@ -12,6 +12,7 @@ public sealed record GameEndpoint
     public int Protocol { get; init; }
     // "client" (a game) or "server" (a BDS with BeDD-server).
     public string Kind { get; init; } = "client";
+    public bool HideFromManager { get; init; } = false;
     public int Pid { get; init; }
     // ws://127.0.0.1:<port>/v1
     public string Url { get; init; } = "";
