@@ -9,7 +9,7 @@ English | [简体中文](README.zh-CN.md)
 [![Docs](https://img.shields.io/badge/docs-levimc.org%2FBeDD-blue)](https://levimc.org/BeDD/)
 
 Be.D.D. (Bedrock Deep Dive, after the H.D.D. of Zenless Zone Zero) runs end-to-end tests of
-[LeviLamina](https://github.com/LiteLDev/LeviLamina) client mods **in the background**: your script or agent plays
+[LeviLamina](https://github.com/LiteLDev/LeviLamina) client mods **in the background**: your script plays
 Minecraft Bedrock over a local WebSocket while your mouse, keyboard and windows stay yours, several games at once.
 It is a testing toolkit, not a mod for players: `BeDD.exe` (manager window and command line) clones, starts and
 shows the games and puts a client-side LeviLamina module into each one for a run.
@@ -32,6 +32,7 @@ administrator rights, into `%LOCALAPPDATA%\Programs\BeDD`, `BeDD.exe` on `PATH`,
 | | |
 |---|---|
 | `BeDD/BeDD.exe` | the app: manager window and command line |
+| `BeDD/scrcpy-server.jar`, `BeDD/scrcpy-LICENSE.txt` | Android preview server and its license; keep both beside `BeDD.exe` |
 | `BeDD/mod/BeDD/` | the default (`1.26.60`) client module `BeDD.exe` puts into a game for a run |
 | `BeDD/mod/BeDD-server/` | the default (`1.26.60`) module for a Bedrock Dedicated Server (client and server mode) |
 | `BeDD/spec/` | `bedd.asyncapi.yaml`, the WebSocket protocol |
@@ -62,8 +63,8 @@ listens, prints `pid`, `instance`, `url`, `token` and `label` (also in `%LOCALAP
 game keeps running. `--detach` returns as soon as the process starts, with `url` and `token` null (read them from
 that file or `BeDD.exe ps --json` once the game is up).
 
-Drive the game in this order. Game-level answers are exact and cheap, a `ui` view is a few hundred characters, a
-screenshot costs an agent far more tokens and pixel positions break.
+Drive the game in this order. A `ui` view gives exact game data in a few hundred characters. Screenshots are
+larger, and pixel coordinates can change when the layout shifts.
 
 1. **[bedboo](https://github.com/LiteLDev/bedboo)** (`npm i bedboo`), a mineflayer-style bot on the real client:
 
@@ -117,15 +118,19 @@ non-zero with a hint on failure. `BeDD.exe ps` lists running games (`--json`: wi
   worlds opened at once fail with "An error has occurred" (code "Blaze").
 - **Client and server**: `BeDD.exe server init|start|stop s1` runs a Bedrock Dedicated Server with BeDD's server
   module next to the game, whose speed it leads ([modes](https://levimc.org/BeDD/guide/modes)).
-- **Manager window**: `BeDD.exe` without arguments (the first `launch` starts it) is the only place games show up;
-  it never takes the focus. Closing it closes every game in it (it asks first); a game it does not attach within
+- **Manager window**: `BeDD.exe` without arguments (the first `launch` starts it) shows PC games as DWM thumbnails
+  (`DwmRegisterThumbnail`) without taking focus. Closing it closes every game in it (it asks first); a game it does not attach within
   30 s, or loses, closes itself. `BeDD.exe manager open|status|stop`.
 - **Android (VM and physical devices)**: `BeDD.exe android` drives emulators and devices over ADB with the same
   WebSocket protocol: `android devices`, `android attach`, `android vm setup|list|create|config|auth|start|stop|remove`
   (pure-C# SDK, emulator, and Play Store image setup; no Android Studio or Java), `android mod install [--download]`
   (local build or GitHub Releases), and `android launch --avd <name> --version <ver> --json` (checks Google sign-in,
-  syncs the mod, launches LeviLauncher directly, and previews in the manager via DWM thumbnail or GLES 3.0 triple-PBO
-  `BDFR` JPEG stream for `--headless` VMs and physical devices).
+  syncs the mod and launches LeviLauncher directly).
+  - **Preview**: On both emulators and physical devices, `scrcpy-server` v3.3.4 streams H.264 video to BeDD,
+    which decodes it with Windows Media Foundation. The Android mod keeps the `screenshot` RPC for one-shot captures.
+  - **Emulator visibility**: By default, BeDD starts the emulator with `-no-window` and shows it only in Manager.
+    `--headless` also uses `-no-window` and hides the emulator from Manager. Use `--window` to open the emulator's
+    own window for maintenance.
 - **Harness**:
 
   ```

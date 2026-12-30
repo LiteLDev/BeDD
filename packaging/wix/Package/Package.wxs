@@ -45,6 +45,8 @@
     <Component Id="App" Directory="INSTALLFOLDER" Guid="{E02AAC98-F422-4CE0-A6CF-5B4FD9E8E2DD}">
       <RegistryValue Root="HKCU" Key="Software\LiteLDev\BeDD\Components" Name="App" Type="integer" Value="1" KeyPath="yes" />
       <File Id="BeDD.exe" Source="$(StageDir)\BeDD.exe" />
+      <File Id="scrcpy_server.jar" Source="$(StageDir)\scrcpy-server.jar" />
+      <File Id="scrcpy_LICENSE.txt" Source="$(StageDir)\scrcpy-LICENSE.txt" />
       <File Id="COPYING" Source="$(StageDir)\COPYING" />
       <File Id="COPYING.LESSER" Source="$(StageDir)\COPYING.LESSER" />
     </Component>

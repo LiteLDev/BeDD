@@ -1,3 +1,4 @@
+using BeDD.Core;
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -9,7 +10,7 @@ namespace BeDD.Cli;
 // output helpers.
 public sealed class Ctx
 {
-    private static readonly JsonWriterOptions WriterOptions = new() { Indented = true };
+    private static readonly JsonWriterOptions WriterOptions = new() { Indented = false };
 
     private readonly Dictionary<string, List<string>> _flags;
 
@@ -63,15 +64,15 @@ public sealed class Ctx
     public void Notice(string message)
     {
         if (!Quiet && !JsonOutput)
-            Err.WriteLine(message);
+            Err.WriteLine(Diagnostics.Redact(message));
     }
 
-    public void Warn(string message) => Err.WriteLine("warning: " + message);
+    public void Warn(string message) => Err.WriteLine("warning: " + Diagnostics.Redact(message));
 
     public void Verbose(string message)
     {
         if (IsVerbose)
-            Err.WriteLine(message);
+            Err.WriteLine(Diagnostics.Redact(message));
     }
 
     // The result: the JSON document with --json, the identifiers with -q, else what text writes.

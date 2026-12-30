@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-30
+
+### Breaking
+
+- **Retired `op:"stream"` and binary `BDFR` frame streaming** (`687d9f5`): removed `op:"stream"`, GLES 3.0 triple-PBO async readback, and `MiniJpeg` from the Android native mod (`0.2.0`) and Android proxy (`android-bridge-0.2.0`), along with the legacy `PngDecoder` and `WicImageDecoder` decoders in Manager. The Windows-hosted Android proxy rejects `op:"stream"` with `code: "unknown_op"` (even when connected to a legacy Android mod that still supports it). One-shot `op:"screenshot"` (ADB `screencap` or native EGL) and packet `op:"tap"` remain available.
+- **Scoped bulk `BeDD.exe stop --all`** (`efe59a1`, `314a80a`): requires `--label <name>` (case-sensitive) or `--force` for cross-label stops, and skips physical Android devices unless `--include-devices` is passed. `--yes` only skips confirmation.
+- **Windowless-by-default Android emulators** (`ba02fb1`): `android vm start` and `android launch` always start emulators with `-no-window` and no longer accept `--window`. `--headless` also runs with `-no-window`, skips launching Manager, and hides the session from Manager (`HideFromManager`). Use `android vm auth --auto-window` to temporarily restart a windowless VM with a window for interactive Google sign-in and switch back to `-no-window` afterwards.
+
+### Added
+
+- **`scrcpy-server` v3.3.4 H.264 preview** (`687d9f5`): unified Android preview path for both emulators and physical devices using `scrcpy-server` v3.3.4 (Apache-2.0), Windows Media Foundation decoding (`CLSID_CMSH264DecoderMFT`), and NV12-to-BGRA32 conversion wired through `ScrcpyPreviewSession` in Manager. Packages `scrcpy-server.jar` and `scrcpy-LICENSE.txt` beside `BeDD.exe` (build output, staging workflow, WiX installer, and `assertInstalled()` checks in `tests/installer/installer.test.mjs`).
+- **Android `InitWorker` lifecycle helper and self-test** (`efe59a1`): adds cooperative cancellation (`InitWorker.h`) and `--test-init` coverage in `bedd_android_selftest`.
+- **Cross-home Android proxy registry and Manager visibility state** (`efe59a1`, `314a80a`, `ba02fb1`): tracks active proxies across `BEDD_HOME` directories by login session and device serial (`ProxyRegistration.cs`), adds `HideFromManager` discovery metadata, and reports `state` and `previews[]` in `manager status --json`.
+
+### Changed
+
+- Bumped host version to `0.6.0`, Android native mod to `0.2.0` (`android/manifest.json`, `android/BeddRpc.h`), and Android proxy bridge version to `android-bridge-0.2.0`.
+- `android launch`, `android attach`, and `android proxy` now discover the native mod by default unless you pass `--remote-port` or `--auto-discover=false`.
+- Standardized CLI `--json` output via the shared emitter as single-line JSON and masked email addresses in host, Manager, and server diagnostic logs (`efe59a1`).
+- Hardened `ScrcpySession` startup and cleanup (`687d9f5`, updated for `0.6.0`): configurable `15s` default cold-start deadline (`DefaultStartupTimeout`) with `50–250ms` exponential backoff (no 40-attempt cap), shell-exit detection, and `CancellationToken` support; configurable `10s` default pre-first-frame stall deadline (`DefaultFirstFrameTimeout`) in `ScrcpyPreviewSession` guarding handshake-to-first-decoded-frame and disarmed once the first frame arrives so idle screens stay connected; and deterministic cleanup of sockets, shell process, remote JAR, and `adb forward` ports only after verifying unique forward ownership via `AdbClient.IsUniqueForward` (never removing reassigned, duplicate, or unverifiable forwards).
+
+### Fixed
+
+- Fixed Android mod enable ANR by running `gameOps` initialization asynchronously with serialized start/stop and cooperative cancellation (`9a2a1c6`, `efe59a1`).
+- Hardened targeted and bulk `stop` safety against stale registrations and PID reuse (`efe59a1`, `314a80a`).
+- Hardened Android proxy lifecycle, ADB forward ownership tracking (`_ownedForward` verification before removal on reconnect/shutdown), bounded reconnect/shutdown cleanup, and cross-home deduplication by session and serial (`efe59a1`, `314a80a`).
+- Fixed Android `manager input` batch validation and contract (`invalid_arg`, `input_busy`, `batch_too_large`, explicit button/modifier handling, and rotation-aware viewport scaling) (`efe59a1`, `314a80a`).
+- Fixed Manager preview FPS reporting to count painted frame generations (`Game.RecordPaintedFrame` / `SamplePreview`) and reset when idle, disconnected, hidden, or switching preview modes (`314a80a`).
+- Documented `unknown_op` in `spec/bedd.asyncapi.yaml`, distinguishing the Windows bridge (`unknown_op`) from direct Android native RPC (`BeddRpc.cpp`, which falls back to `unsupported`).
+
 ## [0.5.0] - 2026-12-06
 
 ### Added
@@ -218,7 +248,8 @@ The entries below that name PowerShell scripts or pipes describe changes made be
 - `Start-HeadlessGame.ps1` (start an instance without activating it) and `clone-instance.ps1` (cheap clone instances for parallel games).
 - Trace mode: message, API-hook and GameInput statistics, and every input event that reaches the game, marked synthetic or real.
 
-[Unreleased]: https://github.com/LiteLDev/BeDD/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/LiteLDev/BeDD/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/LiteLDev/BeDD/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/LiteLDev/BeDD/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/LiteLDev/BeDD/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/LiteLDev/BeDD/compare/v0.3.0...v0.3.1

@@ -18,6 +18,17 @@ public enum AndroidTargetMode
 
 public sealed record NativeModEndpoint(int Port, string Token, int Pid, string Source, string Runtime);
 
+// Keep the target verbatim: a TCP listener can also point to e.g. a localabstract socket.
+public sealed record AdbForward(string Serial, int LocalPort, string Remote)
+{
+    public int? RemotePort => ParseTcpPort(Remote);
+
+    internal static int? ParseTcpPort(string endpoint) =>
+        endpoint.StartsWith("tcp:", StringComparison.Ordinal) &&
+        int.TryParse(endpoint.AsSpan(4), NumberStyles.None, CultureInfo.InvariantCulture, out int port) &&
+        port is > 0 and <= 65535 ? port : null;
+}
+
 public sealed record AdbDevice(string Serial, string State, string Model, string Product, string Device)
 {
     public bool IsEmulator => Serial.StartsWith("emulator-", StringComparison.OrdinalIgnoreCase);
@@ -35,6 +46,7 @@ public interface IAndroidInputSession : IDisposable
 public interface IAdbClient
 {
     List<AdbDevice> ListDevices();
+    List<AdbForward> ListForwards() => throw new NotSupportedException("ListForwards is not implemented");
     int Forward(string serial, int localPort, int remotePort);
     void RemoveForward(string serial, int localPort);
     (int ExitCode, string Stdout, string Stderr) Shell(string serial, string args, int timeoutMs = 15000);
@@ -225,6 +237,26 @@ public sealed class AdbClient : IAdbClient
         return ParseDevicesOutput(stdout);
     }
 
+    public List<AdbForward> ListForwards()
+    {
+        var (exit, stdout, stderr) = RunText(["forward", "--list"], 10000);
+        if (exit != 0)
+            throw CliError.Failure("ERR_ADB_FORWARD", $"adb forward --list failed (exit {exit}): {stderr.Trim()}");
+        return ParseForwardsOutput(stdout);
+    }
+
+    public static List<AdbForward> ParseForwardsOutput(string output)
+    {
+        var forwards = new List<AdbForward>();
+        foreach (string line in output.Split('\n'))
+        {
+            var parts = line.Split((char[]?)null, 3, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (parts.Length >= 2 && AdbForward.ParseTcpPort(parts[1]) is int local)
+                forwards.Add(new AdbForward(parts[0], local, parts.Length == 3 ? parts[2] : ""));
+        }
+        return forwards;
+    }
+
     public int Forward(string serial, int localPort, int remotePort)
     {
         if (string.IsNullOrWhiteSpace(serial))
@@ -245,6 +277,23 @@ public sealed class AdbClient : IAdbClient
         throw CliError.Failure("ERR_ADB_FORWARD", $"adb forward returned unexpected port output: '{trimmed}'");
     }
 
+    public int ForwardLocalAbstract(string serial, string remoteSocketName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(serial);
+        ArgumentException.ThrowIfNullOrWhiteSpace(remoteSocketName);
+
+        string remote = $"localabstract:{remoteSocketName}";
+        var (exit, stdout, stderr) = RunText(["-s", serial, "forward", "tcp:0", remote], 15000);
+        if (exit != 0)
+            throw CliError.Failure("ERR_ADB_FORWARD",
+                $"adb forward failed for {serial} (tcp:0 -> {remote}, exit {exit}): {stderr.Trim()}");
+
+        string trimmed = stdout.Trim();
+        if (int.TryParse(trimmed, NumberStyles.None, CultureInfo.InvariantCulture, out int port) && port is > 0 and <= 65535)
+            return port;
+        throw CliError.Failure("ERR_ADB_FORWARD", $"adb forward returned unexpected port output: '{trimmed}'");
+    }
+
     public void RemoveForward(string serial, int localPort)
     {
         if (string.IsNullOrWhiteSpace(serial) || localPort <= 0)
@@ -257,6 +306,39 @@ public sealed class AdbClient : IAdbClient
         {
             // Best effort during teardown.
         }
+    }
+
+    internal static bool IsUniqueForward(IEnumerable<AdbForward> forwards, AdbForward owned)
+    {
+        bool found = false;
+        foreach (var entry in forwards)
+        {
+            if (entry.LocalPort != owned.LocalPort)
+                continue;
+            if (found || entry != owned)
+                return false;
+            found = true;
+        }
+        return found;
+    }
+
+    public bool RemoveForwardIfOwned(AdbForward owned)
+    {
+        ArgumentNullException.ThrowIfNull(owned);
+        if (string.IsNullOrWhiteSpace(owned.Serial) || owned.LocalPort <= 0 || string.IsNullOrWhiteSpace(owned.Remote))
+            return false;
+        try
+        {
+            if (!IsUniqueForward(ListForwards(), owned))
+                return false;
+        }
+        catch (Exception)
+        {
+            // Skip removal when current forward ownership cannot be verified.
+            return false;
+        }
+        RemoveForward(owned.Serial, owned.LocalPort);
+        return true;
     }
 
     public (int ExitCode, string Stdout, string Stderr) Shell(string serial, string args, int timeoutMs = 15000)

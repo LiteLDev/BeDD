@@ -838,7 +838,7 @@ public static partial class Servers
             if (line is null)
                 return;
             lock (gate)
-                log.WriteLine(Ansi().Replace(line, ""));
+                log.WriteLine(Diagnostics.Redact(Ansi().Replace(line, "")));
         }
         var psi = new ProcessStartInfo(server.Exe)
         {

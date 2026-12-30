@@ -99,7 +99,8 @@ const bundle = (name, args, expected = 0) => {
 };
 
 function assertInstalled(version) {
-  for (const f of ['BeDD.exe', 'COPYING', 'COPYING.LESSER', 'mod/BeDD/BeDD.dll', 'mod/BeDD/manifest.json',
+  for (const f of ['BeDD.exe', 'COPYING', 'COPYING.LESSER', 'scrcpy-server.jar', 'scrcpy-LICENSE.txt',
+    'mod/BeDD/BeDD.dll', 'mod/BeDD/manifest.json',
     'mod/BeDD-server/BeDD-server.dll', 'mod/BeDD-server/manifest.json', 'spec/bedd.asyncapi.yaml']) {
     assert.ok(fs.existsSync(path.join(INSTALL_DIR, f)), `${f} is installed`);
   }

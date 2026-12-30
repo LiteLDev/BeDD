@@ -32,7 +32,7 @@ internal static class ManagerLog
                 Directory.CreateDirectory(Paths.Logs);
                 System.IO.File.AppendAllText(File,
                     DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture) +
-                    " [" + Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + "] " + message + Environment.NewLine);
+                    " [" + Environment.ProcessId.ToString(CultureInfo.InvariantCulture) + "] " + Diagnostics.Redact(message) + Environment.NewLine);
             }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)

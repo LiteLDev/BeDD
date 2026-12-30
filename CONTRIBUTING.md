@@ -1,6 +1,6 @@
 # Contributing to Be.D.D.
 
-Rules for everyone changing this repository, humans and agents. The protocol, the tap and the internals are
+Rules for everyone changing this repository. The protocol, the tap and the internals are
 documented once, on the docs site: [WebSocket reference](https://levimc.org/BeDD/reference/websocket),
 [Tap](https://levimc.org/BeDD/reference/tap), [UI tree](https://levimc.org/BeDD/reference/ui),
 [How it works](https://levimc.org/BeDD/reference/how-it-works) ([Docs and showcase](#docs-and-showcase): where
@@ -64,10 +64,14 @@ arguments, else runs the command line attached to the parent console. `app/BeDD/
 `Help`, `Ctx` (output), one file per command or small group (including `Android*Commands.cs` for `BeDD.exe android`).
 `app/BeDD/Core/`: shared by commands and window (`Paths`, `Discovery`, `Instances`, the WebSocket client, launching,
 mod install, servers, `BuildInfo`), plus the Android subsystem (`AdbClient`, `AndroidSdkInstaller`, `AndroidVmManager`,
-`AndroidGoogleAuth`, `AndroidModDeploy`, `AndroidProxyServer`, `AndroidEmulatorWindow`).
-`app/BeDD/Gui/`: the manager window (`ManagerApp`, DWM thumbnails, attached over each game's WebSocket; `InputForwarder`
-sends the user's input to the game they control; `WicImageDecoder` decodes JPEG/PNG and parses `BDFR` binary stream
-frames for headless/device Android previews).
+`AndroidGoogleAuth`, `AndroidModDeploy`, `AndroidProxyServer`).
+`app/BeDD/Gui/`: the manager window (`ManagerApp`) attaches over each game's WebSocket. `InputForwarder` sends
+input to the selected game. PC previews use DWM thumbnails (`DwmRegisterThumbnail`). For Android emulators and
+physical devices, `scrcpy-server` v3.3.4 streams H.264 video and Windows Media Foundation decodes it on the host.
+The Android mod retains the `screenshot` RPC for one-shot captures.
+
+Emulators start with `-no-window` by default and appear only in BeDD Manager. `--headless` passes the same
+`-no-window` flag and hides the emulator from Manager. Explicit `--window` opens the emulator window for maintenance.
 
 Android native mod (`android/`): C++20 ARM64 PreLoader mod (`libbedd_android.so` + `manifest.json`), built with CMake
 and the Android NDK (`BeddAndroidMod.cpp`, `BeddRpc.cpp`, `PosixWsServer.cpp`, `GameAnchors.cpp`, `SymbolProbe.cpp`,
@@ -251,7 +255,8 @@ cmake --build build-android --target bedd_android bedd_android_selftest bedd_and
    the tag's version and that CHANGELOG has its section (the release notes), builds both Windows mod targets,
    `BeDD.exe`, and the Android ARM64 `.levipack` (verifying `android/manifest.json` semver independently), and attaches
    `bedd-windows-x64-setup.exe`, `bedd-windows-x64.msi` (per user, `%LOCALAPPDATA%\Programs\BeDD`),
-   `bedd-windows-x64.zip` (all with the layout `BeDD/BeDD.exe`, `BeDD/mod/BeDD/`, `BeDD/mod/BeDD-server/`,
+   `bedd-windows-x64.zip` (all with the layout `BeDD/BeDD.exe`, `BeDD/scrcpy-server.jar`,
+   `BeDD/scrcpy-LICENSE.txt`, `BeDD/mod/BeDD/`, `BeDD/mod/BeDD-server/`,
    `BeDD/spec/`), and `bedd_android-<androidVersion>-arm64-v8a.levipack` + `.sha256` (for
    `BeDD.exe android mod install --download`). Keep the Windows layout: `BeDD.exe` installs the modules from the
    `mod\` folder next to it.

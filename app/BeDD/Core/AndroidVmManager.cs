@@ -46,7 +46,7 @@ public sealed record AndroidVmCreateOptions(
 
 public sealed record AndroidVmStartOptions(
     string Name,
-    bool Headless = false,
+    bool Headless = true,
     int ConsolePort = 0,
     string GpuMode = "host",
     bool WipeData = false,

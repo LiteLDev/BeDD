@@ -20,7 +20,7 @@
 namespace bedd::android {
 
 #ifndef BEDD_ANDROID_MOD_VERSION
-#define BEDD_ANDROID_MOD_VERSION "0.1.0"
+#define BEDD_ANDROID_MOD_VERSION "0.2.0"
 #endif
 
 inline constexpr int              kProtocolVersion = 2;
@@ -74,7 +74,6 @@ struct RpcCallbacks {
         std::shared_ptr<ws::Connection> const&,
         std::function<void()>&
     )>                                                                                                    runTap;
-    std::function<nlohmann::json(nlohmann::json const&, std::shared_ptr<ws::Connection> const&)>          runStream;
     std::function<nlohmann::json()>                                                                       getNetOpsStatus;
     std::function<void(uint64_t connId)>                                                                  onClientClosed;
     std::function<void()>                                                                                 onRelease;

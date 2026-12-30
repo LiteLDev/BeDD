@@ -84,7 +84,7 @@ internal static class DevCommands
         };
         using var watch = new ForegroundWatch(line =>
         {
-            log.WriteLine(line);
+            log.WriteLine(Diagnostics.Redact(line));
             if (line.EndsWith(ForegroundWatch.MinecraftFlag, StringComparison.Ordinal))
                 ctx.Warn(line.Trim());
             else

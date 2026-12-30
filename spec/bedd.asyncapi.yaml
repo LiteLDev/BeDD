@@ -3,7 +3,7 @@ id: 'urn:levimc:bedd:websocket'
 
 info:
   title: Be.D.D. WebSocket API
-  version: 0.5.0
+  version: 0.6.0
   description: |
     The control API of a Minecraft Bedrock game (or a Bedrock Dedicated Server) that runs the BeDD
     LeviLamina mod. Test scripts, agents, bedboo and the BeDD manager all talk to a game this way.
@@ -12,8 +12,8 @@ info:
     message that echoes `id`: `{id, ok:true, ...}` or `{id, ok:false, error, code?, key?}`. One
     connection is served in order, one request at a time; open several connections to run requests
     side by side. The tap (`{op:"tap", action:"subscribe"}`) turns a connection into a binary stream
-    of game packets, and Android hybrid `stream` (`{op:"stream", action:"start"}`) pushes binary
-    `BDFR` preview frames.
+    of game packets. Manager uses a separate scrcpy video connection for Android previews (Android
+    native mod `0.2.0`, bridge `android-bridge-0.2.0`).
 
     The operations are written from the client's point of view: a client `send`s requests and
     receives replies (and tap frames).
@@ -43,6 +43,8 @@ info:
     WebSocket server listens and deletes it at exit; ignore a file whose process is gone:
     `{protocol: 2, kind: "client"|"server", pid, url: "ws://127.0.0.1:<port>/v1", token, instance,
     instanceDir, label, modVersion, startedAt}`. `BeDD.exe ps --json` lists the same endpoints.
+    The Windows-hosted Android proxy publishes `modVersion: "android-bridge-0.2.0"` (matching
+    Android native mod `0.2.0`).
   license:
     name: LGPL-3.0-or-later
     url: https://www.gnu.org/licenses/lgpl-3.0.html
@@ -94,10 +96,9 @@ channels:
     title: /v1
     summary: The one WebSocket of a game.
     description: |
-      Every request, reply, tap frame and preview stream frame goes over this connection (the
-      server's pathname `/v1`). Requests are text messages; replies are text messages that echo the
-      request's `id`; tap frames (`tap` subscribe) and `BDFR` preview frames (`stream` start) are
-      binary messages.
+      Every request, reply and tap frame goes over this connection (the server's pathname `/v1`).
+      Requests and replies are text messages. Replies echo the request's `id`. Tap frames
+      (`tap` subscribe) are binary messages.
     messages:
       pingRequest: { $ref: '#/components/messages/pingRequest' }
       pingReply: { $ref: '#/components/messages/pingReply' }
@@ -149,9 +150,6 @@ channels:
       windowReply: { $ref: '#/components/messages/windowReply' }
       screenshotRequest: { $ref: '#/components/messages/screenshotRequest' }
       screenshotReply: { $ref: '#/components/messages/screenshotReply' }
-      streamRequest: { $ref: '#/components/messages/streamRequest' }
-      streamReply: { $ref: '#/components/messages/streamReply' }
-      streamFrame: { $ref: '#/components/messages/streamFrame' }
       inputDoneReply: { $ref: '#/components/messages/inputDoneReply' }
       serverPingReply: { $ref: '#/components/messages/serverPingReply' }
       serverStateReply: { $ref: '#/components/messages/serverStateReply' }
@@ -516,25 +514,6 @@ operations:
       messages:
         - { $ref: '#/channels/v1/messages/screenshotReply' }
         - { $ref: '#/channels/v1/messages/errorReply' }
-  stream:
-    action: send
-    channel: { $ref: '#/channels/v1' }
-    title: stream
-    summary: Android hybrid live preview frame stream control (start, stop, status).
-    tags: [{ $ref: '#/components/tags/input' }]
-    messages: [{ $ref: '#/channels/v1/messages/streamRequest' }]
-    reply:
-      channel: { $ref: '#/channels/v1' }
-      messages:
-        - { $ref: '#/channels/v1/messages/streamReply' }
-        - { $ref: '#/channels/v1/messages/errorReply' }
-  streamFrames:
-    action: receive
-    channel: { $ref: '#/channels/v1' }
-    title: stream frames
-    summary: Binary `BDFR` image frames pushed on a connection that started `stream`.
-    tags: [{ $ref: '#/components/tags/input' }]
-    messages: [{ $ref: '#/channels/v1/messages/streamFrame' }]
 
   # ---- server build --------------------------------------------------------------------------
   server:
@@ -642,8 +621,11 @@ components:
     ErrorCode:
       type: string
       description: |
-        Why an op failed. Errors without a `code` (an unknown op, a malformed request, a game
-        thread that did not process input in time) carry only `error`.
+        Why an op failed. On the Windows game mod, errors without a `code` (an unknown op, a
+        malformed request, a game thread that did not process input in time) carry only `error`.
+        By contrast, the Windows-hosted Android bridge/proxy (`android-bridge-0.2.0`) returns
+        `unknown_op` for retired or unknown ops, while direct Android native RPC (`BeddRpc.cpp`
+        in `libbedd_android.so` `0.2.0`) falls back to `unsupported`.
         - `disabled`: the op's config key is `false` (the reply names it in `key`), or BeDD is unloading.
         - `not_in_level`: the client is not in a world (no client tick within 20 tick intervals, at least 1 s); on the server build, the server has not started.
         - `refused`: the game refused the request (a packet id outside `sendAllow`, no block targeted for `releaseOn:"blockChange"`, ...).
@@ -662,8 +644,12 @@ components:
         - `stale_ref`: no such ref (its screen closed), or its control is gone or is another control now; `candidates` lists look-alike controls with their refs.
         - `occluded`: the control is hidden, outside the window, or covered at the point an action would hit (`occludedBy`).
         - `not_ready`: no UI to read yet (the game is loading, no scene), or the Ore UI page did not answer in time.
-        - `unsupported`: the target cannot do that (a whole Ore UI page), or this game version's UI could not be read.
+        - `unsupported`: the target cannot do that (a whole Ore UI page), this game version's UI could not be read, Android `keycombination` failed, or direct Android native RPC (`BeddRpc.cpp`) received an unrecognized op (`"unsupported op on android"`).
+        - `invalid_arg`: invalid Android request. For `manager input` the proxy rejects the entire malformed batch before dispatch.
+        - `input_busy`: Android input queue full. Retry the entire batch after a short delay.
+        - `batch_too_large`: split Android `manager input` into ordered batches of at most 512 events.
         - `upstream_unavailable`: the Android hybrid proxy is not currently connected to the in-game native mod WebSocket.
+        - `unknown_op`: returned by the Windows-hosted Android bridge/proxy (`android-bridge-0.2.0`) for retired or unknown operations (such as retired `op:"stream"`, even when connected to a legacy Android mod that still supports it). Direct Android native RPC (`BeddRpc.cpp`) falls back to `unsupported` instead, and the Windows game mod omits `code` for unknown ops.
       enum:
         - disabled
         - not_in_level
@@ -684,7 +670,11 @@ components:
         - occluded
         - not_ready
         - unsupported
+        - invalid_arg
+        - input_busy
+        - batch_too_large
         - upstream_unavailable
+        - unknown_op
     FeatureKey:
       type: string
       description: The config key that turns the op off when `false` (all default to `true`).
@@ -714,7 +704,9 @@ components:
         id: { $ref: '#/components/schemas/Id' }
         ok: { type: boolean, const: false }
         error: { type: string, description: 'Lower-case English for humans; match on `code`, not on this.' }
-        code: { $ref: '#/components/schemas/ErrorCode' }
+        code:
+          allOf: [{ $ref: '#/components/schemas/ErrorCode' }]
+          description: 'Machine-readable error code. The Windows-hosted Android bridge/proxy (`android-bridge-0.2.0`) emits `unknown_op` for retired/unknown ops; direct Android native RPC (`BeddRpc.cpp`) emits `unsupported`; the Windows game mod omits `code` for unknown ops.'
         key: { $ref: '#/components/schemas/FeatureKey' }
       additionalProperties: true
 
@@ -814,7 +806,7 @@ components:
               modes: { $ref: '#/components/schemas/Modes' }
               platform: { type: string, enum: [windows, android], description: 'Target platform (omitted on legacy Windows builds; `android` on Android).' }
               androidMode: { type: string, enum: [vm, device], description: 'Android target mode: `vm` (emulator AVD) or `device` (physical ADB device).' }
-              previewMode: { type: string, enum: [thumbnail, frame], description: 'Manager preview transport: `thumbnail` (DWM window thumbnail) or `frame` (WebSocket `BDFR` / screenshot frames).' }
+              previewMode: { type: string, enum: [thumbnail, frame], description: 'Manager preview: `thumbnail` (DWM window thumbnail on Windows) or `frame` (scrcpy video on Android).' }
               bridgeMode: { type: string, enum: [adb, hybrid], description: 'Android proxy bridge mode: `adb` (ADB-only) or `hybrid` (in-game `libbedd_android.so` attached).' }
               upstreamConnected: { type: boolean, description: 'Android hybrid bridge is currently connected to the in-game native mod WebSocket.' }
               serial: { type: string, description: 'ADB device or emulator serial (e.g. `emulator-5554`).' }
@@ -903,7 +895,7 @@ components:
                   port: { type: integer }
               platform: { type: string, enum: [windows, android], description: 'Target platform (omitted on legacy Windows builds; `android` on Android).' }
               androidMode: { type: string, enum: [vm, device], description: 'Android target mode: `vm` (emulator AVD) or `device` (physical ADB device).' }
-              previewMode: { type: string, enum: [thumbnail, frame], description: 'Manager preview transport: `thumbnail` (DWM window thumbnail) or `frame` (WebSocket `BDFR` / screenshot frames).' }
+              previewMode: { type: string, enum: [thumbnail, frame], description: 'Manager preview: `thumbnail` (DWM window thumbnail on Windows) or `frame` (scrcpy video on Android).' }
               bridgeMode: { type: string, enum: [adb, hybrid], description: 'Android proxy bridge mode: `adb` (ADB-only) or `hybrid` (in-game `libbedd_android.so` attached).' }
               upstreamConnected: { type: boolean, description: 'Android hybrid bridge is currently connected to the in-game native mod WebSocket.' }
               serial: { type: string, description: 'ADB device or emulator serial (e.g. `emulator-5554`).' }
@@ -949,18 +941,31 @@ components:
         `manager:false` the window stays hidden and the game never closes on its own.
 
         Actions:
-        - `attach`: attaches the manager connection (on Android VM, also cloaks the emulator window
-          off screen for DWM thumbnail capture).
+        - `attach`: attaches the manager connection and cloaks the emulator window on Android VMs.
         - `detach`: detaches the manager connection, releases any held pointer/keys, and restores a
           cloaked Android emulator window.
         - `status`: queries current manager attachment, audio, and Android bridge/preview status.
         - `audio` (attached manager connection on Windows): plays the game's sound (`on: true`) or
           silences it (`on: false`, default; also when the manager's connection drops). Android also
           accepts the inverse compatibility flag `muted` (`true` = silent).
-        - `input` (attached manager connection on Windows): the user's keyboard and mouse while they
-          control the game in the manager window, as `events` in order. Nothing waits (no flush, no
-          hold); keys and buttons stay down until their up event, a `release` event, or the
-          connection dropping. Replies `{ok, grabbed, audio}`.
+        - `input`: an ordered `events` array of keyboard and mouse input. On Windows only the
+          attached manager may send it. Windows posts events without waiting, supports all five
+          mouse buttons, and holds keys and buttons until up, `release` or disconnect. Windows
+          replies `{ok, grabbed, audio}`. Ctrl+Left Alt releases control locally in the Manager.
+
+        Android accepts up to 512 events per batch. On `input_busy`, retry the entire batch after
+        a short delay; on `batch_too_large`, split it into smaller batches in order. On `invalid_arg`,
+        correct the malformed event or pointer sequence. None of these errors dispatches any part
+        of the batch. A successful reply counts dispatched events, ignored raw motion and ignored
+        button events. Android usually queues input; Ctrl chords wait for `keycombination`. If that
+        command fails, `unsupported` is returned and other events may already have run. Do not
+        automatically replay that batch.
+
+        Android requires integer `x` and `y` together on `move` and whenever a position is supplied
+        for a button or wheel. A left press needs its own coordinates or a known pointer from a
+        previous move or left-button event. Only one touch may be active: a second left press or
+        an unmatched left release rejects the batch. `release`, detach and attached-manager
+        disconnect clear held keys and modifiers and cancel an active touch.
       tags: [{ $ref: '#/components/tags/system' }]
       payload:
         type: object
@@ -973,30 +978,47 @@ components:
           muted: { type: boolean, description: 'audio: Android compatibility alias, inverse of `on` (`true` silences audio, `false` enables audio).' }
           events:
             type: array
-            description: 'input: the events, in order.'
+            description: 'Required for input, in order. Android only: maximum 512 events.'
             items:
               type: object
               required: [t]
               properties:
                 t:
                   type: string
-                  enum: [key, char, move, raw, button, wheel, release]
+                  enum: [key, char, move, raw, button, wheel, release, down, up, keydown, keyup]
                   description: |
-                    key: `vk` (left/right-specific for Shift, Ctrl, Alt), `down`, optional `repeat`.
-                    char: `c`, a UTF-16 code unit (WM_CHAR). move: `x`, `y` in client pixels.
-                    raw: `dx`, `dy` relative movement. button: `button` left|right|middle|x1|x2,
-                    `down`, optional `x`/`y` client coordinates. wheel: `notches` (positive = away
-                    from the user), optional `x`/`y` client coordinates. release: let go of
-                    everything this connection holds.
+                    - `key`: `vk` (side-specific for Shift, Ctrl, Alt), `down`, optional `repeat`.
+                    - `char`: `c`, one UTF-16 code unit (WM_CHAR).
+                    - `move`: `x` and `y` in client pixels. Android moves an active touch.
+                    - `raw`: `dx`, `dy` relative motion. Android counts it in `ignoredRaw`.
+                    - `button`: `button`, `down`, optional `x`/`y` client coordinates.
+                    - `wheel`: integer `notches` (positive = away from user), optional `x`/`y`.
+                      Android requires nonzero movement; it uses the supplied position, the last
+                      pointer or the display center, in that order.
+                    - `release`: let go of held keys and buttons.
+                    - Android aliases: `down`/`up` imply a button press/release (default left);
+                      `keydown`/`keyup` imply a key press/release. Both pairs imply `down` by type.
                 vk: { type: integer, minimum: 1, maximum: 254 }
-                down: { type: boolean, default: true }
+                down:
+                  type: boolean
+                  description: |
+                    Send explicitly for portability. Windows defaults to true for `key` and
+                    `button`. Android treats an omitted `key.down` as up (false) and requires
+                    an explicit boolean for `button.down`.
                 repeat: { type: boolean, default: false, description: 'key: true for OS auto-repeat keydown events.' }
                 c: { type: integer, minimum: 1, maximum: 65535 }
                 x: { type: integer, description: 'Client-area X coordinate (for `move`, and optionally `button`/`wheel`).' }
                 y: { type: integer, description: 'Client-area Y coordinate (for `move`, and optionally `button`/`wheel`).' }
                 dx: { type: integer }
                 dy: { type: integer }
-                button: { type: string, enum: [left, right, middle, x1, x2] }
+                button:
+                  type: string
+                  enum: [left, right, middle, x1, x2]
+                  description: |
+                    Windows forwards all five. Android maps left to touch DOWN/MOVE/UP, right and
+                    x1 to BACK (4), x2 to FORWARD (125). Navigation fires on press only; releases
+                    are accepted. Middle is unsupported on Android: each edge adds one to
+                    `ignoredButtons` without affecting other events. Unknown names are invalid.
                 notches: { type: integer }
       examples:
         - name: attach
@@ -1024,10 +1046,13 @@ components:
               audioMuted: { type: boolean, description: 'Android: inverse of `audio` (`true` when muted).' }
               muted: { type: boolean, description: 'Android native mod `audio` reply: whether audio is muted.' }
               grabbed: { type: boolean, description: '`input` only: the game holds the mouse.' }
+              dispatched: { type: integer, minimum: 0, description: 'Android input events dispatched or queued in this batch.' }
+              ignoredRaw: { type: integer, minimum: 0, description: 'Android raw motion events ignored in this batch.' }
+              ignoredButtons: { type: integer, minimum: 0, description: 'Android middle-button events ignored in this batch, counting both presses and releases.' }
               platform: { type: string, enum: [windows, android] }
               androidMode: { type: string, enum: [vm, device] }
-              hwnd: { type: integer, description: 'Game or emulator window handle (0 when headless or frame-streamed).' }
-              previewMode: { type: string, enum: [thumbnail, frame] }
+              hwnd: { type: integer, description: 'Game or emulator window handle (0 when unavailable).' }
+              previewMode: { type: string, enum: [thumbnail, frame], description: 'Manager preview: `thumbnail` (DWM window thumbnail on Windows) or `frame` (scrcpy video on Android).' }
               bridgeMode: { type: string, enum: [adb, hybrid] }
               upstreamConnected: { type: boolean }
             additionalProperties: true
@@ -1064,7 +1089,7 @@ components:
       name: symbols
       title: symbols request
       description: |
-        Android hybrid diagnostic op (`libbedd_android.so`). Probes loaded native libraries via
+        Android hybrid diagnostic op (`libbedd_android.so` `0.2.0`). Probes loaded native libraries via
         `dl_iterate_phdr`, inspects `libminecraftpe.so`'s dynamic symbol table (`DT_HASH` /
         `DT_GNU_HASH`), and reports runtime game-hook anchor resolution details.
       tags: [{ $ref: '#/components/tags/system' }]
@@ -2068,78 +2093,6 @@ components:
               bytes: { type: integer, description: 'Encoded image size in bytes.' }
               source: { type: string, enum: [win32, egl, adb], description: 'Capture backend that produced the image (e.g. `egl` or `adb` on Android).' }
               data: { type: string, contentEncoding: base64 }
-    streamRequest:
-      name: stream
-      title: stream request
-      description: |
-        Android hybrid live preview frame stream (`libbedd_android.so` GLES 3.0 triple-PBO async
-        readback). `action: "start"` (alias `subscribe`) subscribes this WebSocket connection to
-        binary `BDFR` image frames; `action: "stop"` (alias `unsubscribe`) ends the subscription;
-        `action: "status"` (default when `action` is omitted) returns current stream status and
-        counters.
-      tags: [{ $ref: '#/components/tags/input' }]
-      payload:
-        type: object
-        required: [op]
-        properties:
-          id: { $ref: '#/components/schemas/Id' }
-          op: { const: stream }
-          action:
-            type: string
-            enum: [start, stop, status]
-            default: status
-            description: 'Stream control action (`start` / `stop` / `status`; `subscribe` and `unsubscribe` are also accepted as aliases).'
-          fps: { type: integer, minimum: 1, maximum: 60, default: 30, description: '`start`: target frames per second.' }
-          maxWidth: { type: integer, minimum: 160, maximum: 1920, default: 640, description: '`start`: maximum encoded frame width in pixels.' }
-          quality: { type: integer, minimum: 20, maximum: 95, default: 75, description: '`start`: JPEG quality (20-95).' }
-          format: { type: string, enum: [jpeg, png], default: jpeg, description: '`start`: encoded frame format (`jpeg` by default).' }
-      examples:
-        - name: start
-          payload: { id: 38, op: stream, action: start, fps: 30, maxWidth: 640, quality: 75, format: jpeg }
-        - name: status
-          payload: { id: 39, op: stream, action: status }
-        - name: stop
-          payload: { id: 40, op: stream, action: stop }
-    streamReply:
-      name: stream
-      title: stream reply
-      tags: [{ $ref: '#/components/tags/input' }]
-      payload:
-        allOf:
-          - $ref: '#/components/schemas/Reply'
-          - type: object
-            properties:
-              streaming: { type: boolean, description: 'Whether frame streaming is active for this connection (`start`/`stop`) or overall (`status`).' }
-              fps: { type: integer }
-              maxWidth: { type: integer }
-              quality: { type: integer }
-              format: { type: string, enum: [jpeg, png] }
-              magic: { type: string, const: BDFR, description: '4-byte binary frame magic prefix.' }
-              subscribers: { type: integer, description: 'Active stream subscribers.' }
-              pboActive: { type: boolean, description: '`status`: GLES 3.0 PBO async readback pipeline is active.' }
-              framesSent: { type: integer, description: '`status`: total `BDFR` frames sent.' }
-            additionalProperties: true
-    streamFrame:
-      name: streamFrame
-      title: stream frame (BDFR)
-      summary: One binary WebSocket message per preview frame.
-      description: |
-        Binary `BDFR` frame wire format (16-byte little-endian header followed immediately by the
-        encoded image payload):
-        - bytes `0..3`: 4-byte ASCII magic `"BDFR"` (`0x42 0x44 0x46 0x52`)
-        - byte `4`: `u8 version` (currently `1`)
-        - byte `5`: `u8 format` (`1` = JPEG, `2` = PNG)
-        - bytes `6..7`: `u16 width` (encoded frame width in pixels, LE)
-        - bytes `8..9`: `u16 height` (encoded frame height in pixels, LE)
-        - bytes `10..11`: `u16 origWidth` (original framebuffer width in pixels, LE)
-        - bytes `12..13`: `u16 origHeight` (original framebuffer height in pixels, LE)
-        - bytes `14..15`: `u16 flags` (reserved bitmask, currently `0`, LE)
-        - bytes `16..`: raw JPEG (`format == 1`) or PNG (`format == 2`) payload bytes
-      contentType: application/octet-stream
-      tags: [{ $ref: '#/components/tags/input' }]
-      payload:
-        type: string
-        format: binary
     inputDoneReply:
       name: inputDone
       title: input op reply
@@ -2221,5 +2174,9 @@ components:
           payload: { id: 6, ok: false, code: not_in_level, error: the client is not in a world }
         - name: stale snapshot
           payload: { id: 21, ok: false, code: stale_snapshot, error: the screens changed since snapshot s17 }
-        - name: unknown op
+        - name: unknown op (Windows game mod)
           payload: { id: 99, ok: false, error: "unknown op 'fly'" }
+        - name: retired or unknown op (Android proxy)
+          payload: { id: 100, ok: false, code: unknown_op, error: "unknown op 'stream'" }
+        - name: unrecognized op (direct Android native RPC)
+          payload: { id: 101, ok: false, code: unsupported, error: unsupported op on android }

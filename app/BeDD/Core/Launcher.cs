@@ -232,6 +232,9 @@ public static class Launcher
     {
         string commandLine = "\"" + exe + "\"" + (string.IsNullOrEmpty(arguments) ? "" : " " + arguments);
         char[] cmd = (commandLine + "\0").ToCharArray();
+        // A detached manager may run in the executable directory, not the caller's cwd.
+        if (env is null && Environment.GetEnvironmentVariable("BEDD_HOME") is { Length: > 0 })
+            env = new Dictionary<string, string> { ["BEDD_HOME"] = Paths.Root };
         char[]? envBlock = env is null ? null : EnvironmentBlock(env);
 
         var flags = PROCESS_CREATION_FLAGS.CREATE_UNICODE_ENVIRONMENT
@@ -345,6 +348,8 @@ public static class Launcher
                 all[k] = v;
         foreach (var (k, v) in env)
             all[k] = v;
+        if (all.TryGetValue("BEDD_HOME", out var home) && !string.IsNullOrWhiteSpace(home))
+            all["BEDD_HOME"] = Path.GetFullPath(home.Trim());
         var sb = new StringBuilder();
         foreach (var (k, v) in all)
             sb.Append(k).Append('=').Append(v).Append('\0');

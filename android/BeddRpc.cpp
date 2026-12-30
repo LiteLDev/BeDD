@@ -282,7 +282,6 @@ ws::Handlers makeRpcHandlers(std::shared_ptr<RuntimeState> state) {
                 "send",
                 "stack",
                 "tap",
-                "stream",
                 "manager",
                 "release",
                 "symbols",
@@ -763,28 +762,6 @@ ws::Handlers makeRpcHandlers(std::shared_ptr<RuntimeState> state) {
             if (afterReply) {
                 afterReply();
             }
-            return;
-        }
-
-        if (op == "stream") {
-            if (!state->callbacks.runStream) {
-                resp["ok"]    = false;
-                resp["code"]  = "unavailable";
-                resp["error"] = "stream callback is not configured";
-                conn->sendText(resp.dump());
-                return;
-            }
-            nlohmann::json result = state->callbacks.runStream(req, conn);
-            if (result.is_object()) {
-                for (auto& [k, v] : result.items()) {
-                    resp[k] = std::move(v);
-                }
-            } else {
-                resp["ok"]    = false;
-                resp["code"]  = "internal_error";
-                resp["error"] = "stream callback returned invalid response";
-            }
-            conn->sendText(resp.dump());
             return;
         }
 

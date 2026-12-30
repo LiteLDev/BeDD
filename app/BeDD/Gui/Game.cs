@@ -20,7 +20,19 @@ internal sealed class Game(GameEndpoint endpoint)
     public int Pid => Endpoint.Pid;
 
     public GameClient? Client;
-    public bool Connected;
+    public event Action<Game>? PreviewEligibilityChanged;
+    public bool Connected
+    {
+        get;
+        set
+        {
+            if (field == value)
+                return;
+            field = value;
+            ResetPreviewSample();
+            PreviewEligibilityChanged?.Invoke(this);
+        }
+    }
     public bool Attached;
     public string AttachNote = "";
     public nint Hwnd;
@@ -37,23 +49,102 @@ internal sealed class Game(GameEndpoint endpoint)
     public bool Grabbed;
     // The user controls this game (the window's keyboard and mouse go to it).
     public bool Controlled;
-    // Android / frame-stream preview state (Track B fallback when Hwnd == 0).
+    // Android previews use the device serial even when the emulator has a window.
     public bool IsAndroid;
+    public string Serial = "";
     public string AndroidMode = "";
     public string PreviewMode = "";
     public string BridgeMode = "";
     public bool UpstreamConnected;
-    public bool TileVisible = true;
+    public bool TileVisible
+    {
+        get;
+        set
+        {
+            if (field == value)
+                return;
+            field = value;
+            ResetPreviewSample();
+            PreviewEligibilityChanged?.Invoke(this);
+        }
+    } = true;
     public byte[]? FrameBgra;
     public byte[]? PaintedFrameBgra;
     public int FrameW;
     public int FrameH;
-    public long FrameSeq;
+    public long FrameSeq; // Generation of the latest decoded frame.
+    public long LastPaintedFrameSeq { get; private set; }
+    public long PaintedFrameCount { get; private set; }
+    public string FrameMode
+    {
+        get;
+        set
+        {
+            if (field != value)
+                ResetPreviewSample();
+            field = value;
+        }
+    } = "none";
+    public string PreviewNote = "waiting for scrcpy";
+    public double? MeasuredFps { get; private set; }
+    private string? _sampleMode;
+    private long _sampleAt;
+    private long _samplePaintedCount;
+
+    public string ActivePreview => !Connected || !TileVisible ? "none" :
+        !IsAndroid && Thumb != 0 ? "thumbnail" : HasFrame && UsesFrameStream ? FrameMode : "none";
+    public string PreviewReason => !Connected ? "disconnected" : !TileVisible ? "hidden" :
+        UsesFrameStream ? PreviewNote : Hwnd != 0 ? "DWM thumbnail unavailable" : "waiting for window";
+    public string PreviewText => ActivePreview switch
+    {
+        "thumbnail" => "DWM",
+        "scrcpy" => MeasuredFps is double fps ? $"scrcpy {fps:0.#} fps" : "scrcpy",
+        _ => "no preview",
+    };
+
+    // Called under the monitor lock with the generation captured when painting began.
+    public void RecordPaintedFrame(long sequence)
+    {
+        if (sequence <= LastPaintedFrameSeq)
+            return;
+        LastPaintedFrameSeq = sequence;
+        PaintedFrameCount++;
+    }
+
+    // A transition can begin and end between samples. Keep the lifetime paint counters intact.
+    private void ResetPreviewSample()
+    {
+        _sampleMode = null;
+        MeasuredFps = null;
+    }
+
+    // Only scrcpy frames pass through the manager's paint path.
+    public JsonObject SamplePreview(long now)
+    {
+        long elapsed = now - _sampleAt;
+        string mode = ActivePreview;
+        if (mode != _sampleMode || elapsed >= 500)
+        {
+            MeasuredFps = mode == _sampleMode && mode == "scrcpy"
+                ? Math.Round(1000.0 * (PaintedFrameCount - _samplePaintedCount) / elapsed, 1)
+                : null;
+            _sampleMode = mode;
+            _sampleAt = now;
+            _samplePaintedCount = PaintedFrameCount;
+        }
+        return new JsonObject
+        {
+            ["pid"] = Pid, ["mode"] = mode,
+            ["fps"] = MeasuredFps,
+            ["reason"] = mode == "none" ? PreviewReason : null,
+        };
+    }
+
     public KillJob? Job;
     public string JobNote = "";
 
     public bool HasFrame => FrameBgra is { Length: > 0 } && FrameW > 0 && FrameH > 0;
-    public bool UsesFrameStream => Hwnd == 0 && (IsAndroid || string.Equals(PreviewMode, "frame", StringComparison.OrdinalIgnoreCase));
+    public bool UsesFrameStream => IsAndroid || (Hwnd == 0 && string.Equals(PreviewMode, "frame", StringComparison.OrdinalIgnoreCase));
 
     // UI thread only
     public nint Thumb;
@@ -78,15 +169,22 @@ internal sealed class Game(GameEndpoint endpoint)
     // Takes the window fields of a ping or state reply (hwnd, client {w,h}) and the input counter.
     public void Apply(JsonObject reply, DateTime now)
     {
+        bool wasFrameStream = UsesFrameStream;
+        bool wasAndroid = IsAndroid;
+        string oldSerial = Serial;
         if (reply["hwnd"] is JsonValue h && h.TryGetValue(out long hwnd))
             Hwnd = (nint)hwnd;
         if (reply["platform"] is JsonValue plat && plat.TryGetValue(out string? p) &&
             string.Equals(p, "android", StringComparison.OrdinalIgnoreCase))
             IsAndroid = true;
+        if (reply["serial"] is JsonValue device && device.TryGetValue(out string? serial) && !string.IsNullOrWhiteSpace(serial))
+            Serial = serial.Trim();
         if (reply["androidMode"] is JsonValue am && am.TryGetValue(out string? mode) && !string.IsNullOrWhiteSpace(mode))
             AndroidMode = mode.Trim();
         if (reply["previewMode"] is JsonValue pm && pm.TryGetValue(out string? pmode) && !string.IsNullOrWhiteSpace(pmode))
             PreviewMode = pmode.Trim();
+        if (wasFrameStream != UsesFrameStream)
+            ResetPreviewSample();
         if (reply["bridgeMode"] is JsonValue bm && bm.TryGetValue(out string? bmode) && !string.IsNullOrWhiteSpace(bmode))
             BridgeMode = bmode.Trim();
         if (reply["upstreamConnected"] is JsonValue uc && uc.TryGetValue(out bool upstreamConnected))
@@ -113,6 +211,8 @@ internal sealed class Game(GameEndpoint endpoint)
                 LastInput = now;
             Synthetic = synthetic;
         }
+        if (wasAndroid != IsAndroid || oldSerial != Serial)
+            PreviewEligibilityChanged?.Invoke(this);
     }
 
     // The status line on the tile's right and the colour of its dot.

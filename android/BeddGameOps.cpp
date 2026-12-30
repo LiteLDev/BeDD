@@ -580,12 +580,13 @@ bool clientInstanceUpdateDetour(void* ci, bool a, bool b) {
 
 } // namespace
 
-bool BeddGameOps::init(GameOpsHookBackend backend) {
+bool BeddGameOps::init(GameOpsHookBackend backend, std::atomic<bool> const* cancelled) {
     std::lock_guard lock(gStateMutex);
     gStopping.store(false, std::memory_order_release);
     gBackend     = backend;
     gInitialized = true;
-    gAnchors       = resolveGameAnchors();
+    gAnchors = resolveGameAnchors(cancelled);
+    if (cancelled && cancelled->load()) return false;
     gDetourAnchors = gAnchors;
     resolveMcDeleteFn();
 

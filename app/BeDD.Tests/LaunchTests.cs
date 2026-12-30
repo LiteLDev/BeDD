@@ -182,10 +182,11 @@ public sealed class LauncherTests : IDisposable
     [Fact]
     public void EnvironmentBlockIsSortedAndOverrides()
     {
-        var block = new string(Launcher.EnvironmentBlock(new Dictionary<string, string> { ["BEDD_LABEL"] = "x y", ["Path"] = "p" }));
+        var block = new string(Launcher.EnvironmentBlock(new Dictionary<string, string> { ["BEDD_LABEL"] = "x y", ["Path"] = "p", ["BEDD_HOME"] = "relative-home" }));
         Assert.EndsWith("\0\0", block);
         var vars = block.TrimEnd('\0').Split('\0');
         Assert.Contains("BEDD_LABEL=x y", vars);
+        Assert.Contains("BEDD_HOME=" + Path.GetFullPath("relative-home"), vars, StringComparer.OrdinalIgnoreCase);
         Assert.EndsWith("=p", Assert.Single(vars, v => v.StartsWith("PATH=", StringComparison.OrdinalIgnoreCase)));
         var names = vars.Select(v => v[..v.IndexOf('=', 1)]).ToList();
         Assert.Equal(names.Order(StringComparer.OrdinalIgnoreCase), names);

@@ -66,10 +66,12 @@ internal static class ManagerApp
                 ManagerLog.Write("the manager needs Windows 10 1703 or later");
                 return 1;
             }
+            ManagerInstance.Publish("starting");
             return RunOwned(previewFps, previewWidth);
         }
         finally
         {
+            ManagerInstance.ClearState();
             single.ReleaseMutex();
         }
     }
@@ -85,8 +87,8 @@ internal static class ManagerApp
         var window = new ManagerWindow(monitor);
         if (!window.Create())
             return 1;
-        double resolvedFps = GameMonitor.ResolvePreviewFps(previewFps);
-        ManagerLog.Write($"manager started (home {Paths.Root}, watching {Paths.Run}, preview {resolvedFps.ToString("0.##", CultureInfo.InvariantCulture)} fps / {monitor.PreviewMaxWidth} px)");
+        ManagerInstance.Publish("running", monitor);
+        ManagerLog.Write($"manager started (home {Paths.Root}, watching {Paths.Run}, scrcpy preview {monitor.StreamFps.ToString("0.##", CultureInfo.InvariantCulture)} fps / {monitor.PreviewMaxWidth} px)");
         var stopWait = ThreadPool.RegisterWaitForSingleObject(stop, (_, _) =>
         {
             ManagerLog.Write("stop event signalled");

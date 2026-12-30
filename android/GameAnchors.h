@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -390,7 +391,7 @@ struct GameAnchors {
     [[nodiscard]] nlohmann::json toSummaryJson() const;
 };
 
-[[nodiscard]] GameAnchors resolveGameAnchors();
+[[nodiscard]] GameAnchors resolveGameAnchors(std::atomic<bool> const* cancelled = nullptr);
 #ifdef BEDD_OFFLINE_ELF_LOADER
 [[nodiscard]] GameAnchors resolveGameAnchorsFromFile(std::string const& elfPath);
 #endif

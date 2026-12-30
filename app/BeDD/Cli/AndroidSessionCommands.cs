@@ -10,22 +10,25 @@ internal static partial class AndroidCommands
 {
     private static void RegisterSessionCommands()
     {
+        var autoDiscover = Flag.Bool("auto-discover", "",
+            "discover the native mod via logcat or bedd_run.json (on by default unless --remote-port or --auto-discover=false is set)");
+
         Registry.Register(new Command
         {
             Path = "android launch",
             Summary = "start/attach an Android VM or physical device target and print its BeDD endpoint",
             Description =
                 "Unified one-shot entry point for both Android VM (emulator) and physical device targets.\n" +
-                "In VM mode, starts or reuses an AVD; optionally syncs the Android BeDD mod and launches\n" +
-                "LeviLauncher or Minecraft, auto-discovers a native Android BeDD mod endpoint for hybrid\n" +
-                "mode, spawns a detached `BeDD.exe android proxy`, and prints its standard GameEndpoint.",
+                "VMs start with -no-window and preview in BeDD Manager via scrcpy H.264. Use android vm auth\n" +
+                "for Google sign-in. Launch optionally syncs the Android BeDD mod and launches\n" +
+                "LeviLauncher or Minecraft. It discovers the native mod by default, starts a detached\n" +
+                "`BeDD.exe android proxy`, and prints its standard GameEndpoint.",
             Flags =
             [
                 Flag.String("mode", "", "<auto|vm|device>", "target mode: auto, vm (emulator), or device (physical)", "auto"),
                 Flag.String("avd", "", "<name>", "AVD name to start or reuse (implies --mode vm)"),
                 Flag.String("serial", "s", "<id>", "explicit ADB device serial"),
-                Flag.Bool("headless", "", "run emulator without a GUI window (-no-window; uses binary JPEG stream in Manager, VM mode)"),
-                Flag.Bool("window", "", "show the emulator GUI window on the desktop on start (VM mode)"),
+                Flag.Bool("headless", "", "skip Manager startup and hide this session from Manager; CLI ps and stop still work"),
                 Flag.Int("port", "", "<int>", "even emulator console port in 5554..5680 (0 = auto, VM mode)", 0),
                 Flag.String("gpu", "", "<mode>", "emulator GPU acceleration mode (VM mode)", "host"),
                 Flag.Int("memory", "", "<int>", "runtime RAM override in MB (1024..32768, 0 = AVD default, VM mode)", 0),
@@ -35,9 +38,9 @@ internal static partial class AndroidCommands
                 Flag.String("version", "", "<ver>", "LeviLauncher Minecraft version directory to launch directly via native shortcut (e.g. 1.26.66.1; implies --app levilauncher)"),
                 Flag.Bool("no-mod-sync", "", "skip automatic Android mod deployment/update before launching LeviLauncher"),
                 Flag.String("mc-version", "", "<ver>", "optional Minecraft version filter for automatic mod sync"),
-                Flag.Bool("auto-auth", "", "if a --headless VM requires Google sign-in, temporarily restart windowed to authenticate then restart --headless"),
-                Flag.Int("auth-timeout", "", "<sec>", "seconds to wait if interactive Google sign-in is triggered", 300),
-                Flag.Bool("auto-discover", "", "auto-discover native BeDD Android mod endpoint via logcat or bedd_run.json"),
+                Flag.Bool("auto-auth", "", "accepted for compatibility; launch only checks sign-in and never opens a sign-in window"),
+                Flag.Int("auth-timeout", "", "<sec>", "accepted for compatibility; use android vm auth --timeout for interactive sign-in", 300),
+                autoDiscover,
                 Flag.Int("discover-timeout", "", "<sec>", "seconds to wait for native mod discovery (default 25 with LeviLauncher, 10 with Minecraft, else 0)"),
                 Flag.Int("remote-port", "", "<port>", "device TCP port of a native Android BeDD WS server (explicit hybrid mode)"),
                 Flag.String("remote-token", "", "<token>", "auth token for the native Android BeDD WS server"),
@@ -45,13 +48,13 @@ internal static partial class AndroidCommands
                 Flag.Bool("stop-vm-on-close", "", "shut down the emulator when the proxy closes or is stopped"),
                 Flag.Bool("stop-app-on-close", "", "force-stop the launched app when the proxy closes or is stopped"),
                 Flag.Bool("auto-setup", "", "download Android platform-tools, emulator, and system image if missing (VM mode)"),
-                Flag.Bool("no-manager", "", "do not start the BeDD manager window automatically"),
+                Flag.Bool("no-manager", "", "skip Manager startup; an already-running Manager can still show this session"),
                 Flag.String("label", "", "<text>", "label recorded in the endpoint (default: BEDD_LABEL, else caller folder)"),
             ],
             Examples =
             [
-                "android launch --mode vm --avd mc-test --app auto --auto-discover --stop-vm-on-close --json",
-                "android launch --mode device --app levilauncher --auto-discover --json",
+                "android launch --mode vm --avd mc-test --app auto --stop-vm-on-close --json",
+                "android launch --mode device --app levilauncher --json",
                 "android launch --serial emulator-5554 --label smoke --json",
             ],
             Run = Launch,
@@ -64,14 +67,14 @@ internal static partial class AndroidCommands
             Description =
                 "Spawns a detached `BeDD.exe android proxy` process for an Android VM or physical device,\n" +
                 "waits up to 15 s for its discovery file (run\\<pid>.json), and prints its WebSocket\n" +
-                "endpoint and token. With --remote-port or --auto-discover, runs in hybrid mode forwarding\n" +
-                "mod ops over `adb forward` while serving ADB-native screenshot, UI, and input ops locally.",
+                "endpoint and token. The proxy discovers the native mod by default and forwards mod ops\n" +
+                "over `adb forward` when connected. Screenshot, UI, and input ops also work via ADB.",
             Flags =
             [
                 Flag.String("serial", "s", "<id>", "ADB device serial (default: the only online matching device)"),
                 Flag.String("mode", "", "<auto|vm|device>", "target mode filter: auto, vm (emulator), or device (physical)", "auto"),
                 Flag.String("avd", "", "<name>", "AVD name recorded in the endpoint instance identifier"),
-                Flag.Bool("auto-discover", "", "auto-discover native BeDD Android mod endpoint via logcat or bedd_run.json"),
+                autoDiscover,
                 Flag.Int("remote-port", "", "<port>", "device TCP port of a native Android BeDD WS server (hybrid mode)"),
                 Flag.String("remote-token", "", "<token>", "auth token for the native Android BeDD WS server"),
                 Flag.Int("render-distance", "", "<chunks>", "initial Minecraft render distance to apply when native mod connects (2..128, 0 = unchanged)", 0),
@@ -82,7 +85,7 @@ internal static partial class AndroidCommands
             Examples =
             [
                 "android attach --json",
-                "android attach --mode device --auto-discover --label smoke --json",
+                "android attach --mode device --auto-discover=false --label smoke --json",
                 "android attach --mode vm --serial emulator-5554 --avd mc-test --stop-vm-on-close --json",
             ],
             Run = Attach,
@@ -93,26 +96,27 @@ internal static partial class AndroidCommands
             Path = "android proxy",
             Summary = "run an Android ADB bridge WebSocket server in the foreground",
             Description =
-                "Hosts a local BeDD v2 WebSocket server on 127.0.0.1 backed by ADB (and optionally an\n" +
-                "Android native BeDD WS server via --remote-port or --auto-discover). Registers\n" +
+                "Hosts a local BeDD v2 WebSocket server on 127.0.0.1 backed by ADB. Discovers the native\n" +
+                "Android BeDD server by default or uses the port supplied via --remote-port. Registers\n" +
                 "run\\<pid>.json and exits cleanly on `close` or Ctrl+C.",
             Flags =
             [
                 Flag.String("serial", "s", "<id>", "ADB device serial (required)"),
                 Flag.String("mode", "", "<auto|vm|device>", "target mode: auto, vm (emulator), or device (physical)", "auto"),
                 Flag.String("avd", "", "<name>", "AVD name recorded in the endpoint instance identifier"),
-                Flag.Bool("auto-discover", "", "auto-discover native BeDD Android mod endpoint via logcat or bedd_run.json"),
+                autoDiscover,
                 Flag.Int("remote-port", "", "<port>", "device TCP port of a native Android BeDD WS server (hybrid mode)"),
                 Flag.String("remote-token", "", "<token>", "auth token for the native Android BeDD WS server"),
                 Flag.Int("render-distance", "", "<chunks>", "initial Minecraft render distance to apply when native mod connects (2..128, 0 = unchanged)", 0),
                 Flag.Bool("stop-vm-on-close", "", "shut down the emulator when the proxy closes"),
                 Flag.String("stop-app-on-close", "", "<pkg>", "Android package name to force-stop when the proxy closes"),
                 Flag.String("label", "", "<text>", "label recorded in the endpoint"),
+                Flag.Bool("hide-from-manager", "", "hide this endpoint from Manager while keeping CLI discovery"),
             ],
             Examples =
             [
                 "android proxy --serial emulator-5554 --mode vm --avd mc-test",
-                "android proxy --serial R5CR123456A --mode device --auto-discover",
+                "android proxy --serial R5CR123456A --mode device --auto-discover=false",
             ],
             Run = Proxy,
         });
@@ -123,7 +127,7 @@ internal static partial class AndroidCommands
         var mode = ParseTargetMode(ctx.String("mode"));
         string avdName = ctx.String("avd")?.Trim() ?? "";
         string serial = ctx.String("serial")?.Trim() ?? "";
-        var (headless, showWindow) = ResolveHeadless(ctx);
+        var (headless, showWindow) = ResolveHeadless();
         int port = ctx.Int("port") ?? 0;
         if (port < 0)
             throw CliError.Usage("--port must be 0 (auto) or an even port in 5554..5680");
@@ -145,20 +149,16 @@ internal static partial class AndroidCommands
         if (hasVersionFlag && appChoice == "none")
             appChoice = "levilauncher";
 
-        bool autoAuth = ctx.Bool("auto-auth");
         int authTimeout = ctx.Int("auth-timeout") ?? 300;
         if (authTimeout <= 0)
             throw CliError.Usage("--auth-timeout must be a positive number of seconds");
-        bool noManager = ctx.Bool("no-manager");
+        var (hideFromManager, noManager) = ResolveManagerMode(ctx);
 
-        bool autoDiscover = ctx.Has("auto-discover") ? ctx.Bool("auto-discover") : hasVersionFlag;
         int? explicitDiscoverTimeout = ctx.Has("discover-timeout") ? ctx.Int("discover-timeout") : null;
         if (explicitDiscoverTimeout is < 0)
             throw CliError.Usage("--discover-timeout must be 0 or greater");
 
-        int? remotePort = ctx.Int("remote-port");
-        if (remotePort is <= 0)
-            throw CliError.Usage("--remote-port must be a positive port number");
+        var (remotePort, autoDiscover) = ResolveDiscovery(ctx);
         string? remoteToken = ctx.String("remote-token");
         int? renderDistance = ParseRenderDistance(ctx);
         bool stopVmOnClose = ctx.Bool("stop-vm-on-close");
@@ -245,15 +245,7 @@ internal static partial class AndroidCommands
         }
 
         if (effectiveMode == "vm")
-        {
-            var authStatus = AndroidGoogleAuth.CheckStatus(adb, serial);
-            if (AndroidGoogleAuth.ShouldGateLaunch(authStatus))
-            {
-                ctx.Notice("Google account not signed in on VM; starting interactive sign-in flow");
-                (serial, avdName, _) = EnsureVmGoogleAuthenticated(
-                    ctx, adb, vm, serial, avdName, authTimeout, autoAuth, port, gpu, proxy, memory, cores);
-            }
-        }
+            CheckVmForLaunch(adb, serial, avdName);
 
         string? launchedPkg = null;
         if (appChoice != "none")
@@ -316,6 +308,7 @@ internal static partial class AndroidCommands
             stopVmOnClose: stopVmOnClose && effectiveMode == "vm",
             stopAppOnClose: stopAppOnClose ? launchedPkg : null,
             label: label,
+            hideFromManager: hideFromManager,
             renderDistance: renderDistance);
 
         if (!noManager && OperatingSystem.IsWindows())
@@ -324,19 +317,32 @@ internal static partial class AndroidCommands
         return SpawnDetachedProxyAndRender(ctx, serial, childArgs);
     }
 
+    internal static (bool HideFromManager, bool NoManager) ResolveManagerMode(Ctx ctx)
+    {
+        bool hideFromManager = ctx.Bool("headless");
+        bool noManager = ctx.Bool("no-manager") || hideFromManager;
+        return (hideFromManager, noManager);
+    }
+
+    internal static (int? RemotePort, bool AutoDiscover) ResolveDiscovery(Ctx ctx)
+    {
+        int? remotePort = ctx.Int("remote-port");
+        if (remotePort is <= 0)
+            throw CliError.Usage("--remote-port must be a positive port number");
+        bool autoDiscover = ctx.Has("auto-discover") ? ctx.Bool("auto-discover") : !remotePort.HasValue;
+        return (remotePort, autoDiscover);
+    }
+
     private static int Attach(Ctx ctx)
     {
         var mode = ParseTargetMode(ctx.String("mode"));
         string? serial = ctx.String("serial");
         string avdName = ctx.String("avd")?.Trim() ?? "";
-        bool autoDiscover = ctx.Bool("auto-discover");
-        int? remotePort = ctx.Int("remote-port");
+        var (remotePort, autoDiscover) = ResolveDiscovery(ctx);
         string? remoteToken = ctx.String("remote-token");
         int? renderDistance = ParseRenderDistance(ctx);
         bool stopVmOnClose = ctx.Bool("stop-vm-on-close");
         string? stopAppOnClose = ctx.String("stop-app-on-close")?.Trim();
-        if (remotePort is <= 0)
-            throw CliError.Usage("--remote-port must be a positive port number");
 
         var adb = new AdbClient();
         var target = ResolveOnlineDevice(adb, serial, mode);
@@ -372,13 +378,10 @@ internal static partial class AndroidCommands
         var mode = ParseTargetMode(ctx.String("mode"));
         ValidateSerialMatchesMode(serial, mode);
 
-        int? remotePort = ctx.Int("remote-port");
-        if (remotePort is <= 0)
-            throw CliError.Usage("--remote-port must be a positive port number");
+        var (remotePort, autoDiscover) = ResolveDiscovery(ctx);
         string? remoteToken = ctx.String("remote-token");
         int? renderDistance = ParseRenderDistance(ctx);
         string avdName = ctx.String("avd")?.Trim() ?? "";
-        bool autoDiscover = ctx.Bool("auto-discover");
         bool stopVmOnClose = ctx.Bool("stop-vm-on-close");
         string? stopAppOnClose = ctx.String("stop-app-on-close")?.Trim();
         string label = ctx.String("label") ?? "";
@@ -411,12 +414,13 @@ internal static partial class AndroidCommands
         AppDomain.CurrentDomain.ProcessExit += exitHandler;
         try
         {
-            if (!string.IsNullOrWhiteSpace(serial))
-                StopExistingProxiesForSerial(serial, msg => ctx.Notice(msg), excludePid: Environment.ProcessId);
-
             RunProxyAsync(new AndroidProxyOptions
             {
                 Serial = serial,
+                RunDir = Paths.Run,
+                ReplaceExisting = true,
+                IdleTimeout = Environment.GetEnvironmentVariable("BEDD_DETACHED_PROXY") == "1"
+                    ? TimeSpan.FromMinutes(15) : null,
                 TargetMode = targetMode,
                 AvdName = avdName,
                 AutoDiscover = autoDiscover,
@@ -425,6 +429,7 @@ internal static partial class AndroidCommands
                 StopVmOnClose = stopVmOnClose,
                 StopAppOnClose = string.IsNullOrEmpty(stopAppOnClose) ? null : stopAppOnClose,
                 Label = label,
+                HideFromManager = ctx.Bool("hide-from-manager"),
                 Log = ctx.Verbose,
                 InitialRenderDistance = renderDistance,
             }, cts.Token).GetAwaiter().GetResult();
@@ -447,7 +452,7 @@ internal static partial class AndroidCommands
         return rd;
     }
 
-    private static List<string> BuildProxyChildArgs(
+    internal static List<string> BuildProxyChildArgs(
         string serial,
         string mode,
         string avdName,
@@ -457,15 +462,17 @@ internal static partial class AndroidCommands
         bool stopVmOnClose,
         string? stopAppOnClose,
         string label,
-        int? renderDistance = null)
+        int? renderDistance = null,
+        bool hideFromManager = false)
     {
         var childArgs = new List<string> { "android", "proxy", "--serial", serial };
+        if (hideFromManager)
+            childArgs.Add("--hide-from-manager");
         if (!string.IsNullOrWhiteSpace(mode))
             childArgs.AddRange(["--mode", mode]);
         if (!string.IsNullOrWhiteSpace(avdName))
             childArgs.AddRange(["--avd", avdName]);
-        if (autoDiscover)
-            childArgs.Add("--auto-discover");
+        childArgs.Add(autoDiscover ? "--auto-discover" : "--auto-discover=false");
         if (remotePort is int rp)
             childArgs.AddRange(["--remote-port", rp.ToString(CultureInfo.InvariantCulture)]);
         if (!string.IsNullOrEmpty(remoteToken))
@@ -503,67 +510,14 @@ internal static partial class AndroidCommands
             && rest[(at + 1)..].Equals(serial.AsSpan(), StringComparison.OrdinalIgnoreCase);
     }
 
-    internal static int StopExistingProxiesForSerial(
-        string serial,
-        Action<string>? notice = null,
-        string? runDir = null,
-        int? excludePid = null)
-    {
-        if (string.IsNullOrWhiteSpace(serial))
-            return 0;
-
-        int stopped = 0;
-        foreach (var ep in Discovery.List(prune: true, runDir: runDir))
-        {
-            if (ep.Pid == excludePid || !IsAndroidProxyForSerial(ep.Instance, serial))
-                continue;
-
-            try
-            {
-                using var client = GameClient.ConnectAsync(ep, TimeSpan.FromSeconds(1.5)).GetAwaiter().GetResult();
-                client.CallAsync(new JsonObject
-                {
-                    ["op"] = "close",
-                    ["proxyOnly"] = true,
-                }, TimeSpan.FromSeconds(1.5)).GetAwaiter().GetResult();
-                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(1.5);
-                while (DateTime.UtcNow < deadline && Discovery.IsAlive(ep.Pid))
-                    Thread.Sleep(50);
-            }
-            catch (Exception ex) when (ex is GameClientException or OperationCanceledException or IOException)
-            {
-            }
-
-            if (Discovery.IsAlive(ep.Pid))
-                Launcher.Kill(ep.Pid, TimeSpan.FromSeconds(3), runDir);
-
-            if (!string.IsNullOrEmpty(ep.File) && !Discovery.IsAlive(ep.Pid))
-            {
-                try
-                {
-                    File.Delete(ep.File);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                }
-            }
-
-            notice?.Invoke($"replaced existing Android proxy for {serial} (pid {ep.Pid})");
-            stopped++;
-        }
-
-        return stopped;
-    }
-
     private static int SpawnDetachedProxyAndRender(Ctx ctx, string serial, List<string> childArgs)
     {
-        StopExistingProxiesForSerial(serial, msg => ctx.Notice(msg));
-
         string self = Environment.ProcessPath ?? throw CliError.Failure("ERR_ATTACH", "cannot tell where BeDD.exe is");
         var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (Environment.GetEnvironmentVariable("BEDD_HOME") is { Length: > 0 } beddHome)
             env["BEDD_HOME"] = beddHome;
 
+        env["BEDD_DETACHED_PROXY"] = "1";
         string argString = string.Join(' ', childArgs.Select(QuoteArg));
         string workDir = Path.GetDirectoryName(self) ?? Environment.CurrentDirectory;
         var (childPid, process) = Launcher.Start(self, argString, workDir, env, [], detached: true);
@@ -576,7 +530,8 @@ internal static partial class AndroidCommands
             GameEndpoint? found = null;
             while (true)
             {
-                if (Discovery.Read(runFile) is { } read && read.Pid == childPid)
+                if (Discovery.Read(runFile) is { } read && read.Pid == childPid &&
+                    IsAndroidProxyForSerial(read.Instance, serial) && Discovery.MatchesProcess(read))
                 {
                     found = read;
                     break;
@@ -611,6 +566,7 @@ internal static partial class AndroidCommands
     private static NativeModEndpoint? WaitForNativeEndpoint(IAdbClient adb, string serial, int timeoutSeconds)
     {
         var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(Math.Max(0, timeoutSeconds));
+        int delay = 500;
         while (true)
         {
             try
@@ -624,7 +580,8 @@ internal static partial class AndroidCommands
             }
             if (DateTime.UtcNow >= deadline)
                 return null;
-            Thread.Sleep(500);
+            Thread.Sleep(Math.Clamp((int)(deadline - DateTime.UtcNow).TotalMilliseconds, 0, delay));
+            delay = Math.Min(4000, delay * 2);
         }
     }
 
