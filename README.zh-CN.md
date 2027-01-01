@@ -37,17 +37,12 @@ Be.D.D.（Bedrock Deep Dive，得名自《绝区零》的 H.D.D.）让 [LeviLami
 Android 端另行发布 `bedd_android-<version>-arm64-v8a.levipack`（附 `.sha256` 校验文件），即 Android
 LeviLauncher 的原生 ARM64 PreLoader 模块，可通过 `BeDD.exe android mod install --download` 自动下载。
 
-支持 Minecraft 基岩版 **1.26.10**–**1.26.60**（GDK），装成
-[LeviLauncher](https://github.com/LiteLDev/LeviLauncher) **1.1 或更新版本**的实例。预编译 Windows 发行版内置默认
+Windows 版 BeDD 支持从 [LeviLauncher](https://github.com/LiteLDev/LeviLauncher)（LL，1.1 或更新版本）或兼容 BeDD v2 的 [CopperGolemLauncher](https://github.com/copper-lamp/CopperGolemLauncher)（CGL）选择 GDK 基座。BeDD 在自己的克隆中运行游戏，不改写基座。需要让不同 Xbox 账号同时进入游戏做调试时，选 CGL。
+
+BeDD 支持基岩版 **1.26.10**–**1.26.60**（GDK）。 预编译 Windows 发行版内置默认
 **1.26.60**（LeviLamina **26.60.x**）模块；**1.26.10**–**1.26.51** 可从源码构建
 （`xmake f -y --mc_version=26.40 && xmake -y`）到 `mod/versions/<game>/` 或 `bin/versions/<game>/`，并通过
 `--mc-version <ver>` 指定。不是 lip 包，不在 LeviMC 模组上架；只有测试机需要它。
-
-`BeDD.exe` 只读取你的 LeviLauncher 实例（`LeviLauncher.exe instance list --json`；LeviLauncher 在别处时设
-`BEDD_LEVILAUNCHER`），从不往里写。每个游戏（包括 1 号槽位）都在克隆
-`%LOCALAPPDATA%\BeDD\instances\<gameVersion>-<slot>` 里运行：游戏文件是硬链接（跨卷时复制），有自己的 `mods\`、日志、
-存档和设置，实例变了会刷新。Be.D.D. 的数据都在 `%LOCALAPPDATA%\BeDD` 下（`BEDD_HOME` 可移动）。
-`BeDD.exe instance list [--bases [--all]] | clone --slot N | remove <name>`。
 
 ## 快速上手
 
@@ -58,6 +53,22 @@ BeDD.exe launch --slot 2 --json
 在管理窗口里无头启动 2 号槽位的游戏，不抢焦点；等 WebSocket 开始监听，输出 `pid`、`instance`、`url`、`token` 和 `label`
 （也写在 `%LOCALAPPDATA%\BeDD\run\<pid>.json`）后退出；游戏继续运行。`--detach` 在进程一启动就返回，`url` 和 `token` 为 null
 （游戏起来后从该文件或 `BeDD.exe ps --json` 读取）。
+
+上面的简写使用 LL，这也是官网入门教程里的启动器。若用 CGL，在配套 Windows x64 联调包中打开 PowerShell，准备与基座同版本的 LeviLamina 运行库和 BeDD 模组。在 CGL 里登录两个测试账号后运行：
+
+```powershell
+. .\Use-BeDD.ps1 -Authorize
+& $BeDD instance list --bases --source cgl --all
+& $BeDD account list --source cgl --json
+$base = "基座 ID"
+$first = "账号 A 的别名"
+$second = "账号 B 的别名"
+& $BeDD launch --source cgl --base $base --account $first --slot 1 --label player-a --timeout 4m
+& $BeDD launch --source cgl --base $base --account $second --slot 2 --label player-b --timeout 4m
+& $BeDD ps --all
+```
+
+把 `$base` 换成 `usable: true` 的基座 ID，两个账号变量填账号列表返回的 `id`（别名，不是玩家名）。在 Manager 里用标签找到两个窗口，分别核对游戏内玩家名。两次启动不会切换 CGL 的默认账号。账号显示需要重登时，先回 CGL 补登录。用完可按 PID 停止对应实例，再运行 `. .\Use-BeDD.ps1 -Revoke` 撤销授权。
 
 按这个顺序驱动游戏。一个 `ui` 视图只需几百个字符就能给出准确的游戏数据。截图更大，而且界面布局一变，原来的像素坐标就可能失效。
 

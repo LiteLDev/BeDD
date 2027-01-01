@@ -17,16 +17,17 @@ internal static class LaunchCommands
         Description =
             "Starts Minecraft.Windows.exe of a BeDD instance without taking the foreground and waits until\n" +
             "the mod's WebSocket server listens; prints its address and token. The instance is cloned from\n" +
-            "its LeviLauncher instance first when needed (by name, or the clone for --slot), and gets the\n" +
+            "its launcher instance first when needed (by name, or the clone for --slot), and gets the\n" +
             "BeDD mod that comes with this BeDD.exe: installed when missing, updated (config kept) when it\n" +
             "differs. The game shows up in the manager window (started unless it runs) and holds the\n" +
             "signaling lock for its whole life: shared, or with --exclusive-signaling the PC to itself\n" +
             "(for runs that join online).",
         Flags =
         [
+            .. CglCommands.Flags,
             Flag.Int("slot", "", "<n>", "the clone of the base instance for this slot when no instance is named", 1),
             Flag.String("mc-version", "", "<ver>", "Minecraft version line to launch (e.g. 1.26.40 or 26.40)"),
-            Flag.String("base", "", "<name>", "the LeviLauncher base instance to clone when no instance is named"),
+            Flag.String("base", "", "<name>", "base instance name or CGL ID when no clone is named"),
             Flag.String("dir", "", "<folder>", "start the instance in this folder instead (any folder with Minecraft.Windows.exe)"),
             Flag.String("label", "", "<text>", "the game's name in the manager window (default: BEDD_LABEL, else the calling repository)"),
             Flag.Bool("exclusive-signaling", "", "have the PC to itself: wait for every other game to close, keep new ones waiting"),
@@ -58,6 +59,10 @@ internal static class LaunchCommands
 
         IGameRuntime runtime = WindowsGdkRuntime.Shared;
         string dir, instance;
+        var existing = name == null ? null : InstanceStore.Resolve(name);
+        if (dirFlag != null) existing = InstanceStore.Inspect(Path.GetFullPath(dirFlag));
+        var cgl = CglCommands.Open(ctx, existing);
+        CglStarter? starter = null;
         if (dirFlag is not null)
         {
             if (name is not null)
@@ -67,11 +72,18 @@ internal static class LaunchCommands
             dir = Path.GetFullPath(dirFlag);
             if (!Directory.Exists(dir))
                 throw CliError.NotFound("ERR_INSTANCE_NOT_FOUND", $"no folder {dir}");
+            if (cgl != null)
+            {
+                if (existing?.Cgl == null || !Launcher.SamePath(dir, Path.Combine(Paths.Instances, existing.Name)))
+                    throw CliError.Usage("CGL --dir requires a registered BeDD clone");
+                starter = new CglStarter(cgl, existing.Cgl, ctx.String("account"));
+            }
+            else if (File.Exists(Path.Combine(dir,".copper-instance-source-id"))) throw CglClient.Error("source_read_only");
             instance = Path.GetFileName(dir.TrimEnd('\\', '/'));
         }
         else
         {
-            InstanceInfo info = runtime.EnsureInstance(new CloneOptions
+            var options = new CloneOptions
             {
                 Name = name,
                 Slot = slot,
@@ -79,7 +91,11 @@ internal static class LaunchCommands
                 GameVersion = ctx.String("mc-version"),
                 Progress = ctx.Notice,
                 Warn = ctx.Warn,
-            });
+            };
+            if (cgl != null && name != null && existing?.Cgl == null) throw CglClient.Error("clone_mismatch");
+            InstanceInfo info = cgl == null ? runtime.EnsureInstance(options)
+                : new CglClones(cgl, ctx.String("runtime")).Ensure(options, ctx.String("account"), existing).Item1;
+            if (cgl != null) starter = new CglStarter(cgl, info.Cgl!, ctx.String("account") ?? (existing == null ? "default" : null));
             if (!ctx.Bool("keep-mod"))
             {
                 var mod = runtime.EnsureMod(info, ctx.Warn);
@@ -114,6 +130,7 @@ internal static class LaunchCommands
 
         var result = runtime.Launch(new LaunchOptions
         {
+            Cgl = starter,
             Dir = dir,
             Instance = instance,
             Label = label,
@@ -134,6 +151,7 @@ internal static class LaunchCommands
             ["token"] = ep?.Token,
             ["label"] = result.Label,
         };
+        if (starter != null) json["cgl"] = starter.Result;
         return ctx.Render(json, [result.Pid.ToString(System.Globalization.CultureInfo.InvariantCulture)], w =>
         {
             w.WriteLine($"pid       {result.Pid}");

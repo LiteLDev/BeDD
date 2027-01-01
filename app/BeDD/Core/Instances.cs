@@ -10,6 +10,7 @@ namespace BeDD.Core;
 // <base gameVersion>-<slot>. Slot 1 is a clone too: BeDD never runs games in the user's LeviLauncher instance.
 public sealed record InstanceInfo
 {
+    internal CloneRecord? Cgl { get; init; }
     // Folder name under Paths.Instances, e.g. "1.26.60.05-2".
     public required string Name { get; init; }
     public required string Dir { get; init; }
@@ -36,8 +37,10 @@ public sealed record InstanceInfo
     // The game data (LeviLauncher's "data" kind): worlds, settings, accounts of this instance only.
     public string DataDir => Path.Combine(Dir, "Minecraft Bedrock");
 
-    public JsonObject ToJson() => new()
+    public JsonObject ToJson()
     {
+        var value = new JsonObject
+        {
         ["name"] = Name,
         ["slot"] = Slot,
         ["dir"] = Dir,
@@ -49,12 +52,21 @@ public sealed record InstanceInfo
         ["createdAt"] = CreatedAt?.ToString("o", System.Globalization.CultureInfo.InvariantCulture),
         ["ready"] = Problems.Count == 0,
         ["problems"] = new JsonArray(Problems.Select(p => (JsonNode?)p).ToArray()),
-    };
+        };
+        if (Cgl != null) { value["source"]="cgl"; value["sourceId"]=Cgl.SourceId; }
+        return value;
+    }
 }
 
 // .bedd\clone.json in a clone.
 public sealed record CloneRecord
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Source { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? SourceId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ProfileKey { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? IdentityKey { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? SourceRevision { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? RuntimeDigest { get; init; }
     public string Base { get; init; } = "";
     public string BaseDir { get; init; } = "";
     public string BaseGameVersion { get; init; } = "";
@@ -186,6 +198,7 @@ public static partial class InstanceStore
         var result = new List<InstanceInfo>();
         foreach (var dir in Directory.EnumerateDirectories(root))
         {
+            if (FileLinks.IsLink(new DirectoryInfo(dir))) continue;
             var i = Inspect(dir);
             if (i is not null)
                 result.Add(i);
@@ -221,7 +234,7 @@ public static partial class InstanceStore
         var wanted = string.IsNullOrWhiteSpace(baseName) ? Environment.GetEnvironmentVariable("BEDD_INSTANCE") : baseName;
         var pick = Directory.EnumerateDirectories(root)
             .Select(d => (Dir: d, Rec: Cloner.ReadRecord(d)))
-            .Where(x => x.Rec is not null && x.Rec.Slot == slot && BaseSelection.MatchesGame(x.Rec.BaseGameVersion, target?.GameVersion))
+            .Where(x => x.Rec is { Source: null } && x.Rec.Slot == slot && BaseSelection.MatchesGame(x.Rec.BaseGameVersion, target?.GameVersion))
             .Where(x => string.IsNullOrWhiteSpace(wanted) || string.Equals(x.Rec!.Base, wanted.Trim(), StringComparison.OrdinalIgnoreCase))
             .OrderByDescending(x => target is null && string.IsNullOrWhiteSpace(wanted) && BuildInfo.DefaultTarget.MatchesGame(x.Rec!.BaseGameVersion))
             .ThenByDescending(x => x.Rec!.CreatedAt)
@@ -252,12 +265,19 @@ public static partial class InstanceStore
         var rec = Cloner.ReadRecord(dir);
         if (rec is null)
             return null;
+        if (rec.Source is not (null or "cgl")) return null;
+        if (rec.Source == "cgl" && (!string.Equals(Path.GetFileName(Path.TrimEndingDirectorySeparator(dir)), CglClones.Name(rec), StringComparison.OrdinalIgnoreCase)
+            || FileLinks.IsLink(new DirectoryInfo(dir)))) return null;
         var problems = new List<string>();
         if (!File.Exists(Path.Combine(dir, "Minecraft.Windows.exe")))
             problems.Add("missing");
         if (!File.Exists(Path.Combine(rec.BaseDir, "Minecraft.Windows.exe")))
         {
             problems.Add("base-missing");
+        }
+        else if (rec.Source == "cgl")
+        {
+            if (!File.Exists(Path.Combine(dir,CglClones.Preloader))) problems.Add("runtime_required");
         }
         else
         {
@@ -278,6 +298,7 @@ public static partial class InstanceStore
         {
             Name = Path.GetFileName(Path.TrimEndingDirectorySeparator(dir)),
             Dir = Path.GetFullPath(dir),
+            Cgl = rec.Source == "cgl" ? rec : null,
             Base = rec.Base,
             BaseDir = rec.BaseDir,
             Slot = rec.Slot,
@@ -295,6 +316,8 @@ public static partial class InstanceStore
 
     public static InstanceInfo EnsureClone(CloneOptions o)
     {
+        if (o.Name != null && Resolve(o.Root ?? Paths.Instances, o.Name, o.Slot)?.Cgl != null)
+            throw CglClient.Error("source_required");
         if (o.Slot < 1)
             throw CliError.Usage($"slot {o.Slot} is not a slot (1 or more)");
         var target = BuildInfo.ResolveTarget(o.GameVersion);
@@ -431,6 +454,7 @@ public static partial class InstanceStore
     public static (InstanceInfo Instance, CloneDiff Changed) Refresh(InstanceInfo i, Action<string>? progress = null, Action<string>? warn = null,
         Func<string, string, int>? hardLink = null)
     {
+        if (i.Cgl != null) return new CglClones(new CglClient()).Ensure(new CloneOptions { Progress=progress, Warn=warn },null,i);
         using var _ = SetupLock.Acquire(waiting: progress);
         var cloner = new Cloner { Progress = progress, Warn = warn, HardLink = hardLink ?? FileLinks.TryHardLink };
         return RefreshCore(Inspect(i.Dir) ?? i, cloner, progress, warn, throwIfRunning: true);
@@ -439,8 +463,10 @@ public static partial class InstanceStore
     // Deletes a clone: its own files, and the junctions and hard links without touching the base.
     public static void Remove(InstanceInfo i)
     {
+        using var launching = i.Cgl == null ? null : Launcher.LaunchLock(i.Dir,i.Name);
         using var _ = SetupLock.Acquire();
         ThrowIfRunning(i.Name, i.Dir);
+        if (i.Cgl != null) CglClones.ReconcilePrevious(i.Dir, i.Cgl);
         FileLinks.DeleteTree(i.Dir, last: Cloner.MetaDir);
     }
 

@@ -32,6 +32,7 @@ internal static class WorldCommands
     private static int SinglePlayer(Ctx ctx)
     {
         var i = InstanceStore.Require(ctx.Arg(0));
+        using var launching = i.Cgl == null ? null : Launcher.LaunchLock(i.Dir,i.Name);
         var world = ctx.Arg(1);
         bool recent = ctx.Bool("recent");
         if (world is not null && recent)
