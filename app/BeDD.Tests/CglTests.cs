@@ -5,6 +5,10 @@ using BeDD.Core;
 
 namespace BeDD.Tests;
 
+[CollectionDefinition("InstanceEnvironment", DisableParallelization = true)]
+public sealed class InstanceEnvironmentCollection;
+
+[Collection("InstanceEnvironment")]
 public sealed class CglTests : IDisposable, ICglClient
 {
     private readonly string _root = Directory.CreateTempSubdirectory("bedd-cgl-").FullName;
@@ -59,6 +63,108 @@ public sealed class CglTests : IDisposable, ICglClient
         Assert.Throws<CliError>(() => Store.Ensure(Options, "B", a));
         Assert.Throws<CliError>(() => Store.Ensure(Options, "deleted"));
         Assert.False(a.ToJson().ContainsKey("identityKey"));
+    }
+
+    [Fact]
+    public void RefreshFiltersProviderBeforeSelectingOrUpdatingClones()
+    {
+        const string name = "1.26.60.05-2";
+        string dir = Path.Combine(Clones, name);
+        string legacy = Directory.CreateDirectory(Path.Combine(_root, "legacy")).FullName;
+        File.WriteAllText(Path.Combine(legacy, Launcher.GameExe), "fixture");
+        File.WriteAllText(Path.Combine(legacy, "marker.config"), "updated");
+        Cloner.WriteRecord(dir, new CloneRecord { Base = "legacy", BaseDir = legacy, BaseGameVersion = "1.26.60.05", Slot = 2 });
+        var previousRoot = Environment.GetEnvironmentVariable("BEDD_INSTANCES_DIR");
+        var previousBase = Environment.GetEnvironmentVariable("BEDD_INSTANCE");
+        try
+        {
+            Environment.SetEnvironmentVariable("BEDD_INSTANCES_DIR", Clones);
+            Environment.SetEnvironmentVariable("BEDD_INSTANCE", "legacy");
+            var output = new StringWriter();
+            int Refresh(params string[] args) => Dispatcher.Run(["instance", "refresh", .. args], output, TextWriter.Null);
+            Assert.Equal((int)ExitCode.Usage, Refresh("--source", "cgl", "--slot", "2"));
+            Assert.Equal((int)ExitCode.Usage, Refresh("--source", "cgl", name));
+            Assert.Equal(0, Refresh("--source", "cgl", "--all", "-q"));
+            Assert.Empty(output.ToString());
+            Assert.False(File.Exists(Path.Combine(dir, "marker.config")));
+
+            var (clone, _) = Store.Ensure(Options, "A");
+            Assert.Equal((int)ExitCode.Usage, Refresh("--source", "levi", clone.Name));
+            Assert.Equal(0, Refresh("--source", "levi", "--all", "-q"));
+            Assert.Equal(name, output.ToString().Trim());
+            Assert.Equal("updated", File.ReadAllText(Path.Combine(dir, "marker.config")));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("BEDD_INSTANCES_DIR", previousRoot);
+            Environment.SetEnvironmentVariable("BEDD_INSTANCE", previousBase);
+        }
+    }
+
+    [Fact]
+    public void UpToDateCloneDiscardsInterruptedBackup()
+    {
+        var (clone, _) = Store.Ensure(Options, "A");
+        string marker = Path.Combine(clone.DataDir, "world");
+        File.WriteAllText(marker, "previous");
+        FileLinks.CopyTree(clone.Dir, clone.Dir + ".previous");
+        File.WriteAllText(marker, "current");
+        Assert.True(Store.Ensure(Options, "A").Item2.Empty);
+        Assert.False(Directory.Exists(clone.Dir + ".previous"));
+        Assert.Equal("current", File.ReadAllText(marker));
+    }
+
+    [Fact]
+    public void RemovalCannotRestoreDeletedWorldOnNextClone()
+    {
+        var (clone, _) = Store.Ensure(Options, "A");
+        string marker = Path.Combine(clone.DataDir, "world");
+        File.WriteAllText(marker, "previous");
+        FileLinks.CopyTree(clone.Dir, clone.Dir + ".previous");
+        InstanceStore.Remove(clone);
+        Assert.False(Directory.Exists(clone.Dir + ".previous"));
+        Store.Ensure(Options, "A");
+        Assert.False(File.Exists(marker));
+    }
+
+    [Fact]
+    public void InterruptedRefreshRestoresMissingClone()
+    {
+        var (clone, _) = Store.Ensure(Options, "A");
+        string marker = Path.Combine(clone.DataDir, "world");
+        File.WriteAllText(marker, "previous");
+        Directory.Move(clone.Dir, clone.Dir + ".previous");
+        Assert.True(Store.Ensure(Options, "A").Item2.Empty);
+        Assert.Equal("previous", File.ReadAllText(marker));
+        Assert.False(Directory.Exists(clone.Dir + ".previous"));
+    }
+
+    [Fact]
+    public void FailedBackupCleanupKeepsCurrentCloneRemovable()
+    {
+        var (clone, _) = Store.Ensure(Options, "A");
+        string previous = clone.Dir + ".previous";
+        FileLinks.CopyTree(clone.Dir, previous);
+        string marker = Path.Combine(previous, "Minecraft Bedrock", "world");
+        using (File.Create(marker))
+            Assert.Throws<IOException>(() => InstanceStore.Remove(clone));
+        Assert.True(File.Exists(Path.Combine(clone.Dir, Launcher.GameExe)));
+        File.SetAttributes(marker, FileAttributes.ReadOnly);
+        InstanceStore.Remove(clone);
+        Assert.False(Directory.Exists(previous));
+        Assert.False(Directory.Exists(clone.Dir));
+    }
+
+    [Fact]
+    public void UnrelatedBackupBlocksRefreshAndRemoval()
+    {
+        var (clone, _) = Store.Ensure(Options, "A");
+        var (other, _) = Store.Ensure(Options, "B");
+        Directory.Move(other.Dir, clone.Dir + ".previous");
+        Assert.Throws<CliError>(() => Store.Ensure(Options, "A"));
+        Assert.Throws<CliError>(() => InstanceStore.Remove(clone));
+        Assert.True(Directory.Exists(clone.Dir));
+        Assert.True(Directory.Exists(clone.Dir + ".previous"));
     }
 
     [Fact]

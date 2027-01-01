@@ -466,6 +466,7 @@ public static partial class InstanceStore
         using var launching = i.Cgl == null ? null : Launcher.LaunchLock(i.Dir,i.Name);
         using var _ = SetupLock.Acquire();
         ThrowIfRunning(i.Name, i.Dir);
+        if (i.Cgl != null) CglClones.ReconcilePrevious(i.Dir, i.Cgl);
         FileLinks.DeleteTree(i.Dir, last: Cloner.MetaDir);
     }
 

@@ -117,11 +117,17 @@ internal static class InstanceCommands
 
     private static string Status(InstanceInfo i) => i.Problems.Count == 0 ? "ready" : string.Join(",", i.Problems);
 
+    private static IReadOnlyList<InstanceInfo> ListBySource(Ctx ctx)
+    {
+        if (!ctx.Has("source")) return InstanceStore.List();
+        bool cgl = CglCommands.IsCgl(ctx);
+        return InstanceStore.List().Where(i => (i.Cgl != null) == cgl).ToList();
+    }
+
     private static int List(Ctx ctx)
     {
         var target = BuildInfo.ResolveTarget(ctx.String("mc-version"));
-        IReadOnlyList<InstanceInfo> all = InstanceStore.List();
-        if (ctx.Has("source")) all = all.Where(i => (i.Cgl != null) == CglCommands.IsCgl(ctx)).ToList();
+        var all = ListBySource(ctx);
         if (target is not null)
             all = all.Where(i => BaseSelection.MatchesGame(i.GameVersion, target.GameVersion)).ToList();
         var json = new JsonArray(all.Select(i => (JsonNode?)Describe(i)).ToArray());
@@ -227,16 +233,18 @@ internal static class InstanceCommands
 
     private static int Refresh(Ctx ctx)
     {
-        List<InstanceInfo> targets;
+        IReadOnlyList<InstanceInfo> targets;
         bool all = ctx.Bool("all");
         if (all)
         {
             if (ctx.Arg(0) is not null || ctx.Has("slot"))
                 throw CliError.Usage("--all takes no instance name or --slot");
-            targets = [.. InstanceStore.List()];
+            targets = ListBySource(ctx);
         }
         else
         {
+            if (CglCommands.IsCgl(ctx) && ctx.Has("slot"))
+                throw CliError.Usage("CGL accounts can share a slot; give a clone name or --all");
             targets = [Pick(ctx)];
         }
         var results = new JsonArray();
@@ -248,15 +256,15 @@ internal static class InstanceCommands
                 ctx.Warn($"skipping {t.Name} ({(t.Problems.Contains("base-missing") ? "its LeviLauncher instance is gone" : "a game is running")})");
                 continue;
             }
-            if (all && ctx.Has("source") && CglCommands.IsCgl(ctx) != (t.Cgl != null)) continue;
-            var (after, changed) = t.Cgl == null ? InstanceStore.Refresh(t, ctx.Notice, ctx.Warn)
-                : new CglClones(CglCommands.Open(ctx,t)!,ctx.String("runtime")).Ensure(new CloneOptions{Progress=ctx.Notice},null,t);
+            var (after, changed) = CglCommands.Open(ctx, t) is { } client
+                ? new CglClones(client, ctx.String("runtime")).Ensure(new CloneOptions { Progress = ctx.Notice }, null, t)
+                : InstanceStore.Refresh(t, ctx.Notice, ctx.Warn);
             var o = Describe(after);
             o["changed"] = changed.ToJson();
             results.Add((JsonNode)o);
             lines.Add(changed.Empty ? $"{after.Name}: up to date" : $"{after.Name}: refreshed {changed.Count} item(s)");
         }
-        return ctx.Render(all ? results : results.Count > 0 ? results[0]!.DeepClone() : null, targets.Select(t => t.Name), w =>
+        return ctx.Render(all ? results : results.Count > 0 ? results[0]!.DeepClone() : null, results.Select(r => (string)r!["name"]!), w =>
         {
             foreach (var l in lines)
                 w.WriteLine(l);

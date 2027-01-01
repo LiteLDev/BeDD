@@ -80,6 +80,26 @@ internal sealed class CglClones(ICglClient client, string? runtime = null)
         return rows;
     }
 
+    // Under the launch and setup locks, the current directory wins once the swap completed.
+    internal static void ReconcilePrevious(string dir, CloneRecord expected)
+    {
+        string previous = dir + ".previous";
+        try { Plain(previous); }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return; }
+
+        if (Cloner.ReadRecord(previous) is not { Source: "cgl" } backup || Name(backup) != Name(expected))
+            throw CglClient.Error("recovery_required");
+        if (!Directory.Exists(dir))
+        {
+            Directory.Move(previous, dir);
+            return;
+        }
+        Plain(dir);
+        if (Cloner.ReadRecord(dir) is not { Source: "cgl" } current || Name(current) != Name(expected))
+            throw CglClient.Error("clone_mismatch");
+        FileLinks.DeleteTree(previous, last: Cloner.MetaDir);
+    }
+
     internal (InstanceInfo, CloneDiff) Ensure(CloneOptions options, string? account, InstanceInfo? existing = null)
     {
         var old = existing?.Cgl;
@@ -129,9 +149,7 @@ internal sealed class CglClones(ICglClient client, string? runtime = null)
         Directory.CreateDirectory(root);
         Plain(root);
         Plain(rec.BaseDir);
-        var previous = dir + ".previous";
-        if (!Directory.Exists(dir) && Directory.Exists(previous) && Cloner.ReadRecord(previous) is { Source: "cgl" } backup && Name(backup) == Name(rec))
-            Directory.Move(previous, dir);
+        ReconcilePrevious(dir, rec);
         var before = Cloner.ReadRecord(dir);
         var diff = new CloneDiff();
         if (Directory.Exists(dir))
@@ -148,7 +166,7 @@ internal sealed class CglClones(ICglClient client, string? runtime = null)
                 return (InstanceStore.Inspect(dir)!, diff);
             if (!options.Force) rec = rec with { CreatedAt = before.CreatedAt };
         }
-        if (Directory.Exists(previous)) throw CglClient.Error("recovery_required");
+        string previous = dir + ".previous";
         string stage = dir + ".partial-" + Guid.NewGuid().ToString("N");
         try
         {
@@ -163,7 +181,7 @@ internal sealed class CglClones(ICglClient client, string? runtime = null)
             if (before != null) Directory.Move(dir, previous);
             try { Directory.Move(stage, dir); }
             catch { if (before != null) Directory.Move(previous, dir); throw; }
-            if (before != null) FileLinks.DeleteTree(previous);
+            if (before != null) FileLinks.DeleteTree(previous, last: Cloner.MetaDir);
             diff.Metadata.Add("version.json");
             return (InstanceStore.Inspect(dir)!, diff);
         }
