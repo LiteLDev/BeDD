@@ -634,7 +634,7 @@ public sealed class AndroidTests : IDisposable
 
         var byText = await client.CallAsync(new JsonObject
         {
-            ["op"] = "ui", ["action"] = "tap", ["text"] = "Launch", ["observeMs"] = 0,
+            ["op"] = "ui", ["action"] = "tap", ["text"] = "Launch", ["observeMs"] = 200,
         }, Wait, ct);
         Assert.Equal("unchanged", (string?)byText["outcome"]);
 
@@ -643,7 +643,7 @@ public sealed class AndroidTests : IDisposable
         {
             var repeated = await client.CallAsync(new JsonObject
             {
-                ["op"] = "ui", ["action"] = "click", ["ref"] = "n0", ["observeMs"] = 0,
+                ["op"] = "ui", ["action"] = "click", ["ref"] = "n0", ["observeMs"] = 200,
             }, Wait, ct);
             Assert.Equal(expected, (string?)repeated["outcome"]);
             Assert.Equal(expected == "changed", (bool?)repeated["changed"]);
@@ -652,7 +652,7 @@ public sealed class AndroidTests : IDisposable
         adb.UiDumpXml = "<hierarchy>";
         var malformed = await client.CallAsync(new JsonObject
         {
-            ["op"] = "ui", ["action"] = "scroll", ["ref"] = "n0", ["observeMs"] = 0,
+            ["op"] = "ui", ["action"] = "scroll", ["ref"] = "n0", ["observeMs"] = 200,
         }, Wait, ct);
         Assert.True(GameClient.IsOk(malformed));
         Assert.Equal("unverified", (string?)malformed["outcome"]);
@@ -661,7 +661,7 @@ public sealed class AndroidTests : IDisposable
         adb.UiDumpXml = "<hierarchy/>";
         var closed = await client.CallAsync(new JsonObject
         {
-            ["op"] = "ui", ["action"] = "tap", ["ref"] = "n0", ["observeMs"] = 0,
+            ["op"] = "ui", ["action"] = "tap", ["ref"] = "n0", ["observeMs"] = 200,
         }, Wait, ct);
         Assert.Equal("closed", (string?)closed["outcome"]);
         Assert.True((bool?)closed["changed"]);
@@ -1961,6 +1961,13 @@ public sealed class AndroidTests : IDisposable
 
         // The cached ref avoids a lookup before the swipe. Only the observation reads Ore UI.
         int callsBeforeRefClick = oreUiCalls;
+        int callsAtSwipe = -1;
+        adb.CustomShell = cmd =>
+        {
+            if (cmd.StartsWith("input swipe ", StringComparison.Ordinal))
+                callsAtSwipe = oreUiCalls;
+            return null;
+        };
         adb.ShellCommands.Clear();
         var clickRef = await client.CallAsync(new JsonObject
         {
@@ -1971,7 +1978,8 @@ public sealed class AndroidTests : IDisposable
         }, Wait, ct);
         Assert.True(GameClient.IsOk(clickRef));
         Assert.Equal("oreui", (string?)clickRef["source"]);
-        Assert.Equal(callsBeforeRefClick + 1, oreUiCalls);
+        Assert.Equal(callsBeforeRefClick, callsAtSwipe);
+        Assert.True(oreUiCalls > callsAtSwipe);
         Assert.Equal("unchanged", (string?)clickRef["outcome"]);
         Assert.False((bool?)clickRef["changed"]);
         Assert.Contains("input swipe 260 110 260 110 120", adb.ShellCommands);
@@ -2576,6 +2584,346 @@ public sealed class AndroidTests : IDisposable
         Assert.Equal("unsubscribe", (string?)unsubReq["action"]);
     }
 
+    private static async Task<JsonObject> ReadUiAsync(GameClient client, JsonNode? since = null, bool full = false)
+    {
+        var request = new JsonObject { ["op"] = "ui", ["action"] = "read" };
+        if (since is not null)
+            request["since"] = since;
+        if (full)
+            request["full"] = true;
+        var reply = await client.CallAsync(request, Wait, TestContext.Current.CancellationToken);
+        Assert.True(GameClient.IsOk(reply));
+        Assert.NotNull(reply["revision"]);
+        return reply;
+    }
+
+    private static JsonArray UiDiff(JsonObject reply, bool changed)
+    {
+        Assert.Equal(changed, (bool?)reply["changed"]);
+        Assert.False(reply.ContainsKey("nodes"));
+        return Assert.IsType<JsonArray>(reply["diff"]);
+    }
+
+    [Fact]
+    public async Task UiReadComparesLatestOrSpecifiedRevisionAndCanForceFullNodes()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var adb = new MockAdbClient { UiDumpXml = """
+            <hierarchy><node text="Play" bounds="[10,20][30,40]"/></hierarchy>
+            """ };
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554", RunDir = _dir, Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        var first = await ReadUiAsync(client);
+        long initial = (long)first["revision"]!;
+        Assert.Equal("Play", (string?)first["nodes"]![0]!["text"]);
+
+        adb.UiDumpXml = """
+            <hierarchy><node text="Resume" bounds="[10,20][30,40]"/><node text="Quit" bounds="[40,20][60,40]"/></hierarchy>
+            """;
+        var second = await ReadUiAsync(client, initial);
+        Assert.True((long)second["revision"]! > initial);
+        var diff = UiDiff(second, true);
+        Assert.Equal(2, diff.Count);
+        var update = Assert.Single(diff, item => (string?)item!["ref"] == "n0")!;
+        Assert.Equal("update", (string?)update["op"]);
+        Assert.Equal("Resume", (string?)update["node"]!["text"]);
+        var add = Assert.Single(diff, item => (string?)item!["ref"] == "n1")!;
+        Assert.Equal("add", (string?)add["op"]);
+        Assert.Equal("Quit", (string?)add["node"]!["text"]);
+        Assert.Empty(UiDiff(await ReadUiAsync(client, "latest"), false));
+
+        adb.UiDumpXml = """<hierarchy><node text="Resume" bounds="[10,20][30,40]"/></hierarchy>""";
+        var remove = Assert.Single(UiDiff(await ReadUiAsync(client, "latest"), true))!;
+        Assert.Equal("remove", (string?)remove["op"]);
+        Assert.Equal("n1", (string?)remove["ref"]);
+        Assert.False(remove.AsObject().ContainsKey("node"));
+        var older = Assert.Single(UiDiff(await ReadUiAsync(client, initial), true))!;
+        Assert.True(JsonNode.DeepEquals(update, older));
+        var forced = await ReadUiAsync(client, "latest", full: true);
+        Assert.True((bool?)forced["full"]);
+        Assert.True(JsonNode.DeepEquals(update["node"], Assert.Single(forced["nodes"]!.AsArray())));
+    }
+
+    [Fact]
+    public async Task UiKeepsSixteenRevisionsAndIndependentRefCoordinatesPerConnection()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var adb = new MockAdbClient();
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554", RunDir = _dir, Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var a = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        await using var b = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        adb.UiDumpXml = """<hierarchy><node text="A" bounds="[10,20][30,40]"/></hierarchy>""";
+        long first = (long)(await ReadUiAsync(a))["revision"]!;
+        var unknown = await b.CallAsync(new JsonObject { ["op"] = "mouse", ["action"] = "click", ["ref"] = "n0" }, Wait, ct);
+        Assert.Equal("not_found", (string?)unknown["code"]);
+        const string other = """<hierarchy><node text="B" bounds="[90,20][110,40]"/></hierarchy>""";
+        adb.UiDumpXml = other;
+        var missing = await ReadUiAsync(b, first);
+        Assert.True((bool?)missing["full"]);
+        Assert.Equal("B", (string?)missing["nodes"]![0]!["text"]);
+        long otherRevision = (long)missing["revision"]!;
+        var click = await a.CallAsync(new JsonObject { ["op"] = "mouse", ["action"] = "click", ["ref"] = "n0" }, Wait, ct);
+        Assert.Equal(20, (int?)click["x"]);
+
+        long previous = first;
+        for (int i = 2; i <= 17; ++i)
+        {
+            adb.UiDumpXml = $"""<hierarchy><node text="A{i}" bounds="[10,20][30,40]"/></hierarchy>""";
+            var reply = i == 17 ? await ReadUiAsync(a, first) : await ReadUiAsync(a);
+            long revision = (long)reply["revision"]!;
+            Assert.True(revision > previous);
+            previous = revision;
+            if (i == 17)
+                Assert.Equal("A17", (string?)Assert.Single(UiDiff(reply, true))!["node"]!["text"]);
+        }
+        var evicted = await ReadUiAsync(a, first);
+        Assert.True((bool?)evicted["full"]);
+        Assert.Equal("A17", (string?)evicted["nodes"]![0]!["text"]);
+        var tap = await b.CallAsync(new JsonObject
+        {
+            ["op"] = "ui", ["action"] = "tap", ["ref"] = "n0", ["observeMs"] = 0,
+        }, Wait, ct);
+        Assert.Equal(100, (int?)tap["x"]);
+        adb.UiDumpXml = other;
+        Assert.Empty(UiDiff(await ReadUiAsync(b, "latest"), false));
+        Assert.Empty(UiDiff(await ReadUiAsync(b, otherRevision), false));
+    }
+
+    private AndroidProxyServer JsonUiProxy(FakeGameServer upstream, MockAdbClient adb)
+    {
+        adb.ForwardReturnPort = upstream.Port;
+        return new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554", RemotePort = 19135, RemoteToken = upstream.Token, RunDir = _dir, Adb = adb,
+        });
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(40)]
+    [InlineData(41)]
+    public async Task UiActionPollsUntilChangeAndPublishesTheCompleteNewRevision(int count)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        int reads = 0;
+        var timeouts = new List<int>();
+        await using var upstream = new FakeGameServer(req =>
+        {
+            if ((string?)req["op"] != "ui")
+                return new JsonObject { ["ok"] = true };
+            if (req["timeoutMs"] is { } timeout)
+                timeouts.Add((int)timeout);
+            bool changed = Interlocked.Increment(ref reads) >= 3;
+            var nodes = new JsonArray();
+            for (int i = 0; i < count; i++)
+                nodes.Add(new JsonObject
+                {
+                    ["ref"] = $"item-{i:D2}", ["text"] = changed ? $"New {i}" : $"Old {i}",
+                    ["role"] = "button", ["bounds"] = new JsonArray(10, i * 20, 30, i * 20 + 20),
+                });
+            return new JsonObject { ["ok"] = true, ["sceneType"] = "json_ui", ["nodes"] = nodes };
+        });
+        await using var server = JsonUiProxy(upstream, new MockAdbClient());
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        var initial = await ReadUiAsync(client);
+        Assert.Equal("jsonui", (string?)initial["source"]);
+        var action = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "ui", ["action"] = "click", ["ref"] = "item-00", ["observeMs"] = 4000,
+        }, TimeSpan.FromSeconds(2), ct);
+        Assert.True(GameClient.IsOk(action));
+        Assert.Equal(3, reads);
+        Assert.Equal(2, timeouts.Count);
+        Assert.InRange(timeouts[0], 1, 4000);
+        Assert.InRange(timeouts[1], 1, timeouts[0] - 1);
+        Assert.Equal("changed", (string?)action["outcome"]);
+        Assert.True((bool?)action["changed"]);
+        long revision = (long)action["revision"]!;
+        Assert.True(revision > (long)initial["revision"]!);
+        var diff = Assert.IsType<JsonArray>(action["diff"]);
+        Assert.Equal(Math.Min(count, 40), diff.Count);
+        for (int i = 0; i < diff.Count; i++)
+        {
+            Assert.Equal("update", (string?)diff[i]!["op"]);
+            Assert.Equal(i, (int?)diff[i]!["index"]);
+            Assert.Equal($"item-{i:D2}", (string?)diff[i]!["ref"]);
+            Assert.Equal($"New {i}", (string?)diff[i]!["node"]!["text"]);
+        }
+        if (count > 40)
+        {
+            Assert.True((bool?)action["truncated"]);
+            Assert.True((bool?)action["full"]);
+            var nodes = Assert.IsType<JsonArray>(action["nodes"]);
+            Assert.Equal(Enumerable.Range(0, count).Select(i => $"New {i}"), nodes.Select(n => (string?)n!["text"]));
+            var compared = await ReadUiAsync(client, (long)initial["revision"]!);
+            Assert.True((bool?)compared["truncated"]);
+            Assert.True((bool?)compared["full"]);
+            Assert.True(JsonNode.DeepEquals(nodes, compared["nodes"]));
+            Assert.True(JsonNode.DeepEquals(diff, compared["diff"]));
+        }
+        else
+        {
+            Assert.False((bool?)action["truncated"] ?? false);
+            Assert.False(action.ContainsKey("nodes"));
+        }
+        Assert.Empty(UiDiff(await ReadUiAsync(client, "latest"), false));
+        Assert.Empty(UiDiff(await ReadUiAsync(client, revision), false));
+    }
+
+    [Theory]
+    [InlineData("ui")]
+    [InlineData("mouse")]
+    public async Task FindClickPrefersExactTextFiltersByRoleAndReportsAmbiguity(string op)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var upstream = new FakeGameServer(req => (string?)req["op"] == "ui" ? JsonNode.Parse("""
+            {"ok":true,"sceneType":"json_ui","nodes":[
+              {"text":"Play Online","role":"button","bounds":[10,10,30,30]},
+              {"text":"Play","role":"button","bounds":[40,10,60,30]},
+              {"text":"Play Online","role":"link","bounds":[70,10,90,30]}
+            ]}
+            """)!.AsObject() : new JsonObject { ["ok"] = true });
+        var adb = new MockAdbClient();
+        await using var server = JsonUiProxy(upstream, adb);
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        Task<JsonObject> Click(string find, string? role = null)
+        {
+            var req = new JsonObject { ["op"] = op, ["action"] = "click", ["find"] = find, ["observeMs"] = 0 };
+            if (role is not null)
+                req["role"] = role;
+            return client.CallAsync(req, Wait, ct);
+        }
+
+        Assert.Equal(50, (int?)(await Click("Play"))["x"]);
+        Assert.Equal(80, (int?)(await Click("Online", "link"))["x"]);
+        Assert.Contains("input swipe 50 20 50 20 120", adb.ShellCommands);
+        Assert.Contains("input swipe 80 20 80 20 120", adb.ShellCommands);
+        adb.ShellCommands.Clear();
+        var ambiguous = await Click("Play Online");
+        Assert.False(GameClient.IsOk(ambiguous));
+        Assert.Equal("ambiguous", (string?)ambiguous["code"]);
+        var candidates = Assert.IsType<JsonArray>(ambiguous["candidates"]);
+        Assert.Equal(2, candidates.Count);
+        foreach (var (nodeRef, role) in new[] { ("json-0", "button"), ("json-2", "link") })
+        {
+            var candidate = Assert.Single(candidates, n => (string?)n!["ref"] == nodeRef)!;
+            Assert.Equal(role, (string?)candidate["role"]);
+            Assert.Equal("Play Online", (string?)candidate["text"]);
+        }
+        Assert.Equal("not_found", (string?)(await Click("Play Online", "slider"))["code"]);
+        Assert.Equal("not_found", (string?)(await Click("Absent"))["code"]);
+        Assert.DoesNotContain(adb.ShellCommands, cmd => cmd.StartsWith("input ", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(200)]
+    public async Task ObservationDeadlineBoundsStalledReadAndZeroSkipsIt(int budget)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        int reads = 0;
+        await using var upstream = new FakeGameServer(req =>
+        {
+            if ((string?)req["op"] != "ui")
+                return new JsonObject { ["ok"] = true };
+            if (Interlocked.Increment(ref reads) > 1)
+                return null;
+            return JsonNode.Parse("""
+                {"ok":true,"sceneType":"json_ui","nodes":[{"text":"Play","role":"button","bounds":[10,10,30,30]}]}
+                """)!.AsObject();
+        });
+        var adb = new MockAdbClient();
+        await using var server = JsonUiProxy(upstream, adb);
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        await ReadUiAsync(client);
+        var reply = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "ui", ["action"] = "tap", ["ref"] = "json-0", ["observeMs"] = budget,
+        }, TimeSpan.FromSeconds(1), ct);
+        Assert.True(GameClient.IsOk(reply));
+        Assert.Equal("unverified", (string?)reply["outcome"]);
+        Assert.False((bool?)reply["changed"]);
+        Assert.Contains("input swipe 20 20 20 20 120", adb.ShellCommands);
+        Assert.Equal(budget == 0 ? 1 : 2, reads);
+    }
+
+    [Fact]
+    public async Task FindTargetsNestedControlAndNonClickableScrollView()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var upstream = new FakeGameServer(req => (string?)req["op"] == "ui" ? JsonNode.Parse("""
+            {"ok":true,"sceneType":"json_ui","nodes":[
+              {"name":"Launch","role":"button","bounds":[10,10,100,100],"children":[
+                {"value":"Launch","role":"button","bounds":[20,20,40,40]}]},
+              {"name":"Worlds","role":"scroll","interactive":false,"bounds":[50,100,150,500]}
+            ]}
+            """)!.AsObject() : new JsonObject { ["ok"] = true });
+        await using var server = JsonUiProxy(upstream, new MockAdbClient());
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        var click = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "mouse", ["action"] = "click", ["find"] = "LAUNCH", ["offsetX"] = 3,
+        }, Wait, ct);
+        Assert.Equal(33, (int?)click["x"]);
+        var scroll = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "ui", ["action"] = "scroll", ["find"] = "world", ["role"] = "scroll", ["observeMs"] = 0,
+        }, Wait, ct);
+        Assert.Equal("json-2", (string?)scroll["ref"]);
+        Assert.Equal(100, (int?)scroll["x"]);
+    }
+
+    [Fact]
+    public async Task ObservationDeadlineDoesNotWaitForBlockedUiAutomatorDump()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var adb = new MockAdbClient
+        {
+            UiDumpXml = """<hierarchy><node text="Play" bounds="[10,20][30,40]"/></hierarchy>""",
+        };
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554", RunDir = _dir, Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        await ReadUiAsync(client);
+        using var release = new ManualResetEventSlim();
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        adb.CustomShell = cmd =>
+        {
+            if (!cmd.StartsWith("uiautomator dump", StringComparison.Ordinal))
+                return null;
+            release.Wait(Wait, ct);
+            finished.TrySetResult();
+            return (0, "<hierarchy/>", "");
+        };
+        try
+        {
+            var reply = await client.CallAsync(new JsonObject
+            {
+                ["op"] = "ui", ["action"] = "tap", ["ref"] = "n0", ["observeMs"] = 200,
+            }, TimeSpan.FromSeconds(1), ct);
+            Assert.True(GameClient.IsOk(reply));
+            Assert.Equal("unverified", (string?)reply["outcome"]);
+            Assert.False((bool?)reply["changed"]);
+        }
+        finally { release.Set(); }
+        await finished.Task.WaitAsync(TimeSpan.FromSeconds(1), ct);
+    }
+
     [Fact]
     public async Task JsonUiFindKeepsOnlyMatchingBranchesInTreeOrder()
     {
@@ -2659,13 +3007,16 @@ public sealed class AndroidTests : IDisposable
         await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
         var action = new JsonObject
         {
-            ["op"] = "ui", ["source"] = "jsonui", ["action"] = change == "move" ? "scroll" : "tap", ["observeMs"] = 0,
+            ["op"] = "ui", ["source"] = "jsonui", ["action"] = change == "move" ? "scroll" : "tap", ["observeMs"] = 250,
         };
         if (change != "move")
             action["name"] = "play_button";
         var reply = await client.CallAsync(action, Wait, ct);
         Assert.True(GameClient.IsOk(reply));
-        Assert.Equal(2, reads);
+        if (changed)
+            Assert.Equal(2, reads);
+        else
+            Assert.True(reads >= 2);
         Assert.Equal(outcome, (string?)reply["outcome"]);
         Assert.Equal(changed, (bool?)reply["changed"]);
     }
@@ -2793,8 +3144,15 @@ public sealed class AndroidTests : IDisposable
         Assert.Equal(1, (int?)filtered["count"]);
         Assert.Equal("json-1", (string?)filtered["nodes"]![0]!["ref"]);
 
-        // Click by cached ref dispatches immediately and rereads once after the swipe.
+        // Both ref actions dispatch before polling the original source.
         int callsBeforeRefClick = nativeUiCalls;
+        int callsAtSwipe = -1;
+        adb.CustomShell = cmd =>
+        {
+            if (cmd.StartsWith("input swipe ", StringComparison.Ordinal))
+                callsAtSwipe = nativeUiCalls;
+            return null;
+        };
         adb.ShellCommands.Clear();
         var clickRef = await client.CallAsync(new JsonObject
         {
@@ -2805,7 +3163,8 @@ public sealed class AndroidTests : IDisposable
         }, Wait, ct);
         Assert.True(GameClient.IsOk(clickRef));
         Assert.Equal("jsonui", (string?)clickRef["source"]);
-        Assert.Equal(callsBeforeRefClick + 1, nativeUiCalls);
+        Assert.Equal(callsBeforeRefClick, callsAtSwipe);
+        Assert.True(nativeUiCalls > callsAtSwipe);
         Assert.Equal("unchanged", (string?)clickRef["outcome"]);
         Assert.False((bool?)clickRef["changed"]);
         Assert.Equal(450, (int?)clickRef["x"]);
@@ -2853,7 +3212,8 @@ public sealed class AndroidTests : IDisposable
         }, Wait, ct);
         Assert.True(GameClient.IsOk(scrollRef));
         Assert.Equal("jsonui", (string?)scrollRef["source"]);
-        Assert.Equal(callsBeforeScroll + 1, nativeUiCalls);
+        Assert.Equal(callsBeforeScroll, callsAtSwipe);
+        Assert.True(nativeUiCalls > callsAtSwipe);
         Assert.Equal("unchanged", (string?)scrollRef["outcome"]);
         Assert.Contains("input swipe 790 520 790 320 200", adb.ShellCommands);
     }

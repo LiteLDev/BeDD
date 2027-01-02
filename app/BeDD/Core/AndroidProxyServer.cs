@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
@@ -70,11 +71,13 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             FullMode = BoundedChannelFullMode.DropOldest,
         });
     private readonly SemaphoreSlim _upstreamGate = new(1, 1);
-    private readonly object _uiLock = new();
-    private readonly Dictionary<string, (int X, int Y)> _uiNodeCenters = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, string> _uiNodeSources = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, JsonObject> _uiNodesByRef = new(StringComparer.OrdinalIgnoreCase);
-    private UiObservation? _uiObservation;
+    private long _nextUiRevision;
+
+    private sealed class UiSession
+    {
+        public UiObservation? Current;
+        public readonly AndroidUiHistory History = new();
+    }
     private readonly object _stateLock = new();
     private readonly HashSet<string> _heldKeys = new(StringComparer.OrdinalIgnoreCase);
     private bool _managerAttached;
@@ -1020,6 +1023,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         });
         using var sendGate = new SemaphoreSlim(1, 1);
         using var opConcurrency = new SemaphoreSlim(8, 8);
+        var ui = new UiSession();
+        Task previousUi = Task.CompletedTask;
         using var clientCts = CancellationTokenSource.CreateLinkedTokenSource(_abortClients.Token);
         var clientToken = clientCts.Token;
         var opLock = new object();
@@ -1098,11 +1103,15 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 // Do not let Task.Run reorder pipelined input batches on one socket.
                 bool ordered = req["op"]?.ToString().Equals("manager", StringComparison.OrdinalIgnoreCase) == true &&
                     req["action"]?.ToString().Equals("input", StringComparison.OrdinalIgnoreCase) == true;
+                // Preserve pipelined ref and revision order on this socket without blocking unrelated ops.
+                bool usesUi = GetTrimmedString(req, "op")?.ToLowerInvariant() is "ui" or "oreui" or "mouse";
+                var predecessor = usesUi ? previousUi : Task.CompletedTask;
                 var operation = Task.Run(async () =>
                 {
                     try
                     {
-                        var (reply, triggerClose, closeProxyOnly) = await DispatchOpAsync(req, ws, clientToken).ConfigureAwait(false);
+                        await predecessor.ConfigureAwait(false);
+                        var (reply, triggerClose, closeProxyOnly) = await DispatchOpAsync(req, ws, ui, clientToken).ConfigureAwait(false);
                         if (req["id"] is { } idNode)
                             reply["id"] = idNode.DeepClone();
 
@@ -1139,6 +1148,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                             opsDrained.TrySetResult();
                     }
                 }, CancellationToken.None);
+                if (usesUi)
+                    previousUi = operation;
                 if (ordered)
                     await operation.ConfigureAwait(false);
             }
@@ -1387,7 +1398,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         return ba.Length == bb.Length && CryptographicOperations.FixedTimeEquals(ba, bb);
     }
 
-    private async Task<(JsonObject Reply, bool TriggerClose, bool CloseProxyOnly)> DispatchOpAsync(JsonObject req, WebSocket? callerWs, CancellationToken cancel)
+    private async Task<(JsonObject Reply, bool TriggerClose, bool CloseProxyOnly)> DispatchOpAsync(JsonObject req, WebSocket? callerWs, UiSession ui, CancellationToken cancel)
     {
         string op = ((string?)req["op"] ?? "").Trim().ToLowerInvariant();
         try
@@ -1411,7 +1422,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 case "screenshot":
                     return (await HandleScreenshotAsync(req, cancel).ConfigureAwait(false), false, false);
                 case "mouse":
-                    return (HandleMouse(req), false, false);
+                case "ui":
+                    return (await DispatchUiAsync(ui, req, op == "mouse", cancel).ConfigureAwait(false), false, false);
                 case "key":
                     return (HandleKey(req), false, false);
                 case "text":
@@ -1429,9 +1441,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 case "manager":
                     return (await HandleManagerAsync(req, callerWs, cancel).ConfigureAwait(false), false, false);
                 case "oreui":
-                    return (await HandleOreUiAsync(req, cancel).ConfigureAwait(false), false, false);
-                case "ui":
-                    return (await HandleUiAsync(req, cancel).ConfigureAwait(false), false, false);
+                    return (await HandleOreUiAsync(ui, req, cancel).ConfigureAwait(false), false, false);
                 case "symbols":
                 case "world":
                 case "slot":
@@ -1812,50 +1822,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         return focus;
     }
 
-    private void ResetUiCacheLocked(UiObservation? observation)
-    {
-        _uiObservation = observation;
-        _uiNodeCenters.Clear();
-        _uiNodeSources.Clear();
-        _uiNodesByRef.Clear();
-    }
-
-    private UiObservation CacheUiNodeCenters(JsonArray nodes, string source = "uiautomator")
-    {
-        var observation = DescribeUi(nodes);
-        lock (_uiLock)
-        {
-            ResetUiCacheLocked(observation);
-            foreach (var item in nodes)
-            {
-                if (item is not JsonObject obj || (string?)obj["ref"] is not { Length: > 0 } nodeRef)
-                    continue;
-
-                if (obj["center"] is JsonArray center &&
-                    center.Count >= 2 &&
-                    center[0] is JsonValue cxVal && TryIntValue(cxVal, out int cx) &&
-                    center[1] is JsonValue cyVal && TryIntValue(cyVal, out int cy))
-                {
-                    _uiNodeCenters[nodeRef] = (cx, cy);
-                    _uiNodeSources[nodeRef] = source;
-                    _uiNodesByRef[nodeRef] = (JsonObject)obj.DeepClone();
-                }
-                else if (obj["bounds"] is JsonArray bounds &&
-                         bounds.Count >= 4 &&
-                         bounds[0] is JsonValue bx1 && TryIntValue(bx1, out int x1) &&
-                         bounds[1] is JsonValue by1 && TryIntValue(by1, out int y1) &&
-                         bounds[2] is JsonValue bx2 && TryIntValue(bx2, out int x2) &&
-                         bounds[3] is JsonValue by2 && TryIntValue(by2, out int y2))
-                {
-                    _uiNodeCenters[nodeRef] = ((x1 + x2) / 2, (y1 + y2) / 2);
-                    _uiNodeSources[nodeRef] = source;
-                    _uiNodesByRef[nodeRef] = (JsonObject)obj.DeepClone();
-                }
-            }
-        }
-        return observation;
-    }
-
     private async Task<JsonObject> HandleHybridOnlyOpAsync(string op, JsonObject req, CancellationToken cancel)
     {
         if (!IsHybrid)
@@ -2167,7 +2133,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         return reply;
     }
 
-    private async Task<JsonObject> HandleOreUiAsync(JsonObject req, CancellationToken cancel)
+    private async Task<JsonObject> HandleOreUiAsync(UiSession ui, JsonObject req, CancellationToken cancel)
     {
         if (!IsHybrid)
         {
@@ -2186,20 +2152,107 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
         if (GameClient.IsOk(forwarded) && forwarded["nodes"] is JsonArray oreNodes)
         {
-            var (scaleX, scaleY, screenW, screenH) = ComputeUiScale(forwarded);
-            var observation = DescribeUi(oreNodes, forwarded, OreUiReadRequest(req));
-            lock (_uiLock)
-            {
-                ResetUiCacheLocked(observation);
-                int nextIndex = 0;
-                CacheOreUiTreeLocked(oreNodes, scaleX, scaleY, screenW, screenH, mutateRawRef: true, ref nextIndex, mapped: null);
-            }
+            ui.Current = DescribeUi(oreNodes, forwarded, OreUiReadRequest(req), assignRefs: true);
         }
 
         return forwarded;
     }
 
-    private async Task<JsonObject> HandleUiAsync(JsonObject req, CancellationToken cancel)
+    private async Task<JsonObject> DispatchUiAsync(UiSession ui, JsonObject req, bool mouse, CancellationToken cancel)
+    {
+        string? action = GetTrimmedString(req, "action")?.ToLowerInvariant();
+        if (!mouse && action is null or "view" or "tree" or "list" or "read" or "find")
+        {
+            if (req.ContainsKey("since") && !(req["since"] is JsonValue since &&
+                (since.TryGetValue(out long _) || since.TryGetValue(out string? name) && name == "latest")))
+                return Error("bad_args", "since must be a revision integer or 'latest'");
+            if (req.ContainsKey("full") && !(req["full"] is JsonValue full && full.TryGetValue(out bool _)))
+                return Error("bad_args", "full must be a boolean");
+            var reply = await HandleUiAsync(ui, req, cancel).ConfigureAwait(false);
+            if (GameClient.IsOk(reply) && reply["nodes"] is JsonArray)
+                ui.History.Read(req, reply, Interlocked.Increment(ref _nextUiRevision), ui.Current?.Scene);
+            return reply;
+        }
+
+        if (!req.ContainsKey("ref") && (req.ContainsKey("find") || req.ContainsKey("role")))
+        {
+            if (GetTrimmedString(req, "find") is not { } term ||
+                (req.ContainsKey("role") && GetTrimmedString(req, "role") is null))
+                return Error("bad_args", "find and optional role must be non-empty strings");
+
+            // Match against one fresh, unfiltered read. A lookup is not a client revision.
+            var lookup = new JsonObject();
+            foreach (string field in new[] { "source", "url", "maxNodes", "timeoutMs" })
+                if (req[field] is { } value)
+                    lookup[field] = value.DeepClone();
+            var view = await HandleUiAsync(ui, lookup, cancel).ConfigureAwait(false);
+            if (!GameClient.IsOk(view))
+                return view;
+            var matches = MatchControls(view["nodes"]!.AsArray(), term, GetTrimmedString(req, "role"));
+            if (matches.Count == 0)
+                return Error("not_found", "no matching actionable control");
+            if (matches.Count > 1)
+            {
+                var error = Error("ambiguous", "multiple controls match; choose a ref or narrow the role");
+                error["candidates"] = new JsonArray(matches.Take(5).Select(n => n.DeepClone()).ToArray());
+                return error;
+            }
+            req["ref"] = (string?)matches[0]["ref"];
+        }
+
+        if (!mouse)
+            return await HandleUiAsync(ui, req, cancel).ConfigureAwait(false);
+        if (GetTrimmedString(req, "ref") is { } key)
+        {
+            if (ui.Current?.Resolve(key) is not { } target || !TryReadCenter(target, out int x, out int y))
+                return Error("not_found", $"unknown UI node ref '{key}'; run ui view first");
+            req.Remove("rx");
+            req.Remove("ry");
+            req["x"] = x + (TryGetCoord(req, "offsetX", out int ox) ? ox : 0);
+            req["y"] = y + (TryGetCoord(req, "offsetY", out int oy) ? oy : 0);
+        }
+        return HandleMouse(req);
+    }
+
+    private static List<JsonObject> MatchControls(JsonArray nodes, string term, string? role)
+    {
+        List<JsonObject> exact = [], partial = [];
+        string[] fields = ["text", "name", "value", "ariaLabel", "desc"];
+        foreach (var node in nodes.OfType<JsonObject>())
+        {
+            if (((bool?)node["clickable"] != true && (string?)node["role"] != "scroll") || (bool?)node["disabled"] == true ||
+                (TryGetBool(node, "enabled", out bool enabled) && !enabled) ||
+                (TryGetBool(node, "visible", out bool visible) && !visible) || !TryReadBoundsNonEmpty(node) ||
+                (role is not null && !role.Equals((string?)node["role"], StringComparison.OrdinalIgnoreCase)))
+                continue;
+            var values = fields.Select(field => GetTrimmedString(node, field));
+            if (values.Any(v => term.Equals(v, StringComparison.OrdinalIgnoreCase)))
+                exact.Add(node);
+            else if (values.Any(v => v?.Contains(term, StringComparison.OrdinalIgnoreCase) == true))
+                partial.Add(node);
+        }
+        var matches = exact.Count > 0 ? exact : partial;
+        if (matches.Count < 2)
+            return matches;
+
+        // A matching child inside a matching control is the more specific target.
+        var matched = matches.ToHashSet();
+        var parents = new Stack<(JsonObject Node, int Depth)>();
+        foreach (var node in nodes.OfType<JsonObject>())
+        {
+            int depth = (int?)node["depth"] ?? 0;
+            while (parents.TryPeek(out var parent) && parent.Depth >= depth)
+                parents.Pop();
+            if (!matched.Contains(node))
+                continue;
+            if (parents.TryPeek(out var ancestor))
+                matched.Remove(ancestor.Node);
+            parents.Push((node, depth));
+        }
+        return matches.Where(matched.Contains).ToList();
+    }
+
+    private async Task<JsonObject> HandleUiAsync(UiSession ui, JsonObject req, CancellationToken cancel)
     {
         string action = ((string?)req["action"] ?? "view").Trim().ToLowerInvariant();
         if (action.Length == 0)
@@ -2234,46 +2287,20 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             !string.IsNullOrWhiteSpace(fastRefRaw))
         {
             string key = fastRefRaw.Trim();
-            (int X, int Y) cachedCenter = default;
-            string? cachedSource = null;
-            JsonObject? cachedNode = null;
-            UiObservation? before;
-            bool found;
-            lock (_uiLock)
-            {
-                before = _uiObservation;
-                found = _uiNodeCenters.TryGetValue(key, out cachedCenter);
-                if (found)
-                {
-                    _uiNodeSources.TryGetValue(key, out cachedSource);
-                    if (_uiNodesByRef.TryGetValue(key, out var nodeObj))
-                        cachedNode = (JsonObject)nodeObj.DeepClone();
-                }
-            }
-
-            if (found)
-            {
-                string effectiveSource = string.IsNullOrWhiteSpace(cachedSource)
-                    ? (source == "auto" ? "uiautomator" : source)
-                    : cachedSource;
-
-                bool sourceMatches = source == "auto" ||
-                    string.Equals(effectiveSource, source, StringComparison.OrdinalIgnoreCase);
-
-                if (sourceMatches)
-                    return await ExecuteUiActionAsync(req, effectiveSource, key, cachedCenter.X, cachedCenter.Y,
-                        cachedNode, before, cancel).ConfigureAwait(false);
-            }
+            if (ui.Current is not { } before || (source != "auto" && source != before.Source) ||
+                before.Resolve(key) is not { } node || !TryReadCenter(node, out int x, out int y))
+                return Error("not_found", $"unknown UI node ref '{key}'; run ui view first");
+            return await ExecuteUiActionAsync(ui, req, before.Source, key, x, y, node, before, cancel).ConfigureAwait(false);
         }
 
         if (source == "uiautomator")
-            return await HandleUiAutomatorAsync(req, action, cancel).ConfigureAwait(false);
+            return await HandleUiAutomatorAsync(ui, req, action, cancel).ConfigureAwait(false);
 
         if (source == "jsonui")
-            return await HandleJsonUiOnlyAsync(req, isReadAction, isClickAction, cancel).ConfigureAwait(false);
+            return await HandleJsonUiOnlyAsync(ui, req, isReadAction, isClickAction, cancel).ConfigureAwait(false);
 
         if (source == "oreui")
-            return await HandleOreUiOnlyAsync(req, isReadAction, isClickAction, cancel).ConfigureAwait(false);
+            return await HandleOreUiOnlyAsync(ui, req, isReadAction, isClickAction, cancel).ConfigureAwait(false);
 
         // source == "auto": 3-tier unified UI when Hybrid upstream is connected and Minecraft is in foreground.
         bool tryHybridGameUi = IsHybrid &&
@@ -2282,7 +2309,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             IsMinecraftForeground();
 
         if (!tryHybridGameUi)
-            return await HandleUiAutomatorAsync(req, action, cancel).ConfigureAwait(false);
+            return await HandleUiAutomatorAsync(ui, req, action, cancel).ConfigureAwait(false);
 
         if (isClickAction)
         {
@@ -2317,7 +2344,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                     return Error("not_found", "matched JSON UI node has no valid screen coordinates");
 
                 string matchedRef = (string?)matched["ref"] ?? "";
-                return await ExecuteUiActionAsync(req, "jsonui", matchedRef, cx, cy, matched, jsonFetched.Observation, cancel).ConfigureAwait(false);
+                return await ExecuteUiActionAsync(ui, req, "jsonui", matchedRef, cx, cy, matched, jsonFetched.Observation, cancel).ConfigureAwait(false);
             }
 
             // Tier 2: OreUI (either native ui reported sceneType=="oreui", or native ui unavailable/empty).
@@ -2337,11 +2364,11 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                     return Error("not_found", "matched OreUI node has no valid screen coordinates");
 
                 string matchedRef = (string?)matched["ref"] ?? "";
-                return await ExecuteUiActionAsync(req, "oreui", matchedRef, cx, cy, matched, oreFetched.Observation, cancel).ConfigureAwait(false);
+                return await ExecuteUiActionAsync(ui, req, "oreui", matchedRef, cx, cy, matched, oreFetched.Observation, cancel).ConfigureAwait(false);
             }
 
             // Tier 3: Fallback to OS uiautomator.
-            return await HandleUiAutomatorAsync(req, action, cancel).ConfigureAwait(false);
+            return await HandleUiAutomatorAsync(ui, req, action, cancel).ConfigureAwait(false);
         }
 
         if (isScrollAction)
@@ -2369,7 +2396,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                         ariaLabelFilter ?? descFilter);
                     if (matched is null || !TryReadCenter(matched, out int cx, out int cy))
                         return Error("not_found", "no matching JSON UI node found for scroll");
-                    return await ExecuteUiActionAsync(req, "jsonui", (string?)matched["ref"], cx, cy, matched, jsonFetched.Observation, cancel).ConfigureAwait(false);
+                    return await ExecuteUiActionAsync(ui, req, "jsonui", (string?)matched["ref"], cx, cy, matched, jsonFetched.Observation, cancel).ConfigureAwait(false);
                 }
 
                 var oreFetched = await FetchAndMapOreUiAsync(req, cancel).ConfigureAwait(false);
@@ -2384,10 +2411,10 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                         ariaLabelFilter ?? nameFilter ?? descFilter);
                     if (matched is null || !TryReadCenter(matched, out int cx, out int cy))
                         return Error("not_found", "no matching OreUI node found for scroll");
-                    return await ExecuteUiActionAsync(req, "oreui", (string?)matched["ref"], cx, cy, matched, oreFetched.Observation, cancel).ConfigureAwait(false);
+                    return await ExecuteUiActionAsync(ui, req, "oreui", (string?)matched["ref"], cx, cy, matched, oreFetched.Observation, cancel).ConfigureAwait(false);
                 }
 
-                return await HandleUiAutomatorAsync(req, action, cancel).ConfigureAwait(false);
+                return await HandleUiAutomatorAsync(ui, req, action, cancel).ConfigureAwait(false);
             }
 
             var (sw, sh) = TryGetScreenSize();
@@ -2398,7 +2425,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             string scrollSource = (probeJson.Ok && !probeJson.IsOreUiScene && probeJson.Nodes.Count > 0)
                 ? "jsonui"
                 : "oreui";
-            return await ExecuteUiActionAsync(req, scrollSource, null, sw / 2, sh / 2, null,
+            return await ExecuteUiActionAsync(ui, req, scrollSource, null, sw / 2, sh / 2, null,
                 scrollSource == "jsonui" ? probeJson.Observation : null, cancel).ConfigureAwait(false);
         }
 
@@ -2408,6 +2435,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             var jsonFetched = await FetchJsonUiAsync(req, cancel).ConfigureAwait(false);
             if (jsonFetched.Ok && !jsonFetched.IsOreUiScene && jsonFetched.Nodes.Count > 0)
             {
+                ui.Current = jsonFetched.Observation;
                 var filtered = FilterJsonUiNodes(jsonFetched.Nodes, req);
                 return BuildJsonUiReadReply(jsonFetched, filtered);
             }
@@ -2416,6 +2444,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             var oreFetched = await FetchAndMapOreUiAsync(req, cancel).ConfigureAwait(false);
             if (oreFetched.Ok && oreFetched.Nodes.Count > 0)
             {
+                ui.Current = oreFetched.Observation;
                 var filtered = FilterOreUiNodes(oreFetched.Nodes, req);
                 return new JsonObject
                 {
@@ -2429,11 +2458,12 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             }
 
             // Tier 3: OS uiautomator fallback.
-            return await HandleUiAutomatorAsync(req, action, cancel).ConfigureAwait(false);
+            return await HandleUiAutomatorAsync(ui, req, action, cancel).ConfigureAwait(false);
         }
     }
 
     private async Task<JsonObject> HandleJsonUiOnlyAsync(
+        UiSession ui,
         JsonObject req,
         bool isReadAction,
         bool isClickAction,
@@ -2463,7 +2493,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 return Error("not_found", "matched JSON UI node has no valid screen coordinates");
 
             string matchedRef = (string?)matched["ref"] ?? "";
-            return await ExecuteUiActionAsync(req, "jsonui", matchedRef, cx, cy, matched, fetched.Observation, cancel).ConfigureAwait(false);
+            return await ExecuteUiActionAsync(ui, req, "jsonui", matchedRef, cx, cy, matched, fetched.Observation, cancel).ConfigureAwait(false);
         }
 
         if (!isReadAction)
@@ -2487,13 +2517,13 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 if (matched is null || !TryReadCenter(matched, out int cx, out int cy))
                     return Error("not_found", "no matching JSON UI node found for scroll");
 
-                return await ExecuteUiActionAsync(req, "jsonui", (string?)matched["ref"], cx, cy, matched, fetched.Observation, cancel).ConfigureAwait(false);
+                return await ExecuteUiActionAsync(ui, req, "jsonui", (string?)matched["ref"], cx, cy, matched, fetched.Observation, cancel).ConfigureAwait(false);
             }
 
             var (sw, sh) = TryGetScreenSize();
             if (sw <= 0 || sh <= 0)
                 return Error("adb_error", "unable to determine screen size for ui scroll");
-            return await ExecuteUiActionAsync(req, "jsonui", null, sw / 2, sh / 2, null, null, cancel).ConfigureAwait(false);
+            return await ExecuteUiActionAsync(ui, req, "jsonui", null, sw / 2, sh / 2, null, null, cancel).ConfigureAwait(false);
         }
 
         // Read actions
@@ -2501,6 +2531,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             var fetched = await FetchJsonUiAsync(req, cancel).ConfigureAwait(false);
             if (!fetched.Ok)
                 return fetched.ErrorReply ?? Error("upstream_unavailable", "Android upstream BeDD server is not connected");
+            ui.Current = fetched.Observation;
             if (fetched.IsOreUiScene || fetched.Nodes.Count == 0)
                 return BuildJsonUiReadReply(fetched, new JsonArray());
 
@@ -2510,6 +2541,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     }
 
     private async Task<JsonObject> HandleOreUiOnlyAsync(
+        UiSession ui,
         JsonObject req,
         bool isReadAction,
         bool isClickAction,
@@ -2538,7 +2570,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 return Error("not_found", "matched OreUI node has no valid screen coordinates");
 
             string matchedRef = (string?)matched["ref"] ?? "";
-            return await ExecuteUiActionAsync(req, "oreui", matchedRef, cx, cy, matched, fetched.Observation, cancel).ConfigureAwait(false);
+            return await ExecuteUiActionAsync(ui, req, "oreui", matchedRef, cx, cy, matched, fetched.Observation, cancel).ConfigureAwait(false);
         }
 
         if (!isReadAction)
@@ -2560,13 +2592,13 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 if (matched is null || !TryReadCenter(matched, out int cx, out int cy))
                     return Error("not_found", "no matching OreUI node found for scroll");
 
-                return await ExecuteUiActionAsync(req, "oreui", (string?)matched["ref"], cx, cy, matched, fetched.Observation, cancel).ConfigureAwait(false);
+                return await ExecuteUiActionAsync(ui, req, "oreui", (string?)matched["ref"], cx, cy, matched, fetched.Observation, cancel).ConfigureAwait(false);
             }
 
             var (sw, sh) = TryGetScreenSize();
             if (sw <= 0 || sh <= 0)
                 return Error("adb_error", "unable to determine screen size for ui scroll");
-            return await ExecuteUiActionAsync(req, "oreui", null, sw / 2, sh / 2, null, null, cancel).ConfigureAwait(false);
+            return await ExecuteUiActionAsync(ui, req, "oreui", null, sw / 2, sh / 2, null, null, cancel).ConfigureAwait(false);
         }
 
         // Read actions
@@ -2574,6 +2606,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             var fetched = await FetchAndMapOreUiAsync(req, cancel).ConfigureAwait(false);
             if (!fetched.Ok)
                 return fetched.ErrorReply ?? Error("upstream_unavailable", "Android upstream BeDD server is not connected");
+            ui.Current = fetched.Observation;
             if (fetched.Nodes.Count == 0)
             {
                 return new JsonObject
@@ -2600,15 +2633,17 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         }
     }
 
-    private JsonArray? ReadUiAutomator()
+    private JsonArray? ReadUiAutomator(int timeoutMs = 20000)
     {
+        // A concurrent dump or a late reply must not replace the XML this read will consume.
+        string path = $"/sdcard/bedd_ui_{Guid.NewGuid():N}.xml";
         var (exit, stdout, _) = _adb.Shell(Serial,
-            "uiautomator dump /sdcard/bedd_ui.xml >/dev/null 2>&1 && cat /sdcard/bedd_ui.xml && rm -f /sdcard/bedd_ui.xml",
-            20000);
+            $"uiautomator dump {path} >/dev/null 2>&1 && cat {path} && rm -f {path}",
+            timeoutMs);
         return exit == 0 ? TryParseUiAutomatorXml(stdout) : null;
     }
 
-    private async Task<JsonObject> HandleUiAutomatorAsync(JsonObject req, string action, CancellationToken cancel)
+    private async Task<JsonObject> HandleUiAutomatorAsync(UiSession ui, JsonObject req, string action, CancellationToken cancel)
     {
         switch (action)
         {
@@ -2621,7 +2656,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 var nodes = ReadUiAutomator();
                 if (nodes is null)
                     return Error("ui_unavailable", "uiautomator dump failed");
-                CacheUiNodeCenters(nodes, source: "uiautomator");
+                ui.Current = DescribeUi(nodes);
                 var filtered = FilterUiAutomatorNodes(nodes, req);
 
                 return new JsonObject
@@ -2648,12 +2683,12 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 var nodes = ReadUiAutomator();
                 if (nodes is null)
                     return Error("ui_unavailable", "uiautomator dump failed");
-                var before = CacheUiNodeCenters(nodes);
+                var before = DescribeUi(nodes);
                 var matched = FindBestUiAutomatorNode(nodes, textFilter, idFilter, descFilter);
                 if (matched is null || !TryReadCenter(matched, out int cx, out int cy))
                     return Error("not_found", "no matching UI node found");
 
-                return await ExecuteUiActionAsync(req, "uiautomator", (string?)matched["ref"], cx, cy, matched, before, cancel).ConfigureAwait(false);
+                return await ExecuteUiActionAsync(ui, req, "uiautomator", (string?)matched["ref"], cx, cy, matched, before, cancel).ConfigureAwait(false);
             }
             case "scroll":
             {
@@ -2663,7 +2698,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 var (w, h) = TryGetScreenSize();
                 if (w <= 0 || h <= 0)
                     return Error("adb_error", "unable to determine screen size for ui scroll");
-                return await ExecuteUiActionAsync(req, "uiautomator", null, w / 2, h / 2, null, null, cancel).ConfigureAwait(false);
+                return await ExecuteUiActionAsync(ui, req, "uiautomator", null, w / 2, h / 2, null, null, cancel).ConfigureAwait(false);
             }
             default:
                 return Error("invalid_arg", $"unsupported ui action '{action}'");
@@ -2731,21 +2766,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         if (string.Equals(sceneType, "oreui", StringComparison.OrdinalIgnoreCase))
             return new JsonUiFetchResult(true, sceneType, scene, screen, title, [], null);
 
-        var mapped = new List<JsonObject>();
-        UiObservation? observation = null;
-        if (uiResp["nodes"] is JsonArray rawNodes && rawNodes.Count > 0)
-        {
-            observation = DescribeUi(rawNodes, uiResp, uiReq);
-            var (scaleX, scaleY, screenW, screenH) = ComputeUiScale(uiResp);
-            lock (_uiLock)
-            {
-                ResetUiCacheLocked(observation);
-                int nextIndex = 0;
-                CacheJsonUiTreeLocked(rawNodes, scaleX, scaleY, screenW, screenH, ref nextIndex, mapped);
-            }
-        }
-
-        return new JsonUiFetchResult(true, sceneType, scene, screen, title, mapped, null, observation);
+        var observation = DescribeUi(uiResp["nodes"] as JsonArray ?? [], uiResp, uiReq);
+        return new JsonUiFetchResult(true, sceneType, scene, screen, title, observation.Nodes, null, observation);
     }
 
     private static JsonObject BuildJsonUiReadReply(JsonUiFetchResult fetched, JsonArray filtered)
@@ -2768,7 +2790,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         return reply;
     }
 
-    private void CacheJsonUiTreeLocked(
+    private static void MapJsonUiTree(
         JsonArray rawNodes,
         double scaleX,
         double scaleY,
@@ -2787,7 +2809,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             string? existingRef = (string?)rawNode["ref"];
             string nodeRef = string.IsNullOrWhiteSpace(existingRef) ? $"json-{idx}" : existingRef.Trim();
 
-            bool hasBounds = TryExtractOreUiBounds(
+            TryExtractOreUiBounds(
                 rawNode,
                 scaleX,
                 scaleY,
@@ -2801,23 +2823,15 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 out int cy);
 
             var unified = BuildUnifiedJsonUiNode(rawNode, nodeRef, x1, y1, x2, y2, cx, cy);
-            if (rawNode["value"] is { } value)
-                unified["value"] = value.DeepClone();
+            CopyUiState(rawNode, unified);
             int depth = TryGetCoord(rawNode, "depth", out int level) ? level : nestedDepth;
             if (rawNode.ContainsKey("depth") || nestedDepth > 0 || rawNode["children"] is JsonArray)
                 unified["depth"] = depth;
             mapped.Add(unified);
 
-            if (hasBounds)
-            {
-                _uiNodeCenters[nodeRef] = (cx, cy);
-                _uiNodeSources[nodeRef] = "jsonui";
-                _uiNodesByRef[nodeRef] = (JsonObject)unified.DeepClone();
-            }
-
             if (rawNode["children"] is JsonArray children && children.Count > 0)
             {
-                CacheJsonUiTreeLocked(children, scaleX, scaleY, screenW, screenH, ref nextIndex, mapped, depth + 1);
+                MapJsonUiTree(children, scaleX, scaleY, screenW, screenH, ref nextIndex, mapped, depth + 1);
             }
         }
     }
@@ -2854,25 +2868,11 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
         string url = (string?)oreResp["url"] ?? "";
         string title = (string?)oreResp["title"] ?? "";
-        var mapped = new List<JsonObject>();
-        UiObservation? observation = null;
-
-        if (oreResp["nodes"] is JsonArray rawNodes && rawNodes.Count > 0)
-        {
-            observation = DescribeUi(rawNodes, oreResp, oreReq);
-            var (scaleX, scaleY, screenW, screenH) = ComputeUiScale(oreResp);
-            lock (_uiLock)
-            {
-                ResetUiCacheLocked(observation);
-                int nextIndex = 0;
-                CacheOreUiTreeLocked(rawNodes, scaleX, scaleY, screenW, screenH, mutateRawRef: false, ref nextIndex, mapped);
-            }
-        }
-
-        return new OreUiFetchResult(true, url, title, mapped, null, observation);
+        var observation = DescribeUi(oreResp["nodes"] as JsonArray ?? [], oreResp, oreReq);
+        return new OreUiFetchResult(true, url, title, observation.Nodes, null, observation);
     }
 
-    private void CacheOreUiTreeLocked(
+    private static void MapOreUiTree(
         JsonArray rawNodes,
         double scaleX,
         double scaleY,
@@ -2880,7 +2880,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         int screenH,
         bool mutateRawRef,
         ref int nextIndex,
-        List<JsonObject>? mapped)
+        List<JsonObject> mapped,
+        int depth = 0)
     {
         foreach (var item in rawNodes)
         {
@@ -2893,7 +2894,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             if (mutateRawRef && string.IsNullOrWhiteSpace(existingRef))
                 rawNode["ref"] = nodeRef;
 
-            bool hasBounds = TryExtractOreUiBounds(
+            TryExtractOreUiBounds(
                 rawNode,
                 scaleX,
                 scaleY,
@@ -2907,18 +2908,14 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 out int cy);
 
             var unified = BuildUnifiedOreUiNode(rawNode, nodeRef, x1, y1, x2, y2, cx, cy);
-            mapped?.Add(unified);
-
-            if (hasBounds)
-            {
-                _uiNodeCenters[nodeRef] = (cx, cy);
-                _uiNodeSources[nodeRef] = "oreui";
-                _uiNodesByRef[nodeRef] = (JsonObject)unified.DeepClone();
-            }
+            CopyUiState(rawNode, unified);
+            if (depth > 0)
+                unified["depth"] = depth;
+            mapped.Add(unified);
 
             if (rawNode["children"] is JsonArray children && children.Count > 0)
             {
-                CacheOreUiTreeLocked(children, scaleX, scaleY, screenW, screenH, mutateRawRef, ref nextIndex, mapped);
+                MapOreUiTree(children, scaleX, scaleY, screenW, screenH, mutateRawRef, ref nextIndex, mapped, depth + 1);
             }
         }
     }
@@ -2926,9 +2923,16 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     private static bool IsOrientationMismatch(double w1, double h1, double w2, double h2) =>
         w1 != h1 && w2 != h2 && ((w1 > h1) != (w2 > h2));
 
-    internal (double ScaleX, double ScaleY, int ScreenW, int ScreenH) ComputeUiScale(JsonObject uiResp)
+    internal (double ScaleX, double ScaleY, int ScreenW, int ScreenH) ComputeUiScale(JsonObject uiResp, bool cachedOnly = false)
     {
-        var (screenW, screenH) = TryGetScreenSize();
+        int screenW, screenH;
+        if (cachedOnly)
+        {
+            lock (_stateLock)
+                (screenW, screenH) = (_cachedScreenWidth, _cachedScreenHeight);
+        }
+        else
+            (screenW, screenH) = TryGetScreenSize();
         double vpW = 0;
         double vpH = 0;
 
@@ -2956,7 +2960,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
         if (IsOrientationMismatch(vpW, vpH, screenW, screenH))
         {
-            var (refreshedW, refreshedH) = TryGetScreenSize(refresh: true);
+            var (refreshedW, refreshedH) = cachedOnly ? (screenW, screenH) : TryGetScreenSize(refresh: true);
             if (refreshedW > 0 && refreshedH > 0)
             {
                 screenW = refreshedW;
@@ -3147,7 +3151,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             ["ariaLabel"] = ariaLabel,
             ["testId"] = testId,
             ["id"] = id,
-            ["role"] = role,
+            ["role"] = role.Length > 0 ? role : tag.ToLowerInvariant(),
             ["tag"] = tag,
             ["clickable"] = clickable,
             ["disabled"] = disabled,
@@ -3189,7 +3193,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         else
         {
             string lowerRole = role.Trim().ToLowerInvariant();
-            clickable = lowerRole is "button" or "toggle" or "slider" or "dropdown" or "edit_box" or "input" or "link" or "tab" or "checkbox" or "switch" ||
+            clickable = lowerRole is "button" or "toggle" or "slider" or "dropdown" or "edit_box" or "input" or "text_input" or "link" or "tab" or "checkbox" or "switch" ||
                         name.Contains("button", StringComparison.OrdinalIgnoreCase);
         }
 
@@ -3217,17 +3221,37 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         return node;
     }
 
-    // Cache the full read with its refs. A filtered view and an unfiltered reread must compare
-    // the same nodes, with the same maxNodes and URL, without replacing another client's refs.
-    private sealed record UiObservation(JsonObject? ReadRequest, string? Scene, bool Empty, string Digest);
+    private static readonly string[] UiStateFields = ["visible", "enabled", "selected", "checked", "value"];
+
+    private static void CopyUiState(JsonObject raw, JsonObject node)
+    {
+        var state = raw["state"] as JsonObject;
+        foreach (string field in UiStateFields)
+            if ((raw[field] ?? state?[field]) is { } value)
+                node[field] = value.DeepClone();
+        if ((bool?)state?["invisible"] == true || (bool?)state?["hidden"] == true)
+            node["visible"] = false;
+    }
+
+    private sealed record UiObservation(JsonObject? ReadRequest, string? Scene, List<JsonObject> Nodes, string Digest)
+    {
+        public string Source => (string?)ReadRequest?["op"] switch
+        {
+            "ui" => "jsonui", "oreui" => "oreui", _ => "uiautomator",
+        };
+        public JsonObject? Resolve(string key) => Nodes.FirstOrDefault(node =>
+            key.Equals((string?)node["ref"], StringComparison.OrdinalIgnoreCase) && TryReadBoundsNonEmpty(node));
+    }
 
     private static readonly string[] UiDigestFields =
     [
+        "ref", "depth", "tag", "class", "interactive", "act", "hidden", "invisible",
         "name", "path", "role", "id", "testId", "resourceId", "text", "desc", "ariaLabel", "aria-label", "value",
         "visible", "enabled", "disabled", "clickable", "selected", "checked", "bounds", "rect", "center",
     ];
 
-    private static UiObservation DescribeUi(JsonArray nodes, JsonObject? response = null, JsonObject? readRequest = null)
+    private UiObservation DescribeUi(JsonArray nodes, JsonObject? response = null, JsonObject? readRequest = null,
+        bool assignRefs = false, bool cachedOnly = false)
     {
         var buffer = new ArrayBufferWriter<byte>();
         using var writer = new Utf8JsonWriter(buffer);
@@ -3274,20 +3298,35 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         writer.WriteEndArray();
         writer.Flush();
         string? scene = (string?)response?["scene"] ?? (string?)response?["screen"] ?? (string?)response?["screenName"];
-        return new UiObservation(readRequest, scene, nodes.Count == 0, Convert.ToHexString(SHA256.HashData(buffer.WrittenSpan)));
+        List<JsonObject> mapped = [];
+        if (response is null)
+            mapped.AddRange(nodes.OfType<JsonObject>());
+        else if (nodes.Count > 0)
+        {
+            var (sx, sy, w, h) = ComputeUiScale(response, cachedOnly);
+            int index = 0;
+            if ((string?)readRequest?["op"] == "oreui")
+                MapOreUiTree(nodes, sx, sy, w, h, assignRefs, ref index, mapped);
+            else
+                MapJsonUiTree(nodes, sx, sy, w, h, ref index, mapped);
+        }
+        return new UiObservation(readRequest, scene, mapped, Convert.ToHexString(SHA256.HashData(buffer.WrittenSpan)));
     }
 
-    private async Task<UiObservation?> ObserveUiAsync(JsonObject? readRequest, CancellationToken cancel)
+    private async Task<UiObservation?> ObserveUiAsync(JsonObject? readRequest, CancellationToken cancel, int? remainingMs = null)
     {
         try
         {
             if (readRequest is null)
-                return ReadUiAutomator() is { } dump ? DescribeUi(dump) : null;
-            var response = await TryForwardUpstreamAsync(readRequest, cancel).ConfigureAwait(false);
+                return ReadUiAutomator(remainingMs ?? 20000) is { } dump ? DescribeUi(dump) : null;
+            var request = (JsonObject)readRequest.DeepClone();
+            if (remainingMs is int left)
+                request["timeoutMs"] = Math.Min(left, (int?)request["timeoutMs"] ?? left);
+            var response = await TryForwardUpstreamAsync(request, cancel).ConfigureAwait(false);
             if (response is null || !GameClient.IsOk(response) || response["nodes"] is not JsonArray nodes ||
                 (string?)response["sceneType"] == "unknown" || nodes.Any(n => n is not JsonObject))
                 return null;
-            return DescribeUi(nodes, response, readRequest);
+            return DescribeUi(nodes, response, readRequest, cachedOnly: remainingMs.HasValue);
         }
         catch (Exception) when (!cancel.IsCancellationRequested)
         {
@@ -3296,7 +3335,41 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         }
     }
 
-    private async Task<JsonObject> ExecuteUiActionAsync(JsonObject req, string source, string? nodeRef, int cx, int cy,
+    private async Task<UiObservation?> ObserveUntilAsync(UiObservation before, int budgetMs, CancellationToken cancel)
+    {
+        long start = Stopwatch.GetTimestamp();
+        int Remaining() => budgetMs - (int)Math.Ceiling(Stopwatch.GetElapsedTime(start).TotalMilliseconds);
+        UiObservation? last = null;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        var token = deadline.Token;
+        deadline.CancelAfter(budgetMs);
+        try
+        {
+            while (Remaining() > 0)
+            {
+                // ADB shell is synchronous. Limit both its process timeout and the wait for its result.
+                var read = Task.Run(() =>
+                {
+                    int left = Remaining();
+                    return left > 0 ? ObserveUiAsync(before.ReadRequest, token, left) : Task.FromResult<UiObservation?>(null);
+                }, token);
+                var next = await read.WaitAsync(token).ConfigureAwait(false);
+                if (next is null)
+                    break;
+                last = next;
+                if (before.Scene != next.Scene || before.Digest != next.Digest)
+                    break;
+                int pause = Math.Min(30, Remaining());
+                if (pause <= 0)
+                    break;
+                await Task.Delay(pause, token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested) { }
+        return last;
+    }
+
+    private async Task<JsonObject> ExecuteUiActionAsync(UiSession ui, JsonObject req, string source, string? nodeRef, int cx, int cy,
         JsonObject? node, UiObservation? before, CancellationToken cancel)
     {
         // A scroll without a target may not have needed a lookup.
@@ -3313,34 +3386,22 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         if (!GameClient.IsOk(reply))
             return reply;
 
-        int delay = TryGetCoord(req, "observeMs", out int ms) ? Math.Clamp(ms, 0, 5000) : 150;
-        await Task.Delay(delay, cancel).ConfigureAwait(false);
-        var after = await ObserveUiAsync(readRequest, cancel).ConfigureAwait(false);
+        int budget = TryGetCoord(req, "observeMs", out int ms) ? Math.Clamp(ms, 0, 5000) : 150;
+        var after = before is null || budget == 0 ? null : await ObserveUntilAsync(before, budget, cancel).ConfigureAwait(false);
         string outcome;
         if (before is null || after is null)
             outcome = "unverified";
-        else if ((!before.Empty && after.Empty) ||
+        else if ((before.Nodes.Count > 0 && after.Nodes.Count == 0) ||
                  (before.Scene is { Length: > 0 } && after.Scene is { Length: > 0 } && before.Scene != after.Scene))
             outcome = "closed";
         else
             outcome = before.Digest == after.Digest ? "unchanged" : "changed";
-        // A second action on the same cached ref starts from the last observed state.
-        // Never overwrite a newer read or reuse coordinates from a closed scene.
-        if (before is not null && after is not null)
-        {
-            lock (_uiLock)
-            {
-                if (ReferenceEquals(_uiObservation, before))
-                {
-                    if (outcome == "closed")
-                        ResetUiCacheLocked(null);
-                    else
-                        _uiObservation = after;
-                }
-            }
-        }
         reply["outcome"] = outcome;
         reply["changed"] = outcome is "changed" or "closed";
+        ui.Current = outcome == "closed" ? null : after ?? before;
+        if (before is not null && after is not null)
+            ui.History.Action(reply, Interlocked.Increment(ref _nextUiRevision), source, after.Scene,
+                before.Nodes, after.Nodes, outcome == "closed");
         return reply;
     }
 
@@ -3462,7 +3523,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         return reply;
     }
 
-    private bool IsExplicitlyAndroidOnlyLookup(JsonObject req)
+    private static bool IsExplicitlyAndroidOnlyLookup(JsonObject req)
     {
         if (GetTrimmedString(req, "resourceId") is not null)
             return true;
@@ -3470,19 +3531,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         string? id = GetTrimmedString(req, "id");
         if (id is not null && id.Contains(":id/", StringComparison.OrdinalIgnoreCase))
             return true;
-
-        string? nodeRef = GetTrimmedString(req, "ref");
-        if (nodeRef is not null)
-        {
-            lock (_uiLock)
-            {
-                if (_uiNodeSources.TryGetValue(nodeRef, out string? src) &&
-                    string.Equals(src, "uiautomator", StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-        }
 
         return false;
     }
@@ -3996,6 +4044,15 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 ["desc"] = desc,
                 ["resourceId"] = resourceId,
                 ["class"] = className,
+                ["role"] = className.Split('.').Last().ToLowerInvariant() switch
+                {
+                    "button" or "imagebutton" => "button",
+                    "switch" or "checkbox" or "togglebutton" => "toggle",
+                    "edittext" => "text_input",
+                    "seekbar" => "slider",
+                    "scrollview" or "horizontalscrollview" or "listview" or "recyclerview" => "scroll",
+                    _ => clickable ? "button" : "text",
+                },
                 ["clickable"] = clickable,
                 ["enabled"] = (string?)el.Attribute("enabled") != "false",
                 ["checked"] = (string?)el.Attribute("checked") == "true",
@@ -4192,28 +4249,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     {
         errorCode = null;
         errorMessage = null;
-
-        if (req["ref"] is JsonValue refVal && refVal.TryGetValue(out string? nodeRef) && !string.IsNullOrWhiteSpace(nodeRef))
-        {
-            string key = nodeRef.Trim();
-            (int X, int Y) center;
-            lock (_uiLock)
-            {
-                if (!_uiNodeCenters.TryGetValue(key, out center))
-                {
-                    x = 0;
-                    y = 0;
-                    errorCode = "not_found";
-                    errorMessage = $"unknown UI node ref '{key}'; run ui view first";
-                    return false;
-                }
-            }
-            int ox = TryGetCoord(req, "offsetX", out int oxVal) ? oxVal : 0;
-            int oy = TryGetCoord(req, "offsetY", out int oyVal) ? oyVal : 0;
-            x = center.X + ox;
-            y = center.Y + oy;
-            return true;
-        }
 
         if (TryGetDouble(req, "rx", out double rx) && TryGetDouble(req, "ry", out double ry))
         {
