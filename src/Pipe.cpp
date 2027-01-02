@@ -472,7 +472,7 @@ json handle(json const& j) {
         // mouse: absolute pointer (menus, inventories). raw: relative movement (the in-world
         // camera while the mouse is grabbed). Buttons and wheel work the same in both.
         bool        raw    = op == "raw";
-        if (!raw && j.contains("ref")) return uiMouseOp(j); // aimed at a control of a `ui` snapshot (UiActions.cpp)
+        if (!raw && (j.contains("ref") || j.contains("find"))) return uiMouseOp(j); // aimed at a `ui` control (UiActions.cpp)
         std::string action = j.value("action", "move");
         if (!raw && (j.contains("x") || j.contains("rx") || action == "move")) {
             postMove(targetPoint(j));
