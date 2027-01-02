@@ -358,4 +358,24 @@ describe('BeDD WebSocket protocol', { skip }, () => {
       await b.close();
     }
   });
+  it('ui: format json honours find, keeping the ancestors of each match', { skip: !isClient }, async () => {
+    const c = await Client.open();
+    try {
+      const none = await c.request({ op: 'ui', format: 'json', find: 'no control is called this 9f1c' });
+      assert.equal(none.ok, true, JSON.stringify(none));
+      assert.deepEqual(none.roots, []);
+      assert.equal(Object.keys(none.nodes).length, 0);
+      const all = await c.request({ op: 'ui', format: 'json' });
+      const named = Object.values(all.nodes).find((n) => n.text && n.text.length > 2);
+      if (!named) return;
+      const found = await c.request({ op: 'ui', format: 'json', find: named.text });
+      assert.equal(found.ok, true, JSON.stringify(found));
+      const nodes = Object.values(found.nodes);
+      assert.ok(nodes.length <= Object.keys(all.nodes).length);
+      assert.ok(nodes.some((n) => n.text === named.text));
+      for (const n of nodes) if (n.parent) assert.ok(found.nodes[n.parent], `parent ${n.parent} of ${n.ref} kept`);
+    } finally {
+      await c.close();
+    }
+  });
 });
