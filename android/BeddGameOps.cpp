@@ -124,6 +124,34 @@ inline void writeField(void* base, int32_t offset, T const& val) noexcept {
     std::memcpy(reinterpret_cast<uint8_t*>(base) + offset, &val, sizeof(T));
 }
 
+void appendWorldState(json& out, void* player, GameAnchors const& a) {
+    if (!a.levelTick && !a.dimension) return;
+    using GetPtr = void* (*)(void*);
+    auto* source = reinterpret_cast<GetPtr>(a.actorGetDimensionBlockSourceVa)(player);
+    if (!isSanePtr(source) || stripTag(readField<uintptr_t>(source, 0)) != a.vtableBlockSource) return;
+
+    if (a.dimension && isSanePtr(readField<void*>(source, a.blockSourceDimensionOff))) {
+        using GetId = int32_t (*)(void*);
+        out["dimension"] = reinterpret_cast<GetId>(a.blockSourceGetDimensionIdVa)(source);
+    }
+    if (!a.levelTick) return;
+    auto* level = reinterpret_cast<GetPtr>(a.blockSourceGetLevelVa)(source);
+    if (!isSanePtr(level)) return;
+
+    // A client level must inherit the resolved getter and provide a live getLevelData override.
+    uintptr_t const vt = stripTag(readField<uintptr_t>(level, 0));
+    int32_t const tickVoff = a.levelGetCurrentTickSlot * 8;
+    if (vt < a.relroStart || vt >= a.relroEnd || a.relroEnd - vt < 8u + std::max(tickVoff, a.levelGetLevelDataVoff))
+        return;
+    auto const* table = reinterpret_cast<void const*>(vt);
+    if (readField<uintptr_t>(table, tickVoff) != a.levelGetCurrentTickVa
+        || !a.isValidCodePtr(readField<uintptr_t>(table, a.levelGetLevelDataVoff))) return;
+
+    // Tick const& is returned in x0; tickID is the full unsigned first word.
+    auto const* tick = reinterpret_cast<GetPtr>(a.levelGetCurrentTickVa)(level);
+    if (isSanePtr(tick)) out["levelTick"] = readField<uint64_t>(tick, 0);
+}
+
 float wrapDegrees(float d) noexcept {
     d = std::fmod(d, 360.0f);
     if (d <= -180.0f) d += 360.0f;
@@ -830,6 +858,7 @@ nlohmann::json BeddGameOps::opWorld(nlohmann::json const& req) {
             };
 
             if (inGame && isSanePtr(lp)) {
+                appendWorldState(out, lp, a);
                 void* svc = readField<void*>(lp, a.actorStateVectorOff);
                 if (isSanePtr(svc)) {
                     Vec3 const pos = readField<Vec3>(svc, 0);

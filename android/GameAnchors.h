@@ -16,6 +16,8 @@ struct GameAnchors {
     uintptr_t   loadBias  = 0;
     uintptr_t   textStart = 0;
     uintptr_t   textEnd   = 0;
+    uintptr_t   relroStart = 0;
+    uintptr_t   relroEnd   = 0;
     double      resolveMs = 0.0;
 
     // RTTI primary vtable address points (offset_to_top == 0)
@@ -26,6 +28,7 @@ struct GameAnchors {
     uintptr_t vtableMinecraft               = 0;
     uintptr_t vtableMinecraftGame           = 0;
     uintptr_t vtableLevel                   = 0;
+    uintptr_t vtableBlockSource             = 0;
     uintptr_t vtableSceneStack              = 0;
     uintptr_t vtablePlayerInventory         = 0;
     uintptr_t vtableOptions                 = 0;
@@ -80,6 +83,8 @@ struct GameAnchors {
     // Feature availability flags (validated against R-X segment & field offset bounds)
     bool canHookUpdate = false;
     bool canWorld      = false;
+    bool levelTick     = false;
+    bool dimension     = false;
     bool canSlot       = false;
     bool canLook       = false;
     bool canTimeScale  = false;
@@ -128,6 +133,14 @@ struct GameAnchors {
     uintptr_t ciUpdateVa                 = 0;
     int       ciGetLocalPlayerSlot       = -1;
     uintptr_t ciGetLocalPlayerVa         = 0;
+    uintptr_t actorGetDimensionBlockSourceVa = 0;
+    uintptr_t blockSourceGetLevelVa          = 0;
+    uintptr_t blockSourceGetDimensionIdVa    = 0;
+    int32_t   blockSourceDimensionOff        = -1;
+    int       levelGetCurrentTickSlot        = -1;
+    uintptr_t levelGetCurrentTickVa          = 0;
+    int32_t   levelGetLevelDataVoff          = -1;
+    int32_t   levelDataCurrentTickOff        = -1;
     int       sceneStackGetTopScreenSlot = -1;
     int       ciGetTopScreenNameSlot     = -1;
     uintptr_t ciGetTopScreenNameVa       = 0;
@@ -387,6 +400,7 @@ struct GameAnchors {
         return off >= 0 && off <= 0x2000;
     }
 
+    [[nodiscard]] nlohmann::json toFeaturesJson() const;
     [[nodiscard]] nlohmann::json toJson() const;
     [[nodiscard]] nlohmann::json toSummaryJson() const;
 };

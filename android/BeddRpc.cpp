@@ -248,6 +248,13 @@ ws::Handlers makeRpcHandlers(std::shared_ptr<RuntimeState> state) {
             resp["pid"]         = static_cast<int64_t>(::getpid());
             resp["port"]        = state->getPort ? state->getPort() : 0;
             resp["defaultMode"] = "input";
+            resp["features"]    = nlohmann::json::object();
+            if (state->callbacks.getAnchorsSummary) {
+                auto const anchors = state->callbacks.getAnchorsSummary();
+                if (auto it = anchors.find("features"); it != anchors.end() && it->is_object()) {
+                    resp["features"] = *it;
+                }
+            }
             resp["client"]      = {
                 {"w",      sz.width },
                 {"h",      sz.height},
