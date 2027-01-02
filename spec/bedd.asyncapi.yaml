@@ -25,17 +25,20 @@ info:
 
     1. **bedboo** (the default and the first choice): semantic game ops on the client's own input
        pipeline and network session: `world`, `look`, `input`, `slot`, `action`, `button`,
-       `settings`, `send`, `stack`, `timescale`, `join`, `tap`. Small JSON in, small JSON out; this is what
+       `settings`, `send`, `stack`, `timescale`, `join`, `tap`, `dig`. Small JSON in, small JSON out; this is what
        [bedboo](https://github.com/LiteLDev/bedboo)'s transport `bedd` uses.
-    2. **ui** (for menus and screens the bedboo ops do not cover): `ui` answers the screen in front
-       as one line per control (JSON UI and Ore UI alike) and acts on a control by its `ref` (click,
-       set text, scroll).
+    2. **ui** (for menus and screens the bedboo ops do not cover): `ui` reads the front screen
+       as text on Windows or ordered nodes on Android, compares revisions and acts on controls
+       by `ref` or `find`.
     3. **input** (the last resort): what a user does with a keyboard and mouse, plus screenshots:
        `key`, `text`, `mouse`, `raw`, `release`, `flush`, `focus`, `window`, `screenshot`.
        Screenshots and pixel coordinates cost an agent far more tokens than a `ui` view and break
        when the layout changes: use them only when the other two modes cannot do the job.
 
-    `ping`, `state`, `manager`, `close` and `symbols` belong to no mode (tag `system`).
+    `ping`, `state`, `manager`, `close`, `symbols`, `steps` and `wait` belong to no mode (tag
+    `system`). `steps` runs known requests of any mode in one round trip and reads the result once;
+    `wait` holds its reply until the game is in a state, instead of a caller polling. `ping`
+    `features` names what a game or proxy supports beyond its `modes`.
 
     ## Finding a game
 
@@ -108,6 +111,10 @@ channels:
       managerReply: { $ref: '#/components/messages/managerReply' }
       closeRequest: { $ref: '#/components/messages/closeRequest' }
       closeReply: { $ref: '#/components/messages/closeReply' }
+      stepsRequest: { $ref: '#/components/messages/stepsRequest' }
+      stepsReply: { $ref: '#/components/messages/stepsReply' }
+      waitRequest: { $ref: '#/components/messages/waitRequest' }
+      waitReply: { $ref: '#/components/messages/waitReply' }
       symbolsRequest: { $ref: '#/components/messages/symbolsRequest' }
       symbolsReply: { $ref: '#/components/messages/symbolsReply' }
       worldRequest: { $ref: '#/components/messages/worldRequest' }
@@ -122,6 +129,8 @@ channels:
       actionReply: { $ref: '#/components/messages/actionReply' }
       buttonRequest: { $ref: '#/components/messages/buttonRequest' }
       buttonReply: { $ref: '#/components/messages/buttonReply' }
+      digRequest: { $ref: '#/components/messages/digRequest' }
+      digReply: { $ref: '#/components/messages/digReply' }
       settingsRequest: { $ref: '#/components/messages/settingsRequest' }
       settingsReply: { $ref: '#/components/messages/settingsReply' }
       sendRequest: { $ref: '#/components/messages/sendRequest' }
@@ -212,6 +221,30 @@ operations:
       messages:
         - { $ref: '#/channels/v1/messages/closeReply' }
         - { $ref: '#/channels/v1/messages/errorReply' }
+  steps:
+    action: send
+    channel: { $ref: '#/channels/v1' }
+    title: steps
+    summary: Runs requests in order in one round trip, stopping at the first that fails, then reads the result once.
+    tags: [{ $ref: '#/components/tags/system' }]
+    messages: [{ $ref: '#/channels/v1/messages/stepsRequest' }]
+    reply:
+      channel: { $ref: '#/channels/v1' }
+      messages:
+        - { $ref: '#/channels/v1/messages/stepsReply' }
+        - { $ref: '#/channels/v1/messages/errorReply' }
+  wait:
+    action: send
+    channel: { $ref: '#/channels/v1' }
+    title: wait
+    summary: Replies once the game is in a state (screen, world, UI text, tick), or on timeout.
+    tags: [{ $ref: '#/components/tags/system' }]
+    messages: [{ $ref: '#/channels/v1/messages/waitRequest' }]
+    reply:
+      channel: { $ref: '#/channels/v1' }
+      messages:
+        - { $ref: '#/channels/v1/messages/waitReply' }
+        - { $ref: '#/channels/v1/messages/errorReply' }
   symbols:
     action: send
     channel: { $ref: '#/channels/v1' }
@@ -297,6 +330,18 @@ operations:
       channel: { $ref: '#/channels/v1' }
       messages:
         - { $ref: '#/channels/v1/messages/buttonReply' }
+        - { $ref: '#/channels/v1/messages/errorReply' }
+  dig:
+    action: send
+    channel: { $ref: '#/channels/v1' }
+    title: dig
+    summary: Turns to a block, holds attack and replies once the block is broken.
+    tags: [{ $ref: '#/components/tags/bedboo' }]
+    messages: [{ $ref: '#/channels/v1/messages/digRequest' }]
+    reply:
+      channel: { $ref: '#/channels/v1' }
+      messages:
+        - { $ref: '#/channels/v1/messages/digReply' }
         - { $ref: '#/channels/v1/messages/errorReply' }
   settings:
     action: send
@@ -384,7 +429,7 @@ operations:
     action: send
     channel: { $ref: '#/channels/v1' }
     title: ui
-    summary: Answers the screen in front as one line per control, or acts on a control by ref.
+    summary: Reads the front screen, compares revisions or acts on a control by ref or find.
     tags: [{ $ref: '#/components/tags/ui' }]
     messages: [{ $ref: '#/channels/v1/messages/uiRequest' }]
     reply:
@@ -627,6 +672,7 @@ components:
         `unknown_op` for retired or unknown ops, while direct Android native RPC (`BeddRpc.cpp`
         in `libbedd_android.so` `0.2.0`) falls back to `unsupported`.
         - `disabled`: the op's config key is `false` (the reply names it in `key`), or BeDD is unloading.
+        - `ERR_HYBRID_REQUIRED`: an Android ADB-only proxy received a request that needs the native mod, such as `world` or a world-dependent `wait`.
         - `not_in_level`: the client is not in a world (no client tick within 20 tick intervals, at least 1 s); on the server build, the server has not started.
         - `refused`: the game refused the request (a packet id outside `sendAllow`, no block targeted for `releaseOn:"blockChange"`, ...).
         - `timeout`: the game did not get there within `timeoutMs` (it may still).
@@ -639,8 +685,10 @@ components:
         - `no_client`: the client instance does not exist yet.
         - `remote`: the world is on a server this game does not host (its speed cannot change from here).
         - `server_led`: that server runs BeDD and leads the game speed: change it there.
-        - `bad_request`: the op cannot act on the request (an unknown `action`, a `ui` action without `ref`, `setText` without `text`, a binary message, `tap subscribe` / `manager attach` off a connection, `manager audio` / `manager input` from a connection that is not the attached manager).
+        - `bad_request`: the op cannot act on the request (an unknown `action`, a `ui` action without `ref` or `find`, `setText` without `text`, a binary message, `tap subscribe` / `manager attach` off a connection, `manager audio` / `manager input` from a connection that is not the attached manager).
         - `internal`: a `ui` action's input step answered unreadably (a bug: report it).
+        - `ambiguous`: `find` on a `ui` action or `mouse` matches several controls; `candidates` lists them with their refs.
+        - `not_found`: `find` on a `ui` action or `mouse` matches no control on the screen in front.
         - `stale_ref`: no such ref (its screen closed), or its control is gone or is another control now; `candidates` lists look-alike controls with their refs.
         - `occluded`: the control is hidden, outside the window, or covered at the point an action would hit (`occludedBy`).
         - `not_ready`: no UI to read yet (the game is loading, no scene), or the Ore UI page did not answer in time.
@@ -649,6 +697,7 @@ components:
         - `input_busy`: Android input queue full. Retry the entire batch after a short delay.
         - `batch_too_large`: split Android `manager input` into ordered batches of at most 512 events.
         - `upstream_unavailable`: the Android hybrid proxy is not currently connected to the in-game native mod WebSocket.
+        - `failed`: a `steps` step failed without a code of its own (its `error` says why).
         - `unknown_op`: returned by the Windows-hosted Android bridge/proxy (`android-bridge-0.2.0`) for retired or unknown operations (such as retired `op:"stream"`, even when connected to a legacy Android mod that still supports it). Direct Android native RPC (`BeddRpc.cpp`) falls back to `unsupported` instead, and the Windows game mod omits `code` for unknown ops.
       enum:
         - disabled
@@ -666,6 +715,8 @@ components:
         - server_led
         - bad_request
         - internal
+        - ambiguous
+        - not_found
         - stale_ref
         - occluded
         - not_ready
@@ -674,6 +725,7 @@ components:
         - input_busy
         - batch_too_large
         - upstream_unavailable
+        - failed
         - unknown_op
     FeatureKey:
       type: string
@@ -708,6 +760,19 @@ components:
           allOf: [{ $ref: '#/components/schemas/ErrorCode' }]
           description: 'Machine-readable error code. The Windows-hosted Android bridge/proxy (`android-bridge-0.2.0`) emits `unknown_op` for retired/unknown ops; direct Android native RPC (`BeddRpc.cpp`) emits `unsupported`; the Windows game mod omits `code` for unknown ops.'
         key: { $ref: '#/components/schemas/FeatureKey' }
+        candidates:
+          type: array
+          description: 'Matching controls for `ambiguous` or look-alikes for `stale_ref`.'
+          items:
+            oneOf:
+              - { type: string, description: 'Windows control line with ref.' }
+              - type: object
+                description: 'Android control.'
+                required: [ref, role, text]
+                properties:
+                  ref: { type: string }
+                  role: { type: string }
+                  text: { type: string }
       additionalProperties: true
 
     WindowInfo:
@@ -804,6 +869,26 @@ components:
                 allOf: [{ $ref: '#/components/schemas/Mode' }]
                 description: 'Recommended mode for this target (`bedboo` on Windows; `input` on Android).'
               modes: { $ref: '#/components/schemas/Modes' }
+              features:
+                oneOf:
+                  - type: array
+                    items: { type: string }
+                    uniqueItems: true
+                  - type: object
+                    additionalProperties: { type: boolean }
+                description: |
+                  Windows clients and Android proxies list `steps`, `wait`, `uiSince` and `uiFind`.
+                  Windows and connected hybrid proxies also list `worldFields`. Direct Android native
+                  RPC reports a map of hook flags instead (e.g. `canWorld`, `levelTick`, `dimension`).
+                  The proxy merges enabled flag names or upstream feature lists into its own list.
+                  Windows clients list `worldTarget`, `inputUntil` and `dig` (`gameHooks` required).
+                  Android hybrid lists these only when enabled upstream; `hasHeldItem` indicates the
+                  selected stack can be read. Missing or disabled `inputUntil` or `dig` makes the
+                  proxy reject the corresponding action with `unsupported`, including in `steps`.
+              nativeFeatures:
+                type: object
+                additionalProperties: { type: boolean }
+                description: 'Android proxy: original native `features` map, including disabled flags, when supplied.'
               platform: { type: string, enum: [windows, android], description: 'Target platform (omitted on legacy Windows builds; `android` on Android).' }
               androidMode: { type: string, enum: [vm, device], description: 'Android target mode: `vm` (emulator AVD) or `device` (physical ADB device).' }
               previewMode: { type: string, enum: [thumbnail, frame], description: 'Manager preview: `thumbnail` (DWM window thumbnail on Windows) or `frame` (scrcpy video on Android).' }
@@ -820,7 +905,7 @@ components:
             pid: 23116
             defaultMode: bedboo
             modes:
-              bedboo: [world, look, input, slot, action, button, send, stack, timescale, join, tap]
+              bedboo: [world, look, input, slot, action, button, settings, send, stack, timescale, join, tap, dig]
               input: [key, text, mouse, raw, release, flush, focus, window, screenshot]
               ui: [ui, oreui]
             hwnd: 4589122
@@ -1085,6 +1170,147 @@ components:
       description: Sent before the game (or Android proxy) starts closing; the connection then closes with it.
       tags: [{ $ref: '#/components/tags/system' }]
       payload: { $ref: '#/components/schemas/Reply' }
+    stepsRequest:
+      name: steps
+      title: steps request
+      description: |
+        Runs `steps` (at most 64, 60 s in all) in order, each exactly as a request of its own, then
+        `observe`. Every step is checked first: one that cannot run (not an object, an unknown op, a
+        read such as `world` or a `ui` without `action`, a nested `steps`) runs nothing (`bad_args`
+        with `failedStep`, `executed: 0`). Steps: `key`, `text`, `mouse`, `raw`, `release`, `flush`,
+        `focus`, `ui` (an action), `look`, `input`, `slot`, `action`, `button`, `settings`, `send`,
+        `stack`, `timescale`, `join`, `wait`, `dig`. The batch stops at the first step that fails; the reply
+        then fails with that step's `code` (`failed` when it has none) and `failedStep`. `observe`
+        runs even after a step failure if time remains. Delays, operations, waits and observations share
+        one monotonic 60 s deadline. Expiry returns `timeout` unless a step already failed; input
+        already sent may still take effect. A timeout between steps names the next step and excludes
+        it from `executed`. On Windows the batch holds the input lock throughout, including for
+        `look` and `input`; independent reads and standalone `wait` requests can still run.
+        `input.until` and `dig` use the shorter of their own timeout and the remaining batch budget.
+        Compact results keep `reached`, `moved`, `broken`, `block`, `target` and `ticks` when present;
+        use `verbose: true` for the full reply including the final movement `position`.
+      tags: [{ $ref: '#/components/tags/system' }]
+      payload:
+        type: object
+        required: [op, steps]
+        properties:
+          id: { $ref: '#/components/schemas/Id' }
+          op: { const: steps }
+          steps:
+            type: array
+            minItems: 1
+            maxItems: 64
+            items: { type: object, required: [op], additionalProperties: true }
+          delayMs: { type: integer, minimum: 0, maximum: 2000, default: 0, description: 'Pause between steps.' }
+          verbose: { type: boolean, default: false, description: 'Each step''s whole reply in `results` (else `ok` and the fields that tell what happened).' }
+          observe:
+            type: object
+            description: 'Read once after the last step: `world` (a `world` request, e.g. `{fields}`) and/or `ui` (a `ui` read; `{}` is `since: "latest"` on Windows).'
+            properties:
+              world:
+                type: object
+                properties:
+                  fields: { type: array, items: { type: string }, description: 'Same projection as `world.fields`.' }
+              ui: { type: object }
+      examples:
+        - name: type a world name and create it
+          payload:
+            id: 40
+            op: steps
+            steps:
+              - { op: ui, action: setText, find: World name, text: Test, observeMs: 0 }
+              - { op: ui, action: click, find: Create }
+              - { op: wait, until: { inLevel: true }, timeoutMs: 30000 }
+            observe: { world: { fields: [topScreen, player.eye] } }
+    stepsReply:
+      name: steps
+      title: steps reply
+      tags: [{ $ref: '#/components/tags/system' }]
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Reply'
+          - type: object
+            properties:
+              executed: { type: integer, description: 'Steps run (with the one that failed).' }
+              failedStep: { type: integer, description: 'On failure: the index of the step that failed (or could not run).' }
+              results:
+                type: array
+                items: { type: object, additionalProperties: true }
+                description: 'Per step run: `ok`, and `code`, `error`, `outcome`, `screen`, `target`, `ref`, `diff`, `view`, `revision`, `slot`, `yaw`, `pitch`, `broken`, `block`, `reached`, `moved`, `ticks`, `waitedMs`, `line`, `candidates` when its reply had them.'
+              ms: { type: integer, description: 'How long the steps took.' }
+              observation:
+                type: object
+                description: 'The replies of the `observe` reads, without `id` and `ok`.'
+                properties:
+                  world: { type: object, additionalProperties: true }
+                  ui: { type: object, additionalProperties: true }
+    waitRequest:
+      name: wait
+      title: wait request
+      description: |
+        Replies once every condition of `until` holds at once, or with `timeout` (and `last`, what was
+        seen) after `timeoutMs`. `screen`: the screen in front, as `world` `topScreen` or as `ui` names
+        it (an Ore UI route). `inLevel`: in a world with a local player, or not (config `gameHooks`).
+        `ui`: `{find, present}`, a visible control or text on the screen in front contains `find`
+        (ignoring case; `present: true`, the default) or none does (config `ui`). `tick` is an absolute
+        threshold; `ticks` is an increment from the initial counter. Choose at most one. `ms` is a
+        minimum duration. Reads and sleeps share the timeout; a condition first seen at or after the
+        deadline cannot succeed. A zero timeout expires immediately.
+
+        Windows uses client ticks, checks world conditions about every frame and reads UI about every
+        50 ms. On Android, `screen`, `ui` and `ms` work through the proxy; a screen match requires a
+        reported name or URL, which ADB-only dumps can omit. `inLevel`, `tick` and `ticks` require
+        hybrid mode. The proxy polls at roughly 50 ms intervals and uses `world.tick`:
+        `levelTick` when present (including zero), otherwise the native update count `ticks`.
+        Relative waits start with the first sample and restart their baseline if the counter source changes.
+      tags: [{ $ref: '#/components/tags/system' }]
+      payload:
+        type: object
+        required: [op, until]
+        properties:
+          id: { $ref: '#/components/schemas/Id' }
+          op: { const: wait }
+          until:
+            type: object
+            minProperties: 1
+            not: { required: [tick, ticks] }
+            properties:
+              screen: { type: string }
+              inLevel: { type: boolean }
+              ui:
+                type: object
+                required: [find]
+                properties:
+                  find: { type: string }
+                  present: { type: boolean, default: true }
+              tick: { type: integer, minimum: 0, description: 'Counter must reach at least this value.' }
+              ticks: { type: integer, minimum: 0, description: 'Counter must advance by at least this many ticks.' }
+              ms: { type: integer, minimum: 0 }
+          timeoutMs:
+            allOf: [{ $ref: '#/components/schemas/TimeoutMs' }]
+            default: 5000
+            maximum: 60000
+      examples:
+        - name: the pause screen is open
+          payload: { id: 41, op: wait, until: { screen: pause_screen }, timeoutMs: 2000 }
+        - name: a toast is gone
+          payload: { id: 42, op: wait, until: { ui: { find: Saving, present: false } } }
+    waitReply:
+      name: wait
+      title: wait reply
+      tags: [{ $ref: '#/components/tags/system' }]
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Reply'
+          - type: object
+            properties:
+              waitedMs: { type: integer }
+              inLevel: { type: boolean }
+              topScreen: { type: string }
+              tick: { type: integer }
+              screen: { type: string, description: 'The screen in front as `ui` names it, when the UI was read.' }
+              line: { type: string, description: 'With `ui` `present`: the line of the first control or text that matched.' }
+              last: { type: object, additionalProperties: true, description: 'On timeout: what was seen last.' }
     symbolsRequest:
       name: symbols
       title: symbols request
@@ -1159,13 +1385,30 @@ components:
         properties:
           id: { $ref: '#/components/schemas/Id' }
           op: { const: world }
+          fields:
+            type: array
+            items: { type: string }
+            description: 'Only these fields of the reply, nested as in it (`topScreen`, `player.eye`, ...); one under a null `player` stays null; an unknown one is `bad_args`.'
       examples:
         - name: world
           payload: { id: 3, op: world }
+        - name: where the player looks from
+          payload: { id: 4, op: world, fields: [inLevel, player.eye, player.rot] }
+        - name: selected stack and crosshair hit
+          payload: { id: 5, op: world, fields: [player.heldItem, player.target] }
     worldReply:
       name: world
       title: world reply
-      description: Config key `gameHooks`. A snapshot the client thread takes (screen every frame, player every tick).
+      description: |
+        Windows: config key `gameHooks`; screen updated every frame and player every tick.
+        Android hybrid: the proxy keeps the native fields and adds `topScreen` from `screen`,
+        `inLevel` from `inGame && localPlayer`, `tick` and `player`. It maps `pos` to `player.eye`,
+        `rot` to `player.rot` and `slot` to `player.slot`; unavailable player data stays null.
+        The proxy preserves native `heldItem` and `target`, exposing them under `player` as well.
+        A native hit with `type: none` becomes `player.target: null` on the proxy.
+        Both `world.fields` and `steps.observe.world.fields` project this combined snapshot.
+        Direct native RPC returns the native snapshot only. Optional fields such as `dimension`
+        and `levelTick` require a live player and the corresponding hook.
       tags: [{ $ref: '#/components/tags/bedboo' }]
       payload:
         allOf:
@@ -1183,14 +1426,47 @@ components:
                 description: Null outside a world.
                 properties:
                   runtimeId: { type: integer }
-                  eye: { $ref: '#/components/schemas/Vec3' }
+                  eye:
+                    oneOf: [{ $ref: '#/components/schemas/Vec3' }, { type: 'null' }]
                   rot:
-                    type: object
+                    type: [object, 'null']
                     properties:
                       yaw: { type: number }
                       pitch: { type: number }
-                  slot: { type: integer }
-              tick: { type: integer, description: 'Client ticks seen.' }
+                  slot: { type: [integer, 'null'] }
+                  heldItem:
+                    type: [object, 'null']
+                    description: 'The selected stack; null when empty or unavailable. Check `hasHeldItem` on Android.'
+                    properties:
+                      name: { type: string, description: 'The item''s type name, e.g. `minecraft:stone_pickaxe`.' }
+                      count: { type: integer }
+                  target:
+                    type: [object, 'null']
+                    description: 'What the crosshair is on (the client''s hit result); null when nothing.'
+                    properties:
+                      type: { type: string, enum: [block, entity] }
+                      x: { type: integer }
+                      y: { type: integer }
+                      z: { type: integer }
+                      face: { type: string, enum: [down, up, north, south, west, east, unknown], description: 'block: the face the crosshair is on.' }
+                      runtimeId: { type: integer, description: 'Windows entity runtime ID, when resolved.' }
+                      entityType: { type: string, description: 'Windows entity type, e.g. `minecraft:cow`.' }
+                      entityId: { type: integer, description: 'Android local entity ID, distinct from a network runtime ID.' }
+                      block: { type: string, description: 'Android block name when available.' }
+                      pos: { type: array, items: { type: integer }, minItems: 3, maxItems: 3, description: 'Android block coordinates.' }
+                      hitPos: { type: array, items: { type: number }, minItems: 3, maxItems: 3, description: 'Android hit coordinates.' }
+              heldItem: { type: [object, 'null'], description: 'Android native stack, as in player.heldItem.' }
+              target: { type: [object, 'null'], description: 'Android native hit result, including type: none for a miss.' }
+              tick: { type: integer, description: 'Windows client ticks; Android proxy uses `levelTick`, falling back to `ticks` only when `levelTick` is absent.' }
+              dimension: { type: integer, description: 'Android: current dimension ID, when available.' }
+              levelTick: { type: integer, minimum: 0, description: 'Android: current level tick, when available.' }
+              ticks: { type: integer, minimum: 0, description: 'Android: native update count, independent of the level clock.' }
+              inGame: { type: boolean }
+              localPlayer: { type: boolean }
+              screen: { type: string }
+              pos: { type: [array, 'null'], items: { type: number }, minItems: 3, maxItems: 3, description: 'Android: [x, y, z].' }
+              rot: { type: [array, 'null'], items: { type: number }, minItems: 2, maxItems: 2, description: 'Android: [pitch, yaw].' }
+              slot: { type: [integer, 'null'] }
       examples:
         - name: in a world
           payload:
@@ -1244,9 +1520,11 @@ components:
       name: input
       title: input request
       description: |
-        Config key `gameHooks`. Without fields: a probe. A dead-man switch: the override ends `ttlMs`
-        after the request (or after `ttlTicks` client ticks), on `ttlMs:0` and on `release`. It
-        outlives the connection that set it (a one-shot caller may send it and hang up).
+        Config key `gameHooks`. Without fields: a probe. A timed override without `until` can
+        outlive its connection. It ends after `ttlMs` (or `ttlTicks` on Windows), on `ttlMs:0`
+        or on `release`. With `until`, closing the caller's connection cancels the pending move
+        without clearing a replacement. Android hybrid requires `inputUntil`; loss of the native
+        connection returns `upstream_unavailable`.
       tags: [{ $ref: '#/components/tags/bedboo' }]
       payload:
         type: object
@@ -1263,11 +1541,55 @@ components:
           jump: { type: boolean }
           sneak: { type: boolean }
           sprint: { type: boolean }
-          ttlMs: { type: integer, minimum: 0, maximum: 60000, default: 300 }
-          ttlTicks: { type: integer, minimum: 1, maximum: 1200, description: 'Not with ttlMs (bad_args).' }
+          ttlMs: { type: integer, minimum: 0, maximum: 60000, default: 300, description: 'Android defaults to 3000 and clamps positive values to 50–30000.' }
+          ttlTicks: { type: integer, minimum: 1, maximum: 1200, description: 'Windows only. Not with ttlMs (bad_args).' }
+          until:
+            type: object
+            description: |
+              The request waits: the override lives until the player has moved `distance` blocks
+              (horizontally) from where it started, is within `within` blocks (default 0.5) of
+              `position` {x, z}, or `ticks` ticks passed, whichever comes first; then it ends
+              and the reply says where the player got (`reached`, `moved`, `ticks`, `position`). Not
+              with ttlMs or ttlTicks. It fails with `timeout` after timeoutMs, `busy` when a `release`
+              or another `input` ended or replaced the override first, `not_in_level` when the client
+              left the world. Windows uses client ticks. Android uses level ticks when available,
+              otherwise native update counts. Android also accepts `tick`, `screen`, `inLevel`
+              and `target` conditions. Leaving the world always fails, even with `inLevel: false`.
+              Android accepts `pos` as an alias for `position` and an optional top-level `within`
+              inside `until`. Supply the position and radius only once. Do not combine with `clear`.
+            minProperties: 1
+            properties:
+              distance: { type: number, exclusiveMinimum: 0 }
+              position:
+                oneOf:
+                  - type: object
+                    required: [x, z]
+                    properties:
+                      x: { type: number }
+                      z: { type: number }
+                      within: { type: number, exclusiveMinimum: 0, default: 0.5 }
+                  - { type: array, minItems: 2, maxItems: 3, items: { type: number }, description: 'Android: [x,z] or [x,y,z].' }
+              pos: { $ref: '#/components/messages/inputRequest/payload/properties/until/properties/position' }
+              within: { type: number, exclusiveMinimum: 0, description: 'Android: horizontal radius for position or pos.' }
+              ticks: { type: integer, minimum: 1 }
+              tick: { type: integer, minimum: 0, description: 'Android: absolute tick threshold.' }
+              screen: { type: string, minLength: 1, description: 'Android: exact screen name.' }
+              inLevel: { type: boolean, description: 'Android: true matches a live player.' }
+              target:
+                description: 'Android: match the hit type or all supplied hit fields. Requires target support.'
+                oneOf:
+                  - { type: string, enum: [block, entity] }
+                  - type: object
+                    properties:
+                      type: { type: string, enum: [block, entity] }
+                      block: { type: string }
+                      entityId: { type: integer }
+          timeoutMs: { type: integer, minimum: 1, maximum: 60000, default: 10000, description: 'With until: the longest wait.' }
       examples:
         - name: walk forward for a second
           payload: { id: 5, op: input, move: { x: 0, z: 1 }, sprint: true, ttlMs: 1000 }
+        - name: walk forward five blocks
+          payload: { id: 6, op: input, move: { x: 0, z: 1 }, until: { distance: 5 } }
     inputReply:
       name: input
       title: input reply
@@ -1287,6 +1609,10 @@ components:
               tick: { type: integer }
               applied: { type: integer }
               ticksLeft: { type: integer }
+              reached: { type: boolean, description: 'With until: the condition held.' }
+              moved: { type: number, description: 'With until: horizontal blocks from where it started.' }
+              ticks: { type: integer, description: 'With until: elapsed ticks.' }
+              position: { allOf: [{ $ref: '#/components/schemas/Vec3' }], description: 'With until: the final sampled position.' }
     slotRequest:
       name: slot
       title: slot request
@@ -1393,6 +1719,51 @@ components:
               held: { type: array, items: { type: string } }
               block: { $ref: '#/components/schemas/Vec3' }
               tick: { type: integer }
+    digRequest:
+      name: dig
+      title: dig request
+      description: |
+        Windows: `gameHooks`. Android hybrid: `dig` in `ping.features`. With `block`, aim at its
+        centre first (requires `canLook` on Android); otherwise use the current hit. Immediately before pressing attack, verify that
+        the crosshair hits a non-air block matching the request. A miss or mismatch returns `refused`
+        without pressing, with `target` when known. Hold until the original block changes or disappears
+        (`blockChange`); only then return `broken: true`. Android verifies air or a change of block name.
+        Moving off an unchanged block returns `refused`. The deadline covers aiming and holding.
+        Expiry returns `timeout`, release or replacement `busy`, and world exit `not_in_level`.
+        Closing the caller's socket cancels its pending attack without releasing a replacement.
+        Loss of the Android native connection returns `upstream_unavailable`; inability to verify
+        the original block returns `unavailable`.
+      tags: [{ $ref: '#/components/tags/bedboo' }]
+      payload:
+        type: object
+        required: [op]
+        properties:
+          id: { $ref: '#/components/schemas/Id' }
+          op: { const: dig }
+          block:
+            type: object
+            required: [x, y, z]
+            properties:
+              x: { type: integer }
+              y: { type: integer }
+              z: { type: integer }
+          timeoutMs: { type: integer, minimum: 100, maximum: 60000, default: 10000 }
+      examples:
+        - name: dig the block in front of the feet
+          payload: { id: 50, op: dig, block: { x: 10, y: 64, z: -3 } }
+    digReply:
+      name: dig
+      title: dig reply
+      tags: [{ $ref: '#/components/tags/bedboo' }]
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Reply'
+          - type: object
+            properties:
+              broken: { type: boolean }
+              block: { $ref: '#/components/schemas/Vec3' }
+              target: { allOf: [{ $ref: '#/components/schemas/Vec3' }], description: 'Actual hit on pre-press refusal, when known.' }
+              ticks: { type: integer, description: 'Ticks spent holding attack (Android: native updates).' }
     settingsRequest:
       name: settings
       title: settings request
@@ -1715,15 +2086,18 @@ components:
       name: ui
       title: ui request
       description: |
-        Config key `ui`. Without `action`, a read; with `action` and `ref`, an action through the same
-        virtual mouse and keyboard as the input ops.
+        Config key `ui`. Without `action`, a read; with `action` and `ref` (or `find`), an action
+        through the same virtual mouse and keyboard as the input ops.
 
         Android proxy: `source` selects JSON UI, Ore UI or UIAutomator. Reads return an ordered
-        `nodes` array. On JSON UI, `find` matches text, name or a string value (case-insensitive
-        substring) and keeps each ancestor once before its matches. Legacy `query`/`q` filters
-        are separate and do not select ancestors. A tap, click or scroll rereads the same source
-        after `observeMs`; an unreadable result gives `unverified` even if input succeeded.
-        Android refs refer to the last cached read.
+        `nodes` array and a monotonically increasing integer `revision`. On JSON UI, `find` matches
+        text, name or a string value (case-insensitive substring) and keeps each ancestor once
+        before its matches. Legacy `query`/`q` filters
+        are separate and do not select ancestors. Each connection has its own refs and keeps the
+        last 16 revisions. `since` accepts a prior integer revision or `"latest"` for this connection.
+        A comparison returns `changed` and a `diff` array in place of `nodes`. For `add` and `update`,
+        `index` is the zero-based position in the resulting `nodes` array. A missing or evicted base,
+        a different source or named scene, or a request with `full: true` returns `full: true` with ordered `nodes`.
 
         Windows read forms:
         - `{op:"ui"}`: `view`, the screens of `scope` as text. A header line `screen <name>` (an Ore UI
@@ -1739,8 +2113,36 @@ components:
         - `{op:"ui", format:"json"}`: the tree as objects, for programs (`nodes` by ref, `roots`,
           `screens`, `active`). With `find`, only the matching nodes and the nodes above them.
 
+        Every text read answers `revision` (`r<n>`): the whole view (before the `maxNodes` cap) is kept
+        under it, the last 16 of all connections. `{op:"ui", since:"r<n>"}` (or `since:"latest"`, the
+        last revision this connection read or an action of it answered) answers only what changed since
+        then: `changed`, and `diff` with one line per change, `+ <line>` (new), `- <line>` (gone),
+        `~ <line>` (the control of that ref reads differently now). A revision no longer kept gives
+        `view` with `full: true`. The usual `maxNodes` cap applies to Windows text reads and their diffs.
+
         A Windows ref names one control (scene + path) for as long as its screen is on the stack, across reads
         and connections; it is never moved to another control.
+
+        On both platforms, `ui` actions and `mouse` accept `ref` or `find` with an optional `role`.
+        Among actionable controls on the front screen, `find` tries case-insensitive exact matches
+        first, then case-insensitive substrings only if no exact match exists. Both check text,
+        name and value; Android also checks `ariaLabel` and `desc`.
+        No match gives `not_found`; multiple matches give `ambiguous` with `candidates`
+        (Windows control lines; Android objects with `ref`, `role` and `text`).
+
+        `observeMs` caps verification after input (default 150 ms, range 0–5000 ms).
+        Each read is bounded by the time remaining.
+        Stop at the deadline or on change; Windows may take one settling read within the budget.
+        Android taps, clicks and scrolls reread the same source. Zero or an unreadable result gives
+        `outcome: "unverified"` and `changed: false` even if input succeeded.
+
+        When the front screen can be read in time, Windows actions report the target line,
+        front `screen` and `revision`, with `view` on a
+        screen change or `diff` for changes on the same screen. Verified Android actions return
+        the unfiltered post-action `revision`, with `diff` on the same screen or `full: true` and
+        `nodes` for `closed`. For Windows actions and Android reads or actions with more than 40
+        changes, the reply includes the first 40 changes in `diff`, `truncated: true`, `full: true`
+        and the complete uncapped `view` (Windows) or `nodes` (Android). Use that full result.
       tags: [{ $ref: '#/components/tags/ui' }]
       payload:
         type: object
@@ -1752,8 +2154,16 @@ components:
           query: { type: string, description: 'Android only: filter by text, label or identifier; JSON UI also checks the name.' }
           q: { type: string, description: 'Android only: alias used when query is absent.' }
           scope: { type: string, default: active, description: '`active` (the screen in front), `all`, a screen name, or a screen id (`scene-...`).' }
-          find: { type: string }
+          find: { type: string, description: 'Read: substring filter; JSON UI trees include ancestors. Action: case-insensitive exact match before substring.' }
+          role: { type: string, description: 'Action with `find`: only controls of this role (button, toggle, text_input, ...).' }
           ref: { type: string }
+          since:
+            description: 'Read: compare with a previous revision or the last revision on this connection.'
+            oneOf:
+              - { type: string, pattern: '^r[0-9]+$', description: 'Windows text revision.' }
+              - { type: integer, description: 'Android revision.' }
+              - { type: string, const: latest }
+          full: { type: boolean, default: false, description: 'Android read: force ordered `nodes` even with `since`.' }
           detail: { type: boolean, default: false }
           format: { type: string, enum: [text, json], default: text }
           maxNodes: { type: integer, minimum: 1, description: 'text: lines (default 80); json: nodes (default config `uiMaxNodes`).' }
@@ -1774,7 +2184,7 @@ components:
           submit: { type: boolean, default: false, description: 'setText: ENTER after.' }
           delayMs: { type: integer, minimum: 0, description: 'setText: between characters.' }
           notches: { type: integer, default: 1, description: 'scroll: wheel notches (positive scrolls down).' }
-          observeMs: { type: integer, minimum: 0, maximum: 5000, default: 150, description: 'How long to wait before reading the result.' }
+          observeMs: { type: integer, minimum: 0, maximum: 5000, default: 150, description: 'Maximum verification time after input, including individual reads. Zero gives `unverified`.' }
       examples:
         - name: read
           payload: { id: 20, op: ui }
@@ -1784,6 +2194,8 @@ components:
           payload: { id: 22, op: ui, action: click, ref: e1 }
         - name: type into a text box
           payload: { id: 23, op: ui, action: setText, ref: e53, text: My World }
+        - name: Android changes
+          payload: { id: 24, op: ui, source: jsonui, since: 12 }
     uiReply:
       name: ui
       title: ui reply
@@ -1793,18 +2205,42 @@ components:
           - $ref: '#/components/schemas/Reply'
           - type: object
             properties:
-              view: { type: string, description: 'Read (text) and `ref`: the lines. Action: present only when another screen (or Ore UI route) came to the front: its view.' }
+              view: { type: string, description: 'Windows text read or subtree. Actions include the view on a screen or route change and the uncapped view for over 40 changes.' }
               screen: { type: string, description: 'Read and action: the screen in front.' }
-              truncated: { type: boolean, description: 'maxNodes cut lines (text) or nodes (json).' }
+              truncated: { type: boolean, description: '`maxNodes` cut a read, or `diff` contains only the first 40 changes alongside the full result.' }
+              revision:
+                oneOf:
+                  - { type: string, pattern: '^r[0-9]+$', description: 'Windows text read or front screen after an action.' }
+                  - { type: integer, description: 'Android read or unfiltered view after a verified action. Increases monotonically per connection.' }
+              full: { type: boolean, description: 'True when `view` or `nodes` supplies the current state. If `diff` is also present, use the full result.' }
+              diff:
+                description: 'Changes since a read or on the same screen after an action.'
+                oneOf:
+                  - { type: string, description: 'Windows: one line per change (`+`, `-`, `~`).' }
+                  - type: array
+                    description: 'Android: ordered node changes.'
+                    maxItems: 40
+                    items:
+                      type: object
+                      required: [op, ref]
+                      properties:
+                        op: { type: string, enum: [add, remove, update] }
+                        ref: { type: string }
+                        node: { type: object, description: 'Resulting node when supplied.' }
+                        index: { type: integer, minimum: 0, description: 'Zero-based position in the resulting `nodes` array for `add` and `update`.' }
+                      oneOf:
+                        - properties: { op: { enum: [add, update] } }
+                          required: [node, index]
+                        - properties: { op: { const: remove } }
               node: { $ref: '#/components/schemas/UiNode' }
               action: { type: string, description: 'Action: the action done.' }
               ref: { type: string, description: 'Action: the target.' }
               point: { $ref: '#/components/schemas/Point' }
-              changed: { type: boolean, description: 'Action: whether any text, state, place or the screen in front changed (false when the UI could not be read again: see `outcome`).' }
+              changed: { type: boolean, description: 'Action: whether any text, state, place or the screen in front changed (false when the UI could not be read again: see `outcome`). Read with `since`: whether the view changed.' }
               outcome:
                 type: string
                 enum: [changed, unchanged, closed, unverified]
-                description: 'Action: `changed`/`unchanged` as read after observeMs; `closed`: the target scene disappeared (Android: a verified empty tree or a different named scene); `unverified`: the UI could not be compared.'
+                description: 'Action: `changed`/`unchanged` during verification; `closed`: the target scene disappeared (Android: a verified empty tree or a different named scene); `unverified`: zero budget or the UI could not be compared.'
               target: { type: [string, 'null'], description: 'Action: the target''s line now; null when it is gone.' }
               snapshot: { type: string, description: 'json: a name for this read (informational).' }
               tick: { type: integer, description: 'json: client ticks seen.' }
@@ -1813,7 +2249,7 @@ components:
               active: { type: string, description: 'json: the id of the screen in front.' }
               roots: { type: array, items: { type: string }, description: 'json: refs of the root nodes.' }
               source: { type: string, enum: [jsonui, oreui, uiautomator], description: 'Android proxy: selected UI backend.' }
-              count: { type: integer, description: 'Android proxy: returned node count, including ancestors.' }
+              count: { type: integer, description: 'Android proxy: node count in the resulting view, including ancestors.' }
               nodes:
                 oneOf:
                   - type: object
@@ -1828,6 +2264,7 @@ components:
             id: 20
             ok: true
             screen: pause_screen
+            revision: r10
             truncated: false
             view: |
               screen pause_screen
@@ -1847,10 +2284,21 @@ components:
             outcome: changed
             target: '- button "Play" [e1]'
             screen: /play/all
+            revision: r11
             view: |
               screen /play/all (Ore UI)
               - button "Create new world" [e25]
               - button "My World 11/14/26" [e27]
+        - name: Android changes
+          payload:
+            id: 24
+            ok: true
+            source: jsonui
+            revision: 13
+            changed: true
+            diff:
+              - { op: remove, ref: n1 }
+              - { op: update, ref: n0, index: 0, node: { ref: n0, role: button, text: Play } }
 
     oreuiRequest:
       name: oreui
@@ -1958,8 +2406,11 @@ components:
       description: |
         Moves the virtual cursor (if a point or a node is given), then presses buttons or scrolls on the
         virtual GameInput mouse. A point is `x`,`y` (client pixels), `rx`,`ry` (fractions of the client
-        area) or `ref` (a point of a `ui` control: `anchor`, `offsetX`/`offsetY`; `stale_ref`, `occluded`;
-        the reply adds `changed`, `target`, `screen` and `view` as a `ui` action does).
+        area) or `ref` (a point of a `ui` control: `anchor`, `offsetX`/`offsetY`; `stale_ref`, `occluded`).
+        Both platforms also accept `find` with optional `role`, using the same case-insensitive exact
+        match before substring, `ambiguous` candidates and `not_found` errors as a `ui` action.
+        On Windows a UI target adds the same verification fields as a `ui` action, including `outcome`,
+        `changed`, `target`, `screen`, `revision` and any `view` or `diff`.
       tags: [{ $ref: '#/components/tags/input' }]
       payload:
         type: object
@@ -1973,6 +2424,10 @@ components:
           rx: { type: number, minimum: 0, maximum: 1 }
           ry: { type: number, minimum: 0, maximum: 1 }
           ref: { type: string }
+          find: { type: string, description: 'The control with this text (as a `ui` action''s `find`).' }
+          role: { type: string }
+          source: { type: string, enum: [auto, jsonui, oreui, uiautomator], default: auto, description: 'Android proxy: select the UI backend for `find`.' }
+          observeMs: { type: integer, minimum: 0, maximum: 5000, default: 150, description: 'Windows UI target: maximum verification time after input. Zero gives `unverified`.' }
           anchor: { type: string, default: center }
           offsetX: { type: integer, default: 0 }
           offsetY: { type: integer, default: 0 }

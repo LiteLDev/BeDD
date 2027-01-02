@@ -16,7 +16,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Windows launches from compatible CopperGolemLauncher builds, with per-instance Xbox account selection for multi-account testing.
 - Android `screenshot` takes `format`, `quality`, `maxWidth` and `region` (pixels or fractions), as on Windows, and reports the crop in `region`.
-- Windows and Android `ui` actions report `outcome`: `changed`, `unchanged`, `closed` (the target's screen left) or `unverified` (the UI could not be read again). Android taps and scrolls reread the same source after `observeMs` (default 150 ms).
+- Windows and Android `ui` actions report `outcome`: `changed`, `unchanged`, `closed` (the target's screen left) or `unverified` (verification was skipped or the UI could not be read again).
+- `ui` reads accept `since` with a prior `revision` or `"latest"` for this connection. Windows text reads use `"r<n>"` revisions and line diffs (`+`, `-`, `~`).
+- Android `ui` reads use increasing integer revisions and return `changed` with a `diff` of `add`, `remove` and `update` operations on node refs. `add` and `update` include the zero-based `index` in the resulting `nodes`. Each connection has its own refs and keeps 16 revisions. A missing revision, source change or explicit `full: true` returns the full ordered `nodes`.
+- `ui` actions and `mouse` accept `find` with an optional `role`. Both platforms try case-insensitive exact matches before substrings. `ambiguous` lists `candidates` as Windows lines or Android objects with `ref`, `role` and `text`; no match gives `not_found`.
+- When the front screen can be read in time, `ui` actions return its `revision` and a `diff` for same-screen changes. Android uses the unfiltered view and returns `full: true` with `nodes` on `closed`. Over 40 changes, Windows actions and Android reads and actions include the first 40 changes, `truncated: true`, `full: true` and the complete uncapped `view` or `nodes`.
+- Windows and Android proxy `steps` checks up to 64 steps before executing them in order and stops on the first failure. Delays, actions, waits and final `observe` reads share a 60-second deadline. Windows holds the input lock throughout, including for `look` and `input`, while independent reads and waits can proceed.
+- `wait` checks `screen`, `ui` text presence or absence, minimum `ms`, `inLevel`, and either absolute `tick` or relative `ticks`. Reads and sleeps share the timeout; late matches cannot succeed. Android world and tick checks require hybrid mode. Windows uses client ticks; Android uses `levelTick` when present and native update count `ticks` otherwise.
+- `world.fields` and `steps.observe.world.fields` select nested fields such as `player.eye.x`. Android hybrid adds `topScreen`, `inLevel`, `tick` and `player` aliases while preserving the native snapshot, including `dimension` and `levelTick` when available.
+- `ping.features` lists `steps`, `wait`, `uiSince`, `uiFind` and, on Windows clients and connected Android hybrid proxies, `worldFields`. The proxy merges enabled native flags and preserves the native boolean map in `nativeFeatures`.
+- Windows and Android hybrid expose `player.heldItem` (selected stack) and `player.target` (block and face, entity or `null`) in `world`, `world.fields` and `steps.observe.world.fields`. Android keeps the raw hit result alongside the normalized player fields.
+- `input.until` moves until the first `distance`, `position` with `within`, or `ticks` condition matches and reports `reached`, `moved`, `ticks` and `position`.
+- `dig` checks the targeted block before pressing attack, refuses an obstructed or missing target, and reports `broken: true` only after the original block changes.
+- `input.until` and `dig` also work in `steps`. Both respect the remaining deadline, distinguish `timeout`, `busy` and `not_in_level`, and release only their own input on disconnect. Android hybrid checks native `worldTarget`, `inputUntil` and `dig` flags in `ping.features`; unadvertised actions return `unsupported`.
+- `BeDD.exe agent mcp` exposes `game`, `observe`, `act` and `wait` over stdio after `initialize` and `notifications/initialized`. Supports `2025-11-25`, `2025-06-18` and `2024-11-05`; the two newer versions include titles, annotations and structured results.
+- MCP validates complete action lists against the published input schemas, reports observation errors separately from completed actions, and supports Android world snapshots, UI refs and targeted typing. Older games use local diffs, sequential steps and polling.
+
+### Changed
+
+- `observeMs` now caps verification after input (default 150 ms, range 0–5000; zero gives `unverified`). Each read is bounded by the remaining time. Both platforms stop on change or at the deadline. Windows may take one settling read; Android rereads the same source.
 
 ### Fixed
 

@@ -22,6 +22,10 @@
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/deps/input/InputMode.h"
 #include "mc/legacy/ActorRuntimeID.h"
+#include "mc/world/actor/Actor.h"
+#include "mc/world/item/ItemStack.h"
+#include "mc/world/level/Level.h"
+#include "mc/world/phys/HitResult.h"
 
 namespace bedd {
 
@@ -42,6 +46,8 @@ struct Snapshot {
     Vec2        rot{}; // x = pitch, y = yaw (degrees, as in player_auth_input)
     int         slot{};
     uint64_t    tick{};
+    json        target;   // what the crosshair is on (null: nothing)
+    json        heldItem; // the item in the selected slot (null: none)
 };
 
 ll::event::ListenerPtr gTick;
@@ -77,6 +83,43 @@ void takeScreen(ClientInstance& ci) {
     gSnap.inputMode    = mode;
 }
 
+char const* const kFaces[] = {"down", "up", "north", "south", "west", "east"};
+
+// On the client thread: the block or entity the client's hit result points at.
+json targetOf(LocalPlayer& p) {
+    HitResult const& hit = p.getLevel().getHitResult();
+    if (hit.mType == HitResultType::Tile) {
+        return {
+            {"type", "block"                                                },
+            {"x",    hit.mBlock.x                                           },
+            {"y",    hit.mBlock.y                                           },
+            {"z",    hit.mBlock.z                                           },
+            {"face", hit.mFacing < 6 ? kFaces[hit.mFacing] : "unknown"},
+        };
+    }
+    if (hit.mType == HitResultType::Entity) {
+        json e{
+            {"type", "entity"}
+        };
+        if (Actor* a = hit.getEntity()) {
+            e["runtimeId"]  = a->getRuntimeID().rawID;
+            e["entityType"] = a->getTypeName();
+        }
+        return e;
+    }
+    return nullptr;
+}
+
+// On the client thread: the stack in the selected hotbar slot.
+json heldItemOf(LocalPlayer& p) {
+    ItemStack const& it = p.getSelectedItem();
+    if (it.isNull()) return nullptr;
+    return {
+        {"name",  it.getTypeName()        },
+        {"count", static_cast<int>(it.mCount)}
+    };
+}
+
 // On the client thread, every client tick: the local player.
 void takePose() {
     auto ci = ll::service::getClientInstance();
@@ -98,6 +141,8 @@ void takePose() {
 #endif
         s.rot       = p->getRotation();
         s.slot      = p->getSelectedItemSlot();
+        s.target    = targetOf(*p);
+        s.heldItem  = heldItemOf(*p);
     }
     std::lock_guard lock(gMutex);
     gSnap.hasPlayer = s.hasPlayer;
@@ -105,6 +150,8 @@ void takePose() {
     gSnap.eye       = s.eye;
     gSnap.rot       = s.rot;
     gSnap.slot      = s.slot;
+    gSnap.target    = std::move(s.target);
+    gSnap.heldItem  = std::move(s.heldItem);
     ++gSnap.tick;
 }
 
@@ -166,7 +213,7 @@ void stopGameState() {
 }
 WorldPose worldPose() {
     std::lock_guard lock(gMutex);
-    return {gSnap.inLevel && gSnap.hasPlayer, gSnap.rot.y, gSnap.rot.x, gSnap.tick};
+    return {gSnap.inLevel && gSnap.hasPlayer, gSnap.rot.y, gSnap.rot.x, gSnap.tick, gSnap.eye.x, gSnap.eye.y, gSnap.eye.z};
 }
 
 json disabledReply(char const* op) {
@@ -178,7 +225,53 @@ json disabledReply(char const* op) {
     };
 }
 
-json worldOp(json const&) {
+namespace {
+
+json badFields(std::string const& error) {
+    return {
+        {"ok",    false     },
+        {"code",  "bad_args"},
+        {"error", error     }
+    };
+}
+
+// With "fields" (["topScreen", "player.eye", ...]): only those of the reply, nested as in it; a
+// field under a null player stays null.
+json project(json full, json const& req) {
+    if (!req.contains("fields")) return full;
+    if (!req["fields"].is_array()) return badFields("fields must be an array of names (\"topScreen\", \"player.eye\", ...)");
+    json r{
+        {"ok", true}
+    };
+    for (auto const& f : req["fields"]) {
+        if (!f.is_string()) return badFields("fields must be an array of names");
+        std::string path = f.get<std::string>();
+        json const* from = &full;
+        json*       to   = &r;
+        size_t      at   = 0;
+        for (;;) {
+            size_t      dot = path.find('.', at);
+            std::string key = path.substr(at, dot == std::string::npos ? std::string::npos : dot - at);
+            if (!from->is_object() || !from->contains(key)) {
+                if (from->is_null()) break; // below a null player: it stays null
+                return badFields("world has no field '" + path + "'");
+            }
+            from = &(*from)[key];
+            if (dot == std::string::npos || from->is_null()) {
+                (*to)[key] = *from;
+                break;
+            }
+            if (!to->contains(key) || !(*to)[key].is_object()) (*to)[key] = json::object();
+            to = &(*to)[key];
+            at = dot + 1;
+        }
+    }
+    return r;
+}
+
+} // namespace
+
+json worldOp(json const& req) {
     if (!options().gameHooks) return disabledReply("world");
     Snapshot s;
     {
@@ -202,9 +295,11 @@ json worldOp(json const&) {
             {"eye",       {{"x", s.eye.x}, {"y", s.eye.y}, {"z", s.eye.z}}},
             {"rot",       {{"yaw", s.rot.y}, {"pitch", s.rot.x}}          },
             {"slot",      s.slot                                          },
+            {"heldItem",  s.heldItem                                      },
+            {"target",    s.target                                        },
         };
     }
-    return r;
+    return project(std::move(r), req);
 }
 
 } // namespace bedd

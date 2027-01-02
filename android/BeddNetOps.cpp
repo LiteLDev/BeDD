@@ -2764,6 +2764,24 @@ json tapInfoJson() {
 // 9. Public BeddNetOps methods
 // ============================================================================
 
+json BeddNetOps::readHeldItemJson(void const* player) const {
+    if (!gInitialized.load(std::memory_order_acquire) || !gAnchors.hasHeldItem || !isSanePtr(player)) return nullptr;
+    auto const* supplies = readField<void const*>(player, gAnchors.playerSuppliesOff);
+    if (!isSanePtr(supplies)) return nullptr;
+    int const slot = readField<int32_t>(supplies, gAnchors.playerInventorySelectedOff);
+    if (slot < 0 || slot >= 9) return nullptr;
+    auto const* inv = readField<void const*>(supplies, gAnchors.playerInventoryInventoryOff);
+    if (!isSanePtr(inv) || stripTag(readField<uintptr_t>(inv, 0)) != gAnchors.vtableInventory) return nullptr;
+    auto const size = vtableSlot(inv, gAnchors.containerGetSizeSlot);
+    auto const get  = vtableSlot(inv, gAnchors.containerGetItemSlot);
+    if (!gAnchors.isValidCodePtr(size) || !gAnchors.isValidCodePtr(get)) return nullptr;
+    if (slot >= reinterpret_cast<int (*)(void const*)>(size)(inv)) return nullptr;
+    auto const* item = reinterpret_cast<void const* (*)(void const*, int)>(get)(inv, slot);
+    if (isItemStackNull(item)) return nullptr;
+    auto stack = itemStackToJson(item, slot);
+    return json{{"name", std::move(stack.at("item"))}, {"count", stack.at("count")}};
+}
+
 bool BeddNetOps::init(GameOpsHookBackend backend) {
     std::lock_guard lock(gInitMutex);
     if (gInitialized.load(std::memory_order_acquire)) return true;

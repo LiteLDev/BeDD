@@ -16,6 +16,7 @@ public static class Registry
         ["manager"] = "the manager window that shows every BeDD game",
         ["process"] = "running BeDD games (alias: ps)",
         ["android"] = "Android VM (emulator) and physical device targets over ADB",
+        ["agent"] = "AI agents: an MCP server on the running games",
     };
     private static readonly Dictionary<string, string> TopAliases = new(StringComparer.OrdinalIgnoreCase)
     {

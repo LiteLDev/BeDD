@@ -20,6 +20,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "UiObservation.h"
+
 namespace bedd::ui {
 
 /// A rectangle in client pixels (the space of `mouse` x/y).
@@ -92,9 +94,11 @@ struct WalkOptions {
 /// On the client thread: read the scene stack (UiJson.cpp). Never throws; faults become ok=false.
 [[nodiscard]] Tree walk(WalkOptions const& opt);
 
-/// Runs fn on the client thread (the next ClientInstance::update) and waits for it up to timeout.
+/// Runs fn on the client thread (the next ClientInstance::update) and waits for it until deadline.
 /// false: timed out, or the UI unit is not running (fn may still run later: capture by value).
-bool runOnClientThread(std::function<void()> fn, std::chrono::milliseconds timeout);
+bool runOnClientThread(std::function<void()> fn, ObservationBudget::Time deadline);
+/// Read a page within the observation window. Null if the page was unavailable in time.
+[[nodiscard]] nlohmann::json observeOre(ObservationBudget budget, int timeoutMs);
 
 /// The semantic hash of a node (role, name, text, source): what makes a ref stale.
 [[nodiscard]] std::string nodeHash(Node const& n);
@@ -108,7 +112,7 @@ struct StoredNode {
 // UiView.cpp
 /// Reads the screens opt names (on the client thread) and, with dom, the page of the topmost Ore UI
 /// one; drops the refs of screens that left the stack. nullptr: error is the reply.
-[[nodiscard]] std::shared_ptr<Tree> readTree(WalkOptions const& opt, int timeoutMs, bool dom, nlohmann::json& error);
+[[nodiscard]] std::shared_ptr<Tree> readTree(WalkOptions const& opt, int timeoutMs, bool dom, nlohmann::json& error, ObservationBudget budget = {});
 /// What a reply calls a screen: its name; an Ore UI screen its route (its name is the page's URL).
 [[nodiscard]] std::string screenName(Screen const& s);
 /// The ref of a control (made on first use; the same while its screen lives).
@@ -122,6 +126,22 @@ struct StoredNode {
 [[nodiscard]] nlohmann::json screenView(nlohmann::json const& req, uint64_t* front = nullptr);
 /// The `ui` op without an action.
 [[nodiscard]] nlohmann::json viewOp(nlohmann::json const& req);
+/// What changed from one view to another, a line each: "+ line" (new), "- line" (gone), "~ line"
+/// (the control of that ref reads differently now).
+[[nodiscard]] std::vector<std::string> diffLines(std::vector<std::string> const& was, std::vector<std::string> const& now);
+/// The view lines of the screen in front, from a tree that holds it (empty: it does not).
+[[nodiscard]] std::vector<std::string> frontLines(Tree const& t);
+/// Reads the screen in front (its page too): its id, name and view lines. false: error is the reply.
+bool frontRead(ObservationBudget budget, int timeoutMs, uint64_t& front, std::string& screen, std::vector<std::string>& lines, nlohmann::json& error);
+/// A text view reply for lines: capped at req's maxNodes, kept under a new revision.
+[[nodiscard]] nlohmann::json viewReply(std::vector<std::string> lines, nlohmann::json const& req);
+/// Reads the screen in front (without keeping a revision): its name, and the line of its first
+/// visible node whose text, name or value contains `find` (ignoring case; empty: none matches).
+/// false: error is the reply.
+bool frontMatch(std::string const& find, int timeoutMs, std::string& screen, std::string& line, nlohmann::json& error);
+/// The ref of the one control on the screen in front that takes an action and whose text, name
+/// or value is req's "find" (or contains it, when none is), narrowed by "role". Else the error.
+[[nodiscard]] nlohmann::json refByFind(nlohmann::json const& req, std::string& ref);
 
 /// What a node takes: click, setText, scroll (empty: nothing).
 [[nodiscard]] nlohmann::json actionsOf(Node const& n, POINT client);

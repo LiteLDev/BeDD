@@ -499,12 +499,15 @@ private:
         state->callbacks.runSettings = [](nlohmann::json const& req) {
             return bedd::android::gameOps().opSettings(req);
         };
-        state->callbacks.runInput    = [](nlohmann::json const& req) { return bedd::android::gameOps().opInput(req); };
+        state->callbacks.runInput = [](auto const& req, auto const& client) { return bedd::android::gameOps().opInput(req, client); };
+        state->callbacks.runDig   = [](auto const& req, auto const& client) { return bedd::android::gameOps().opDig(req, client); };
         state->callbacks.runAction   = [](nlohmann::json const& req) {
             return bedd::android::gameOps().opAction(req);
         };
+        // Each WebSocket runs open, synchronous RPC dispatch and close on its own thread.
+        static thread_local uint64_t buttonClientId = 0;
         state->callbacks.runButton   = [](nlohmann::json const& req) {
-            return bedd::android::gameOps().opButton(req);
+            return bedd::android::gameOps().opButton(req, buttonClientId);
         };
         state->callbacks.runSend     = [](nlohmann::json const& req) { return bedd::android::netOps().opSend(req); };
         state->callbacks.runStack    = [](nlohmann::json const& req) { return bedd::android::netOps().opStack(req); };
@@ -515,6 +518,7 @@ private:
         };
         state->callbacks.getNetOpsStatus = []() { return bedd::android::netOps().getStatusJson(); };
         state->callbacks.onClientClosed  = [](uint64_t connId) {
+            bedd::android::gameOps().onClientDisconnected(connId);
             bedd::android::netOps().onClientDisconnected(connId);
         };
         state->callbacks.onRelease       = []() { bedd::android::gameOps().releaseOverrides(); };
@@ -525,11 +529,13 @@ private:
 
         // Prevent an early close callback from racing publication of the run files.
         std::lock_guard publishing(mStopMutex);
-        int boundPort = mServer.start(wsCfg, bedd::android::makeRpcHandlers(state));
+        auto handlers = bedd::android::makeRpcHandlers(state);
+        handlers.open = [](auto const& conn) { buttonClientId = conn->id(); };
+        int boundPort = mServer.start(wsCfg, handlers);
         if (boundPort == 0 && requestedPort != 0) {
             log.warn("BeDD failed to bind 127.0.0.1:{}, retrying ephemeral port", requestedPort);
             wsCfg.port = 0;
-            boundPort  = mServer.start(wsCfg, bedd::android::makeRpcHandlers(state));
+            boundPort  = mServer.start(wsCfg, handlers);
         }
         if (boundPort == 0) {
             log.error("BeDD failed to start WebSocket server on 127.0.0.1");

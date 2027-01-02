@@ -330,6 +330,7 @@ struct WorldPose {
     bool     inLevel = false; // and the local player exists
     float    yaw{}, pitch{};  // degrees, as in player_auth_input
     uint64_t tick{};
+    float    x{}, y{}, z{}; // the eye position
 };
 /// The last client-tick snapshot (any thread).
 [[nodiscard]] WorldPose worldPose();
@@ -381,6 +382,13 @@ void releaseGameButtons();
 void releaseGameButtonsOf(uint64_t client);
 /// Reply of a `slot`, `action` or `button` request.
 [[nodiscard]] nlohmann::json gameActionOp(std::string const& op, nlohmann::json const& req);
+/// Press attack only on the requested block (null for any block), then wait for this hold to end.
+[[nodiscard]] nlohmann::json digAttack(nlohmann::json const& block, std::chrono::steady_clock::time_point deadline);
+
+// ---------------------------------------------------------------------------------------------
+// Dig (Dig.cpp): the `dig` op (config gameHooks): aim at a block, hold attack until it breaks.
+// ---------------------------------------------------------------------------------------------
+[[nodiscard]] nlohmann::json digOp(nlohmann::json const& req);
 
 // ---------------------------------------------------------------------------------------------
 // Move input (MoveInput.cpp): the "input" op, ClientInputUpdateSystem hooks with a dead-man TTL.
@@ -393,6 +401,14 @@ void clearMoveInput();
 /// Drop the move override if client `client` set it (it disconnected).
 /// The "input" op: the reply object (ok:false with a code on refusal).
 [[nodiscard]] nlohmann::json moveInputOp(nlohmann::json const& request);
+
+// ---------------------------------------------------------------------------------------------
+// Batches and waits (Steps.cpp, Wait.cpp): the `steps` and `wait` ops.
+// ---------------------------------------------------------------------------------------------
+/// The `steps` op: the requests in order through handleControlLine, then `observe` (whole reply).
+[[nodiscard]] nlohmann::json stepsOp(nlohmann::json const& req);
+/// The `wait` op: the reply once every `until` condition holds, or timeout (whole reply).
+[[nodiscard]] nlohmann::json waitOp(nlohmann::json const& req);
 
 } // namespace bedd
 

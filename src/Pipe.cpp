@@ -24,6 +24,10 @@
 
 namespace bedd {
 
+#ifndef LL_PLAT_S
+std::chrono::steady_clock::time_point stepDeadline();
+#endif
+
 namespace {
 
 using json = nlohmann::json;
@@ -254,16 +258,26 @@ void setButton(Button const& b, bool down) {
     setOwner(b.vk, down);
 }
 
+using Clock = std::chrono::steady_clock;
+
+void checkDeadline() {
+    if (Clock::now() >= stepDeadline()) throw OpError("the batch deadline expired");
+}
+
 void sleepMs(int ms) {
-    if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    if (ms > 0) std::this_thread::sleep_until(std::min(stepDeadline(), Clock::now() + std::chrono::milliseconds(ms)));
+    checkDeadline();
 }
 
 // GameInput is polled once per frame: keep each state long enough for the game to read it.
 constexpr int kPollMs = 50;
 
 void flushOrThrow(json const& j) {
-    auto timeout = std::chrono::milliseconds(j.value("timeoutMs", 5000));
+    checkDeadline();
+    auto const left = std::chrono::duration_cast<std::chrono::milliseconds>(stepDeadline() - Clock::now());
+    auto const timeout = std::min(std::chrono::milliseconds(j.value("timeoutMs", 5000)), left);
     if (!flush(timeout)) throw OpError("the game did not process the input within the timeout (game thread busy?)");
+    checkDeadline();
 }
 
 // The keys and mouse buttons down in the virtual state, and the client that pressed each (`state`).
@@ -381,6 +395,8 @@ json windowInfo() {
 
 json handle(json const& j) {
     std::string op = j.value("op", "");
+    // A setText failure can still need a modifier release after its deadline.
+    if (op != "key" || j.value("action", "press") != "up") checkDeadline();
     json        r{
         {"ok", true}
     };
@@ -390,10 +406,12 @@ json handle(json const& j) {
         r["kind"]        = "client";
         r["defaultMode"] = "bedboo";
         r["modes"]       = {
-            {"bedboo", {"world", "look", "input", "slot", "action", "button", "settings", "send", "stack", "timescale", "join", "tap"}},
+            {"bedboo", {"world", "look", "input", "slot", "action", "button", "settings", "send", "stack", "timescale", "join", "tap", "dig"}},
             {"input",  {"key", "text", "mouse", "raw", "release", "flush", "focus", "window", "screenshot"}              },
             {"ui",     {"ui", "oreui"}                                                                             },
         };
+        // What this mod can do beyond the ops in modes, for clients that adapt (BeDD.exe agent mcp).
+        r["features"] = {"steps", "wait", "uiSince", "uiFind", "worldFields", "worldTarget", "inputUntil", "dig"};
         r.update(windowInfo());
     } else if (op == "state") {
         auto& s = stats();
@@ -446,10 +464,16 @@ json handle(json const& j) {
     } else if (op == "key") {
         int         vk     = vkOf(j);
         std::string action = j.value("action", "press");
-        if (action == "down" || action == "press") postKey(vk, true);
-        if (action == "press") {
-            flushOrThrow(j);
-            sleepMs(j.value("holdMs", 60));
+        if (action == "down" || action == "press") {
+            postKey(vk, true);
+            try {
+                flushOrThrow(j);
+                if (action == "down") return r;
+                sleepMs(j.value("holdMs", 60));
+            } catch (...) {
+                postKey(vk, false);
+                throw;
+            }
         }
         if (action == "up" || action == "press") postKey(vk, false);
         if (action != "down" && action != "up" && action != "press") throw OpError("unknown key action " + action);
@@ -461,6 +485,7 @@ json handle(json const& j) {
         MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), w.data(), n);
         int delay = j.value("delayMs", 0);
         for (wchar_t c : w) {
+            checkDeadline();
             if (!post(Event{.msg = WM_CHAR, .wp = static_cast<WPARAM>(c), .lp = 1})) throw OpError("no game window yet");
             if (delay > 0) {
                 flushOrThrow(j);
@@ -472,7 +497,7 @@ json handle(json const& j) {
         // mouse: absolute pointer (menus, inventories). raw: relative movement (the in-world
         // camera while the mouse is grabbed). Buttons and wheel work the same in both.
         bool        raw    = op == "raw";
-        if (!raw && j.contains("ref")) return uiMouseOp(j); // aimed at a control of a `ui` snapshot (UiActions.cpp)
+        if (!raw && (j.contains("ref") || j.contains("find"))) return uiMouseOp(j); // aimed at a `ui` control (UiActions.cpp)
         std::string action = j.value("action", "move");
         if (!raw && (j.contains("x") || j.contains("rx") || action == "move")) {
             postMove(targetPoint(j));
@@ -493,7 +518,12 @@ json handle(json const& j) {
         } else if (action == "click") {
             Button b = buttonOf(j);
             setButton(b, true);
-            sleepMs(std::max(j.value("holdMs", 80), kPollMs));
+            try {
+                sleepMs(std::max(j.value("holdMs", 80), kPollMs));
+            } catch (...) {
+                setButton(b, false);
+                throw;
+            }
             setButton(b, false);
         } else if (action == "wheel") {
             gameInputMouse(0, 0, j.value("notches", 1), 0, false);
@@ -547,6 +577,12 @@ json handle(json const& j) {
         r = screenshotOp(j);
     } else if (op == "ui") {
         r = uiOp(j);
+    } else if (op == "dig") {
+        return digOp(j);
+    } else if (op == "steps") {
+        return stepsOp(j);
+    } else if (op == "wait") {
+        return waitOp(j);
     } else if (op == "oreui") {
         if (!options().ui) return {{"ok", false}, {"code", "disabled"}, {"key", "ui"}, {"error", "oreui is off (config.json \"ui\": true)"}};
         return oreUiOp(j);
@@ -609,6 +645,9 @@ std::string handleControlLine(std::string const& line) {
                 {"ok",    false   },
                 {"error", e.what()}
             };
+#ifndef LL_PLAT_S
+            if (Clock::now() >= stepDeadline()) resp["code"] = "timeout";
+#endif
         }
         if (req.contains("id")) resp["id"] = req["id"];
     }
@@ -627,10 +666,8 @@ std::vector<std::function<void(uint64_t)>> gGoneCallbacks; // guarded by gGoneMu
 // Serializes the ops that post input, so two clients cannot interleave a press or a typed text.
 std::mutex gInputMutex;
 
-// Ops that run without gInputMutex: they post no window input (`manager` but its `input` action). `tap` and `world`
-// only read; `look`, `input`, `send`, `stack`, `timescale`, `join` and a `ui` snapshot (no "action") hand their work to
-// the client thread (and may wait for it, up to their timeoutMs), so serializing them would only stall the other
-// clients. `screenshot` only reads the window, and may wait for the game thread to answer PrintWindow.
+// `steps` holds the input lock for its whole batch. Camera and movement overrides (`look`,
+// `input`) take it too, even when they work entirely on the client thread. Reads can proceed.
 bool concurrentOp(std::string const& line) {
 #ifdef LL_PLAT_S
     (void)line;
@@ -639,10 +676,10 @@ bool concurrentOp(std::string const& line) {
     json req = json::parse(line, nullptr, false);
     if (!req.is_object()) return true;
     std::string op = req.value("op", "");
-    return op == "ping" || op == "state" || op == "tap" || op == "world" || op == "look" || op == "input"
+    return op == "ping" || op == "state" || op == "tap" || op == "world"
         || op == "send" || op == "stack" || op == "settings" || op == "timescale" || op == "join" || op == "close"
         || (op == "manager" && req.value("action", "") != "input") || op == "screenshot" || op == "oreui"
-        || (op == "ui" && !req.contains("action"));
+        || (op == "ui" && !req.contains("action")) || op == "wait";
 }
 
 std::string handleClientLine(std::string const& line) {

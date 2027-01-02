@@ -241,7 +241,7 @@ std::vector<std::string> gSeen; // location.href of the contexts probed (guarded
 
 std::mutex              gWaitMutex;
 std::condition_variable gCv;
-std::mutex              gOpMutex; // one request at a time
+std::timed_mutex        gOpMutex; // one request at a time
 
 CallFn            o_call           = nullptr;
 CallFn            o_callAsFunction = nullptr;
@@ -431,8 +431,11 @@ std::string replaceAll(std::string s, std::string const& from, std::string const
 
 } // namespace
 
-json oreUiOp(json const& req) {
-    std::lock_guard serial(gOpMutex);
+json oreUiOp(json const& req, std::chrono::steady_clock::time_point observeUntil) {
+    using Clock = std::chrono::steady_clock;
+    std::unique_lock serial(gOpMutex, std::defer_lock);
+    if (observeUntil == Clock::time_point::max()) serial.lock();
+    else if (!serial.try_lock_until(observeUntil) || Clock::now() >= observeUntil) return nullptr;
     json            findings{
         {"method",
          "a read-only script run in the Ore UI view's V8 context from hooks on v8::Function::Call and "
@@ -482,10 +485,14 @@ json oreUiOp(json const& req) {
         std::lock_guard lock(gSeenMutex);
         gSeen.clear();
     }
+    // Internal observations may have less than the public request's 100 ms minimum left.
+    auto const now = Clock::now();
+    if (now >= observeUntil) return nullptr;
+    auto const until = std::min(observeUntil, now + std::chrono::milliseconds(timeoutMs));
     gState.store(kPending, std::memory_order_release);
 
     std::unique_lock lock(gWaitMutex);
-    bool done = gCv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [] { return gState.load() == kDone; });
+    bool done = gCv.wait_until(lock, until, [] { return gState.load() == kDone; });
     if (!done) {
         // Withdraw the request. A script thread may hold it (probing a context, or running the walker):
         // wait until it puts it back (pending, withdrawn now) or answers it.

@@ -64,7 +64,8 @@ struct RpcCallbacks {
     std::function<nlohmann::json(nlohmann::json const&)>                                                  runJoin;
     std::function<nlohmann::json(nlohmann::json const&)>                                                  runUi;
     std::function<nlohmann::json(nlohmann::json const&)>                                                  runSettings;
-    std::function<nlohmann::json(nlohmann::json const&)>                                                  runInput;
+    std::function<nlohmann::json(nlohmann::json const&, GameOpClient const&)>                             runInput;
+    std::function<nlohmann::json(nlohmann::json const&, GameOpClient const&)>                             runDig;
     std::function<nlohmann::json(nlohmann::json const&)>                                                  runAction;
     std::function<nlohmann::json(nlohmann::json const&)>                                                  runButton;
     std::function<nlohmann::json(nlohmann::json const&)>                                                  runSend;

@@ -1,5 +1,6 @@
 // Semantic UI actions (issue #21): click, setText and scroll on a ref (UiView.cpp), and the `mouse`
-// op aimed at a ref. A ref is resolved against the live tree (read again on the client thread; an
+// op aimed at a ref. "find" instead of a ref names the one control on the screen in front with
+// that text (refByFind). A ref is resolved against the live tree (read again on the client thread; an
 // Ore UI element against its page, read again): the control must still be there in the same role
 // (JSON UI: with the same name; Ore UI: with the same text, as its path is only a place in the page)
 // or the reply is stale_ref, be visible and on screen, and its target point must not be covered by
@@ -13,9 +14,12 @@
 #include "BeDD.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <memory>
+#include <string>
 #include <thread>
+#include <vector>
 
 namespace bedd::ui {
 
@@ -26,11 +30,11 @@ using json = nlohmann::json;
 int timeoutOf(json const& req) { return std::clamp(req.value("timeoutMs", 3000), 100, 30000); }
 
 // The live tree of scene `scene` and the screens above it (what can cover it); dom: with the page.
-std::shared_ptr<Tree> liveTree(json const& req, uint64_t scene, bool dom, json& error) {
+std::shared_ptr<Tree> liveTree(json const& req, uint64_t scene, bool dom, json& error, ObservationBudget budget = {}) {
     WalkOptions opt;
     opt.fromScene        = scene;
     opt.includeInvisible = true;
-    return readTree(opt, timeoutOf(req), dom, error);
+    return readTree(opt, timeoutOf(req), dom, error, budget);
 }
 
 int findLive(Tree const& t, StoredNode const& s) {
@@ -131,9 +135,14 @@ struct Target {
 
 // The live node behind req's ref, and the point to aim at; or the error reply.
 json resolve(json const& req, bool checkOcclusion, Target& out) {
-    if (!req.contains("ref") || !req["ref"].is_string())
-        return fail("bad_request", "a ui action needs \"ref\" (a string from a {\"op\":\"ui\"} reply)");
-    std::string ref = req["ref"].get<std::string>();
+    std::string ref;
+    if (req.contains("ref") && req["ref"].is_string()) {
+        ref = req["ref"].get<std::string>();
+    } else if (!req.contains("ref") && req.contains("find") && req["find"].is_string()) {
+        if (json e = refByFind(req, ref); !e.is_null()) return e;
+    } else {
+        return fail("bad_request", "a ui action needs \"ref\" (a string from a {\"op\":\"ui\"} reply) or \"find\" (its text)");
+    }
     if (!refEntry(ref, out.stored))
         return fail("stale_ref", "no ref '" + ref + "' (its screen closed, or no reply named it): read again with {\"op\":\"ui\"}");
     json err;
@@ -207,40 +216,65 @@ void copyTiming(json const& from, json& to) {
         if (from.contains(k)) to[k] = from[k];
 }
 
-// The reply of an action: whether the UI changed, the target's line as it is now (null: gone), the
-// screen in front, and when another screen came to the front, its view (as {op:"ui"} gives it).
+// The reply of an action: how the UI answered (read again every frame or so until it changes, or
+// observeMs), the target's line as it is now (null: gone), the screen in front with its revision
+// and, when another screen came to the front, its view (as {op:"ui"} gives it), else what changed.
 json after(json const& req, Target const& tg, json r) {
-    // A label shows typed text, and a screen opens or closes, a frame or two after the input.
-    std::this_thread::sleep_for(std::chrono::milliseconds(std::clamp(req.value("observeMs", 150), 0, 5000)));
-    json err;
-    auto now   = liveTree(req, tg.stored.sceneId, tg.stored.kind == "dom", err);
-    r["ok"]    = true;
-    r["ref"]   = tg.stored.ref;
-    r["point"] = {{"x", tg.point.x}, {"y", tg.point.y}};
+    using Clock = ObservationBudget::Clock;
+    auto const limit = std::chrono::milliseconds(std::clamp(req.value("observeMs", 150), 0, 5000));
+    ObservationBudget const budget{Clock::now() + limit};
+    bool const dom = tg.stored.kind == "dom";
     Tree const& was = *tg.tree;
-    if (!now) { // the UI could not be read again: nothing is known about the result
-        r["changed"] = false;
-        r["outcome"] = "unverified";
-        r["target"]  = nullptr;
-    } else if (now->nodes.empty()) { // its screen is gone
-        r["changed"] = true;
-        r["outcome"] = "closed";
-        r["target"]  = nullptr;
-    } else {
-        bool changed = digest(*now) != digest(was);
-        r["changed"] = changed;
-        r["outcome"] = changed ? "changed" : "unchanged";
-        int i        = findLive(*now, tg.stored);
-        bool same    = i >= 0 && sameControl(now->nodes[static_cast<size_t>(i)], tg.stored);
-        r["target"]  = same ? json(nodeLine(now->nodes[static_cast<size_t>(i)], now->client, true)) : json(nullptr);
+    std::string const before = limit.count() ? digest(was) : std::string{};
+    auto [now, outcome] = observe(
+        budget,
+        [&](ObservationBudget window) {
+            json err;
+            return liveTree(req, tg.stored.sceneId, dom, err, window);
+        },
+        [&](Tree const& t) { return digest(t) != before; },
+        Clock::now,
+        [](auto until) { std::this_thread::sleep_until(until); }
+    );
+    bool const live = now && !now->nodes.empty();
+    r["ok"]         = true;
+    r["ref"]        = tg.stored.ref;
+    r["point"]      = {{"x", tg.point.x}, {"y", tg.point.y}};
+    r["changed"]    = outcome == "changed" || outcome == "closed";
+    r["outcome"]    = outcome;
+    r["target"]     = nullptr;
+    if (live) {
+        int  i    = findLive(*now, tg.stored);
+        bool same = i >= 0 && sameControl(now->nodes[static_cast<size_t>(i)], tg.stored);
+        if (same) r["target"] = nodeLine(now->nodes[static_cast<size_t>(i)], now->client, true);
     }
-    // Another screen in front, or the same Ore UI screen on another route.
-    Screen const* was0  = was.active >= 0 ? &was.screens[static_cast<size_t>(was.active)] : nullptr;
-    uint64_t      front = 0;
-    json          view  = screenView({{"timeoutMs", timeoutOf(req)}}, &front);
-    if (!view.value("ok", false)) return r;
-    r["screen"] = view.value("screen", "");
-    if (!was0 || front != was0->id || r["screen"] != screenName(*was0)) r["view"] = view["view"];
+
+    // The screen in front: from the tree just read when it holds it (an Ore UI page only when that
+    // read took the page), else read on its own.
+    Screen const*            was0  = was.active >= 0 ? &was.screens[static_cast<size_t>(was.active)] : nullptr;
+    uint64_t                 front = 0;
+    std::string              screen;
+    std::vector<std::string> lines;
+    bool reuse = live && now->active >= 0 && now->screens[static_cast<size_t>(now->active)].root >= 0
+              && (now->screens[static_cast<size_t>(now->active)].kind != "oreui" || dom);
+    if (reuse) {
+        Screen const& s = now->screens[static_cast<size_t>(now->active)];
+        front           = s.id;
+        screen          = screenName(s);
+        lines           = frontLines(*now);
+    } else {
+        json err;
+        if (!now || !budget.canRead() || !frontRead(budget, timeoutOf(req), front, screen, lines, err)) return r;
+    }
+    r["screen"]   = screen;
+    json view     = viewReply(lines, json::object());
+    r["revision"] = view["revision"];
+    if (!was0 || front != was0->id || screen != screenName(*was0)) {
+        r["view"] = view["view"];
+    } else if (reuse && outcome == "changed") {
+        // The same screen in front, read the same way before and after: only what changed on it.
+        addActionDiff(r, diffLines(frontLines(was), lines), lines);
+    }
     return r;
 }
 
@@ -325,7 +359,7 @@ nlohmann::json uiMouseOp(nlohmann::json const& req) {
     // Pressing on a covered control would press what covers it; moving there is a plain hover.
     if (auto e = ui::resolve(req, action == "click" || action == "down", tg); !e.is_null()) return e;
     nlohmann::json m = req;
-    for (char const* k : {"id", "ref", "snapshot", "anchor", "offsetX", "offsetY", "rx", "ry", "force", "observeMs"}) m.erase(k);
+    for (char const* k : {"id", "ref", "find", "role", "snapshot", "anchor", "offsetX", "offsetY", "rx", "ry", "force", "observeMs"}) m.erase(k);
     m["x"]           = tg.point.x;
     m["y"]           = tg.point.y;
     nlohmann::json r = ui::sub(m);

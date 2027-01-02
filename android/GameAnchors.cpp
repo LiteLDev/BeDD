@@ -2085,6 +2085,450 @@ std::vector<std::string> findFuncStrings(RuntimeImage const& img, uintptr_t fn, 
     return out;
 }
 
+// Follow the register feeding BR/BLR back to the vtable slot load within this call site.
+int32_t dispatchOffset(uint32_t const* code, size_t at) {
+    auto const br = decBrBlr(code[at]);
+    if (!br) return -1;
+    for (size_t i = at; i > 0 && at - i < 24u;) {
+        auto const w = code[--i];
+        if (decBrBlr(w) || decBBl(w, 0) || w == kInsnRet) break;
+        if (auto ld = decLdrXUimm(w); ld && ld->rt == br->rn) return ld->rn == 31 ? -1 : ld->off;
+    }
+    return -1;
+}
+
+void collectDirectCalls(RuntimeImage const& img, uintptr_t fn, std::set<uintptr_t>& targets) {
+    auto const [size, p, n] = img.getFuncInsns(fn);
+    for (size_t i = 0; i < n; ++i) {
+        auto const b = decBBl(p[i], fn + i * 4);
+        if (b && img.isText(b->target) && (b->isBl || b->target < fn || b->target >= fn + size)) {
+            targets.insert(b->target);
+        }
+    }
+}
+
+// Level::getCurrentTick returns a reference into the LevelData supplied by a virtual call on `this`.
+std::optional<std::pair<int32_t, int32_t>> decodeLevelTick(
+    RuntimeImage const& img, std::vector<uintptr_t> const& levels, uintptr_t fn
+) {
+    auto const [size, p, n] = img.getFuncInsns(fn, 24u);
+    if (!p || size > n * 4u) return std::nullopt;
+    auto tickField = [](uint32_t insn) -> int32_t {
+        auto const add = decAddXUimm(insn);
+        if (!add || add->rd || add->rn || !add->imm || add->imm > 0x2000 || add->imm % 8) return -1;
+        return static_cast<int32_t>(add->imm);
+    };
+    int32_t dataVoff = -1;
+    int32_t tickOff  = -1;
+    int     vptr     = -1;
+    int     target   = -1;
+    for (size_t i = 0; i < n; ++i) {
+        if (auto const b = decBBl(p[i], fn + i * 4)) {
+            if (b->isBl || dataVoff < 0 || tickOff >= 0) return std::nullopt;
+            auto const [leaf, count] = img.getInsns(b->target, 2u);
+            if (count != 2 || leaf[1] != kInsnRet) return std::nullopt;
+            tickOff = tickField(leaf[0]);
+            if (tickOff < 0) return std::nullopt;
+            return std::pair{dataVoff, tickOff};
+        }
+        if (auto const br = decBrBlr(p[i])) {
+            if (!br->isBlr || dataVoff >= 0 || target != br->rn) return std::nullopt;
+            dataVoff = dispatchOffset(p, i);
+            if (dataVoff <= 0 || static_cast<size_t>(dataVoff / 8) >= levels.size()) return std::nullopt;
+            continue;
+        }
+        if (p[i] == kInsnRet) {
+            if (dataVoff < 0 || tickOff < 0) return std::nullopt;
+            return std::pair{dataVoff, tickOff};
+        }
+        if (dataVoff < 0) {
+            if (auto const ld = decLdrXUimm(p[i])) {
+                if (!ld->rn && !ld->off) vptr = ld->rt;
+                else if (ld->rn == vptr && ld->off > 0) target = ld->rt;
+            }
+            continue;
+        }
+        // Frame restore may precede or follow the inline field addition.
+        if ((p[i] & 0xFFC07FFFu) == 0xA8C07BFDu) continue; // ldp x29,x30,[sp],#imm
+        if (auto ld = decLdrXPost(p[i]); ld && ld->rt == 30 && ld->rn == 31 && ld->off > 0) continue;
+        if (tickOff >= 0 || (tickOff = tickField(p[i])) < 0) return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+void resolveLevelTick(RuntimeImage const& img, GameAnchors& out, std::vector<uintptr_t> const& levels) {
+    std::set<uintptr_t> getters;
+    for (auto const& [_, name] : img.findRodataCstrSubstr("14getCurrentTick")) {
+        // The adjacent __shared_ptr_emplace control block also names the property. Only the
+        // MemberPropertyGetter itself has the invocation method in its third primary slot.
+        if (name.find("__shared_ptr_emplace") != std::string::npos
+            || name.find("9Scripting10Reflection20MemberPropertyGetterI") == std::string::npos
+            || name.find("21ScriptModuleMinecraft12ScriptSystem") == std::string::npos
+            || name.find("0E") == std::string::npos) continue;
+        for (auto const& vt : img.resolvePrimaryVtable(name)) {
+            if (vt.slots.size() > 2 && img.isText(vt.slots[2])) getters.insert(vt.slots[2]);
+        }
+    }
+    if (getters.size() != 1) return;
+    auto const invoke = *getters.begin();
+    collectDirectCalls(img, invoke, getters);
+    std::set<std::tuple<int, int32_t, int32_t>> matched;
+    for (auto fn : getters) {
+        for (auto off : img.extractBlrVoffs(fn, 512u)) {
+            auto const slot = static_cast<size_t>(off / 8);
+            if (slot >= levels.size()) continue;
+            if (auto offsets = decodeLevelTick(img, levels, levels[slot])) {
+                matched.emplace(off / 8, offsets->first, offsets->second);
+            }
+        }
+    }
+    if (matched.size() != 1) return;
+    std::tie(out.levelGetCurrentTickSlot, out.levelGetLevelDataVoff, out.levelDataCurrentTickOff) = *matched.begin();
+    out.levelGetCurrentTickVa = levels[out.levelGetCurrentTickSlot];
+}
+
+// The first matching RTTI string is normally the shared_ptr control block. Select
+// the second (the actual property) by type, independent of rodata ordering.
+std::set<uintptr_t> scriptBlockGetters(RuntimeImage const& img, std::string_view method) {
+    std::set<uintptr_t> invokes;
+    for (auto const& [_, name] : img.findRodataCstrSubstr(method)) {
+        if (name.find("__shared_ptr_emplace") != std::string::npos
+            || name.find("9Scripting10Reflection20MemberPropertyGetterI") == std::string::npos
+            || name.find("21ScriptModuleMinecraft11ScriptBlock") == std::string::npos
+            || name.find("0E") == std::string::npos) continue;
+        for (auto const& vt : img.resolvePrimaryVtable(name)) {
+            if (vt.slots.size() > 2 && img.isText(vt.slots[2])) invokes.insert(vt.slots[2]);
+        }
+    }
+    if (invokes.size() != 1) return {};
+    auto const invoke = *invokes.begin();
+    collectDirectCalls(img, invoke, invokes);
+    // Newer generic invokers pass the member function pointer in x2.
+    auto const [_, p, n] = img.getFuncInsns(invoke, 512);
+    for (size_t i = 0; i < n; ++i) {
+        auto const adr = decAdr(p[i], invoke + i * 4);
+        if (adr && adr->rd == 2 && img.isText(adr->page)) invokes.insert(adr->page);
+    }
+    return invokes;
+}
+
+// BlockSource::getBlock(BlockPos const&) is the first method after the destructor pair.
+// Require its dispatch in both properties, then follow the returned Block const& in x0.
+int blockDispatch(uint32_t const* p, size_t i) {
+    auto const br = decBrBlr(p[i]);
+    if (!br || !br->isBlr) return -1;
+    int const off = dispatchOffset(p, i);
+    if (off != 2 * static_cast<int>(sizeof(uintptr_t))) return -1;
+    int vptr = -1;
+    for (size_t j = i; j && i - j < 24;) {
+        auto const w = p[--j];
+        if (decBrBlr(w) || decBBl(w, 0) || w == kInsnRet) break;
+        if (auto ld = decLdrXUimm(w)) {
+            if (vptr < 0 && ld->rt == br->rn) vptr = ld->rn;
+            else if (ld->rt == vptr) return ld->rn != 31 && !ld->off ? off / 8 : -1;
+        }
+    }
+    return -1;
+}
+
+using BlockName = std::tuple<int, int32_t, int32_t>; // slot, Block::mBlockType, BlockType::mName
+
+std::optional<BlockName> decodeBlockName(uint32_t const* p, size_t n, int slot) {
+    int typeReg = -1, typeOff = -1, strReg = -1, strOff = -1, tag = -1;
+    bool tagTest = false, longData = false;
+    for (size_t i = 0; i < std::min<size_t>(n, 32); ++i) {
+        auto const w = p[i];
+        if (w == kInsnRet || decBBl(w, 0) || decBrBlr(w)) break;
+        if (auto ld = decLdrXUimm(w); ld && !ld->rn && typeReg < 0 && ld->rt != 31) {
+            typeReg = ld->rt;
+            typeOff = ld->off;
+            continue;
+        }
+        if (typeReg < 0) continue;
+        if (auto add = decAddXUimm(w); add && add->rn == typeReg && add->rd != 31 && add->imm <= 0x2000
+            && (tag < 0 || static_cast<int>(add->imm) == strOff)) {
+            strReg = add->rd;
+            strOff = static_cast<int>(add->imm);
+        }
+        if (auto ld = decLdrbUimm(w)) {
+            if (ld->rn == typeReg && ld->off > 0) {
+                if (strOff != ld->off) strReg = -1;
+                strOff = ld->off;
+            }
+            else if (ld->rn != strReg || ld->off) continue;
+            tag = ld->rt;
+            tagTest = longData = false;
+        }
+        // ldrb wTag, [xType, #mStr]! also forms the short-string address.
+        if ((w & 0xffe00c00u) == 0x38400c00u && int((w >> 5) & 31) == typeReg) {
+            strOff = static_cast<int>(signExt((w >> 12) & 511, 9));
+            strReg = typeReg;
+            tag = w & 31;
+            tagTest = longData = false;
+        }
+        if (strOff <= 8 || strOff % 8 || strOff > 0x2000 - 24) continue;
+        if (auto tb = decTbzTbnz(w); tb && tb->rt == tag && !tb->bit) tagTest = true;
+        if ((w & 0x7ffffc1fu) == 0x7200001fu && int((w >> 5) & 31) == tag) tagTest = true; // tst #1
+        auto isData = [&](int rn, int off) {
+            return (rn == typeReg && off == strOff + 16) || (rn == strReg && off == 16);
+        };
+        if (auto ld = decLdrXUimm(w); ld && isData(ld->rn, ld->off)) longData = true;
+        if (auto ld = decLdpXUimm(w); ld && isData(ld->rn, ld->off + 8)) longData = true;
+        if (tagTest && longData && typeOff > 0 && typeOff <= 0x2000 - 8) return BlockName{slot, typeOff, strOff - 8};
+    }
+    return std::nullopt;
+}
+
+constexpr uint64_t kAirHash = 0xbd584baf00003448ULL; // minecraft:air
+using AirCheck = std::tuple<uintptr_t, uintptr_t, uint64_t>; // Block, BlockType, inline hash
+
+std::optional<AirCheck> decodeBlockAir(
+    RuntimeImage const& img, uintptr_t fn, uint32_t const* p, size_t at, size_t n, BlockName const& name
+) {
+    auto const [slot, typeOff, nameOff] = name;
+    if (blockDispatch(p, at) != slot) return std::nullopt;
+    int type = -1, hash = -1;
+    std::array<uint64_t, 32> values{};
+    for (size_t i = at + 1; i < std::min(n, at + 33); ++i) {
+        auto const w = p[i];
+        auto const pc = fn + i * 4;
+        if (w == kInsnRet || decBrBlr(w)) break;
+        if (auto b = decBBl(w, pc)) {
+            if (hash >= 0 || !img.isText(b->target) || (type != -1 && type != 0)) break;
+            // The call consumes either the Block in x0 or its BlockType loaded into x0.
+            bool boolean = !b->isBl && (b->target < fn || b->target >= fn + n * 4);
+            for (size_t j = i + 1; b->isBl && j < std::min(n, i + 9); ++j) {
+                auto const tb = decTbzTbnz(p[j]);
+                auto const st = decStrbUimm(p[j]);
+                if ((tb && !tb->rt && !tb->bit) || (st && !st->rt) || p[j] == kInsnRet
+                    || (p[j] & 0x7fffffe0u) == 0x12000000u || (p[j] & 0x7fffffffu) == 0x7200001fu) {
+                    boolean = true;
+                    break;
+                }
+                if (decBBl(p[j], 0) || decBrBlr(p[j])) break;
+            }
+            if (boolean) return AirCheck{type < 0 ? b->target : 0, type == 0 ? b->target : 0, 0};
+            break;
+        }
+        // A replaced receiver invalidates the predicate, even if a later call returns a bool.
+        if (auto mv = decMovXReg(w); mv && !mv->dst) {
+            if (mv->src != type) break;
+            type = 0;
+            continue;
+        }
+        if (!(w & 31) && (decAddXUimm(w) || decAdr(w, pc) || decAdrp(w, pc) || decMovWReg(w)
+                          || decMovzW(w) || decLdrWUimm(w) || decLdrbUimm(w))) break;
+        if (auto ld = decLdrXUimm(w)) {
+            if (!ld->rn && type < 0 && ld->off == typeOff) type = ld->rt;
+            else if (ld->rn == type && ld->off == nameOff) hash = ld->rt;
+            else if (!ld->rn || !ld->rt) break;
+            auto const addr = values[ld->rn] + ld->off;
+            values[ld->rt] = addr <= UINTPTR_MAX - 8 ? img.readGotU64(addr) : 0;
+            if (img.isRodata(addr) && addr <= UINTPTR_MAX - 8 && img.isRodata(addr + 7)) {
+                values[ld->rt] = img.readRelroU64(addr);
+            }
+        } else if (auto a = decAdrp(w, pc)) values[a->rd] = a->page;
+        else if (auto a = decAdr(w, pc)) values[a->rd] = a->page;
+        else if (auto a = decAddXUimm(w)) values[a->rd] = values[a->rn] + a->imm;
+        else if ((w & 0xff800000u) == 0xd2800000u || (w & 0xff800000u) == 0xf2800000u) {
+            auto& v = values[w & 31];
+            unsigned const shift = ((w >> 21) & 3) * 16;
+            v = (w & 0x20000000u) ? v & ~(0xffffULL << shift) : 0;
+            v |= uint64_t((w >> 5) & 0xffff) << shift;
+        } else if ((w & 0xffe0fc1fu) == 0xeb00001fu) { // cmp xHash, xAir
+            int const a = (w >> 5) & 31, b = (w >> 16) & 31;
+            if ((a == hash && values[b] == kAirHash) || (b == hash && values[a] == kAirHash)) {
+                return AirCheck{0, 0, kAirHash};
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+void resolveBlockProperties(RuntimeImage const& img, GameAnchors& out, std::vector<uintptr_t> const& blocks) {
+    std::set<BlockName> names;
+    for (auto fn : scriptBlockGetters(img, "9getTypeId")) {
+        auto const [_, p, n] = img.getFuncInsns(fn, 512);
+        for (size_t i = 0; i < n; ++i) {
+            int const slot = blockDispatch(p, i);
+            if (slot < 0 || size_t(slot) >= blocks.size() || !img.isText(blocks[slot])) continue;
+            if (auto name = decodeBlockName(p + i + 1, n - i - 1, slot)) names.insert(*name);
+        }
+    }
+    if (names.size() != 1) return;
+    std::set<AirCheck> checks;
+    for (auto fn : scriptBlockGetters(img, "5isAir")) {
+        auto const [_, p, n] = img.getFuncInsns(fn, 512);
+        for (size_t i = 0; i < n; ++i) {
+            if (auto air = decodeBlockAir(img, fn, p, i, n, *names.begin())) checks.insert(*air);
+        }
+    }
+    if (checks.size() != 1) return;
+    std::tie(out.blockSourceGetBlockSlot, out.blockBlockTypeOff, out.blockTypeNameOff) = *names.begin();
+    out.blockSourceGetBlockVa = blocks[out.blockSourceGetBlockSlot];
+    std::tie(out.blockIsAirVa, out.blockTypeIsAirVa, out.blockAirHash) = *checks.begin();
+}
+
+constexpr uint32_t kHitResultHash = 0x5af5cf0e;
+constexpr int32_t kHitPairStride = 2 * sizeof(AndroidHitResult);
+
+// LocalPlayerContainer copies the primary/secondary hit pair from EnTT. Cross-check
+// the storage lookup and copy layout, including the weak fields and byte tail.
+void resolveHitResult(RuntimeImage const& img, GameAnchors& out) {
+    auto const vt = img.resolvePrimaryVtable("N18HitResultContainer20LocalPlayerContainerE");
+    if (vt.size() != 1) return;
+    out.vtableHitResultLocalPlayer = vt.front().vtable;
+    std::set<uintptr_t> chain;
+    for (auto fn : vt.front().slots) {
+        if (!img.isText(fn)) continue;
+        chain.insert(fn);
+        collectDirectCalls(img, fn, chain);
+    }
+    bool storage = false, layout = false;
+    for (auto fn : chain) {
+        auto const [_, p, n] = img.getFuncInsns(fn, 512);
+        std::array<uint32_t, 32> imm{};
+        std::array<unsigned, 32> fields{};
+        auto field = [&](int reg, int off) {
+            if (reg == 31) return;
+            auto& seen = fields[reg];
+            if (off == 0x38) seen |= 1;
+            if (off == 0x40) seen |= 2;
+            if (off == 0x48) seen |= 4;
+            if (off == 0x7d) seen |= 8;
+            if (seen == 15) layout = true;
+        };
+        bool hash = false;
+        for (size_t i = 0; i < n; ++i) {
+            auto const w = p[i];
+            if (auto z = decMovzW(w); z && z->hw <= 1) imm[z->rd] = uint32_t(z->imm16) << (16 * z->hw);
+            if (auto k = decMovkW(w); k && k->hw <= 1) {
+                auto const shift = 16 * k->hw;
+                imm[k->rd] = (imm[k->rd] & ~(0xffffu << shift)) | (uint32_t(k->imm16) << shift);
+                if (imm[k->rd] == kHitResultHash) hash = true;
+            }
+            if (auto mul = decUmaddl(w); hash && mul
+                && (imm[mul->rn] == kHitPairStride || imm[mul->rm] == kHitPairStride)) storage = true;
+            for (auto ld : {decLdrXUimm(w), decStrXUimm(w), decLdrbUimm(w), decStrbUimm(w),
+                            decLdrWUimm(w), decStrWUimm(w), decLdurX(w)}) {
+                if (ld) field(ld->rn, ld->off);
+            }
+            // Unaligned weak pointer pairs may be copied with LDUR/STUR Q.
+            if ((w & 0xffa00c00u) == 0x3c800000u) {
+                int const off = static_cast<int>(signExt((w >> 12) & 511, 9));
+                field((w >> 5) & 31, off);
+                field((w >> 5) & 31, off + 8);
+            }
+            for (auto pair : {decLdpXUimm(w), decStpXUimm(w)}) {
+                if (!pair) continue;
+                field(pair->rn, pair->off);
+                field(pair->rn, pair->off + 8);
+            }
+        }
+    }
+    if (!storage || !layout) return;
+    out.hitResultEnttHash = kHitResultHash;
+    out.hitResultComponentSize = kHitPairStride;
+}
+
+bool validHitStorage(GameAnchors const& a) {
+    auto vector = [](int32_t begin, int32_t end) {
+        return begin >= 8 && !(begin % 8) && GameAnchors::isValidFieldOff(end) && begin == end - 8;
+    };
+    return a.vtableHitResultLocalPlayer && a.hitResultEnttHash == kHitResultHash
+        && a.hitResultComponentSize == kHitPairStride && a.actorEnttRegistryOff == 0x10 && a.actorEnttEntityOff == 0x18
+        && vector(a.enttBucketsBeginOff, a.enttBucketsEndOff) && vector(a.enttNodesBeginOff, a.enttNodesEndOff)
+        && a.enttNodesBeginOff > a.enttBucketsEndOff && a.enttSparsePagesOff >= 8 && !(a.enttSparsePagesOff % 8)
+        && a.enttDensePagesOff >= 0x30 && a.enttDensePagesOff <= 0x80
+        && !(a.enttDensePagesOff % 8) && a.enttSparsePagesOff < a.enttDensePagesOff - 8;
+}
+
+void resolveBlockSource(
+    RuntimeImage const& img, GameAnchors& out, std::set<uintptr_t> const& picks,
+    std::vector<uintptr_t> const& commandRefs
+) {
+    auto const sources = img.resolvePrimaryVtable("11BlockSource");
+    auto const dims    = img.resolvePrimaryVtable("9Dimension");
+    if (sources.size() != 1) return;
+    out.vtableBlockSource = sources.front().vtable;
+    auto const& blocks    = sources.front().slots;
+    resolveBlockProperties(img, out, blocks);
+    if (dims.size() != 1) return;
+    auto const& dimension = dims.front().slots;
+
+    // Dimension::getDimensionId is the unique word getter. BlockSource delegates to it
+    // via its Dimension pointer; the Level getter instead returns the pointer directly.
+    std::set<int32_t> idVoffs;
+    for (size_t i = 0; i < dimension.size(); ++i) {
+        auto const [p, n] = img.getInsns(dimension[i], 2);
+        if (n != 2 || p[1] != kInsnRet) continue;
+        if (auto ld = decLdrWUimm(p[0]); ld && !ld->rt && !ld->rn && ld->off >= 0x40) idVoffs.insert(i * 8);
+    }
+    auto pointerField = [&](uintptr_t fn) -> int32_t {
+        auto const [p, n] = img.getInsns(fn, 2);
+        if (n != 2 || p[1] != kInsnRet) return -1;
+        auto ld = decLdrXUimm(p[0]);
+        return ld && !ld->rt && !ld->rn ? ld->off : -1;
+    };
+    std::set<uintptr_t> levelGetters;
+    std::set<std::pair<uintptr_t, int32_t>> idGetters;
+    for (auto fn : blocks) {
+        if (pointerField(fn) == 0x28) levelGetters.insert(fn);
+        if (idVoffs.size() != 1) continue;
+        auto const thunk = decodePeerDelegateThunk(img, fn);
+        if (thunk && thunk->first <= 0x100 && thunk->second == *idVoffs.begin()) {
+            idGetters.emplace(fn, thunk->first);
+        }
+    }
+    if (idGetters.size() == 1) {
+        out.blockSourceGetDimensionIdVa = idGetters.begin()->first;
+        out.blockSourceDimensionOff     = idGetters.begin()->second;
+    }
+    if (levelGetters.size() == 1 && out.blockSourceDimensionOff != 0x28) {
+        out.blockSourceGetLevelVa = *levelGetters.begin();
+    }
+
+    // Cross-check the Dimension getter used before the missing-BlockSource diagnostic
+    // against Actor's tail dispatch immediately preceding BlockSource::clip in _pick.
+    std::set<int32_t> sourceVoffs;
+    for (auto pc : commandRefs) {
+        auto const start = img.funcBounds(pc).first;
+        for (auto off : img.extractBlrVoffs(start, (pc - start) / 4)) {
+            auto const slot = static_cast<size_t>(off / 8);
+            if (slot >= dimension.size()) continue;
+            auto field = pointerField(dimension[slot]);
+            if (field >= 0x40 && field < 0x400) sourceVoffs.insert(off);
+        }
+    }
+    std::set<uintptr_t> actors;
+    for (auto fn : picks) {
+        auto const [size, p, n] = img.getFuncInsns(fn);
+        for (size_t i = 0; i + 2 < n; ++i) {
+            auto const call = decBBl(p[i], fn + i * 4);
+            auto const vt   = decLdrXUimm(p[i + 1]);
+            if (!call || !call->isBl || !vt || vt->rn || vt->off) continue;
+            size_t j = i + 2;
+            while (j < n && j <= i + 16 && !decBrBlr(p[j]) && !decBBl(p[j], fn + j * 4)) ++j;
+            if (j >= n || j > i + 16) continue;
+            auto const br = decBrBlr(p[j]);
+            if (!br || !br->isBlr) continue;
+            auto const params = dispatchOffset(p, j);
+            if (params <= 0 || static_cast<size_t>(params / 8) >= blocks.size()) continue;
+            auto const nested = img.extractBlrVoffs(blocks[params / 8], 64u);
+            if (nested.empty() || nested.front() == params || static_cast<size_t>(nested.front() / 8) >= blocks.size()
+                || !std::all_of(nested.begin(), nested.end(), [&](auto off) { return off == nested.front(); })) continue;
+            auto const [bytes, body, count] = img.getFuncInsns(call->target, 96u);
+            if (bytes > count * 4) continue;
+            std::set<int32_t> tails;
+            for (size_t k = 0; k < count; ++k) {
+                if (auto b = decBrBlr(body[k]); b && !b->isBlr) tails.insert(dispatchOffset(body, k));
+            }
+            if (tails.size() == 1 && sourceVoffs.count(*tails.begin())) actors.insert(call->target);
+        }
+    }
+    if (actors.size() == 1) out.actorGetDimensionBlockSourceVa = *actors.begin();
+}
+
 GameAnchors resolveGameAnchorsFromImage(
     RuntimeImage& img, std::chrono::steady_clock::time_point t0, std::atomic<bool> const* cancelled = nullptr
 ) {
@@ -2111,6 +2555,8 @@ GameAnchors resolveGameAnchorsFromImage(
     out.loadBias  = img.loadBias;
     out.textStart = img.textRange.start;
     out.textEnd   = img.textRange.end;
+    out.relroStart = img.relroRange.start;
+    out.relroEnd   = img.relroRange.end;
 
     auto addErr = [&out](std::string msg) { out.errors.push_back(std::move(msg)); };
 
@@ -2344,6 +2790,15 @@ GameAnchors resolveGameAnchorsFromImage(
     auto const hitsRtVd     = img.findRodataCstrTail("raytracing_viewdistance");
     auto const hitsDfVd     = img.findRodataCstrTail("deferred_viewdistance");
     auto const hitsBtnSlot1 = img.findRodataCstrTail("button.slot1");
+    auto const noSource     = img.findRodataCstrTail("CommandOrigin did not have a BlockSource");
+    std::vector<uintptr_t> pickVts;
+    std::set<uintptr_t> picks;
+    for (auto const& [_, name] : img.findRodataCstrSubstr("ZN16InGamePlayScreen5_pickEfE3$_0")) {
+        for (auto const& vt : img.resolvePrimaryVtable(name)) {
+            pickVts.push_back(vt.vtable);
+            if (vt.slots.size() > 6) collectDirectCalls(img, vt.slots[6], picks);
+        }
+    }
 
     constexpr std::array<char const*, 8> kMihTargetButtons = {
         "button.toggle_perspective",
@@ -2398,6 +2853,8 @@ GameAnchors resolveGameAnchorsFromImage(
     appendTargets(hitsRtVd);
     appendTargets(hitsDfVd);
     appendTargets(hitsBtnSlot1);
+    appendTargets(noSource);
+    appendTargets(pickVts);
     for (auto const& v : hitsMihButtons) appendTargets(v);
     allXrefTargets.push_back(piVt);
     if (out.vtableAnimatePacket != 0) allXrefTargets.push_back(out.vtableAnimatePacket);
@@ -2808,6 +3265,12 @@ GameAnchors resolveGameAnchorsFromImage(
                 }
             }
         }
+
+        // Optional world fields do not gate the existing ClientInstance snapshot.
+        for (auto pc : collectXrefs(pickVts)) picks.insert(img.funcBounds(pc).first);
+        resolveBlockSource(img, out, picks, collectXrefs(noSource));
+        resolveLevelTick(img, out, lvSlots);
+        resolveHitResult(img, out);
 
         // 4b) CI::getLocalPlayer via FP11LocalPlayerv lambda slot 6
         std::set<int> lpLamSlots;
@@ -6332,7 +6795,8 @@ GameAnchors resolveGameAnchorsFromImage(
                     }
                 }
 
-                if (mItemOff < 0 || mCountOff < 0 || mValidOff < 0 || mNetIdOff < 0 || getNameFn == 0) {
+                if (mNetIdOff < 0) addErr("ItemStack net ID variant not resolved");
+                if (mItemOff < 0 || mCountOff < 0 || mValidOff < 0 || getNameFn == 0) {
                     addErr("ItemStackBase / ItemStack field decode incomplete");
                 } else {
                     out.itemStackItemOff         = mItemOff;
@@ -6621,6 +7085,25 @@ GameAnchors resolveGameAnchorsFromImage(
                 && GameAnchors::isValidFieldOff(out.playerSuppliesOff)
                 && GameAnchors::isValidFieldOff(out.playerInventorySelectedOff);
 
+    bool const hasSource = out.canWorld && out.vtableBlockSource && out.isValidCodePtr(out.actorGetDimensionBlockSourceVa);
+    out.levelTick = hasSource && out.isValidCodePtr(out.blockSourceGetLevelVa)
+                 && out.isValidCodePtr(out.levelGetCurrentTickVa) && out.levelGetCurrentTickSlot >= 0
+                 && out.levelGetLevelDataVoff > 0 && GameAnchors::isValidFieldOff(out.levelDataCurrentTickOff);
+    out.dimension = hasSource && out.isValidCodePtr(out.blockSourceGetDimensionIdVa)
+                 && GameAnchors::isValidFieldOff(out.blockSourceDimensionOff);
+    if (!out.levelTick) out.notes.emplace_back("world.levelTick: incomplete Level or BlockSource anchors");
+    if (!out.dimension) out.notes.emplace_back("world.dimension: incomplete BlockSource or Dimension anchors");
+    out.hasHitResult = out.canWorld && validHitStorage(out);
+    out.hasBlockInspect = hasSource && out.blockSourceGetBlockSlot >= 0 && out.isValidCodePtr(out.blockSourceGetBlockVa)
+                       && GameAnchors::isValidFieldOff(out.blockBlockTypeOff)
+                       && GameAnchors::isValidFieldOff(out.blockTypeNameOff)
+                       && (out.isValidCodePtr(out.blockIsAirVa) || out.isValidCodePtr(out.blockTypeIsAirVa)
+                           || out.blockAirHash == kAirHash);
+    out.hasWorldTarget = out.hasHitResult;
+    out.hasDigVerify   = out.hasHitResult && out.hasBlockInspect;
+    if (!out.hasHitResult) out.notes.emplace_back("world.target: incomplete HitResultComponent anchors");
+    if (!out.hasBlockInspect) out.notes.emplace_back("world.target: incomplete ScriptBlock or BlockSource anchors");
+
     out.canSlot = out.canHookUpdate && out.isValidCodePtr(out.ciGetLocalPlayerVa)
                && GameAnchors::isValidFieldOff(out.playerSuppliesOff)
                && GameAnchors::isValidFieldOff(out.playerInventorySelectedOff);
@@ -6732,6 +7215,17 @@ GameAnchors resolveGameAnchorsFromImage(
                               && out.isrActionSrcOff[3] >= 0 && out.isrActionSrcOff[4] >= 0
                               && out.isrActionSrcOff[5] >= 0);
 
+    auto stackField = [&](int off, int size) {
+        return GameAnchors::isValidFieldOff(off) && off + size <= out.sizeofItemStack;
+    };
+    out.hasHeldItem = out.canSlot && out.vtableInventory && out.containerGetItemSlot >= 0 && out.containerGetSizeSlot >= 0
+                   && GameAnchors::isValidFieldOff(out.playerInventoryInventoryOff)
+                   && GameAnchors::isValidFieldOff(out.itemRawNameIdOff)
+                   && stackField(out.itemStackItemOff, 8) && stackField(out.itemStackValidOff, 1)
+                   && stackField(out.itemStackCountOff, 1)
+                   && (out.itemStackNetIdVariantOff < 0 || stackField(out.itemStackNetIdVariantOff, 20));
+    if (!out.hasHeldItem) out.notes.emplace_back("world.heldItem: incomplete inventory read anchors");
+
     out.canStack = out.canSend && isrCerealOk && out.isValidCodePtr(out.cnhHandleItemStackResponseVa)
                 && GameAnchors::isValidFieldOff(out.isrResponsesOff)
                 && GameAnchors::isValidFieldOff(out.playerSuppliesOff)
@@ -6804,12 +7298,66 @@ GameAnchors resolveGameAnchorsFromFile(std::string const& elfPath) {
 
 #endif
 
-nlohmann::json GameAnchors::toSummaryJson() const {
+bool GameAnchors::probeHitResult(void const* player, AndroidHitResult& hit) const noexcept {
+    if (!hasHitResult || !validHitStorage(*this)) return false;
+    auto sane = [](uintptr_t p) { return (p & 0x00ffffffffffffffULL) >= 0x10000 && !(p & 7); };
+    auto read = []<class T = uintptr_t>(uintptr_t p, size_t off, T = {}) {
+        T value;
+        std::memcpy(&value, reinterpret_cast<void const*>(p + off), sizeof(value));
+        return value;
+    };
+    auto count = [&](uintptr_t begin, uintptr_t end, size_t stride, size_t limit) -> size_t {
+        if (!sane(begin) || end <= begin || (end - begin) % stride || (end - begin) / stride > limit) return 0;
+        return (end - begin) / stride;
+    };
+    auto const lp = reinterpret_cast<uintptr_t>(player);
+    if (!sane(lp)) return false;
+    auto const reg = read(lp, actorEnttRegistryOff);
+    if (!sane(reg)) return false;
+    auto const entity = read(lp, actorEnttEntityOff, 0u);
+    auto const buckets = read(reg, enttBucketsBeginOff), nodes = read(reg, enttNodesBeginOff);
+    auto const nb = count(buckets, read(reg, enttBucketsEndOff), 8, 1u << 20);
+    auto const nn = count(nodes, read(reg, enttNodesEndOff), 32, 1u << 20);
+    if (!nn || !nb || (nb & (nb - 1))) return false;
+    auto index = read(buckets, (hitResultEnttHash & (nb - 1)) * 8);
+    uintptr_t storage = 0;
+    for (int hop = 0; hop < 64 && index < nn; ++hop) {
+        auto const node = nodes + index * 32;
+        if (read(node, 8, 0u) == hitResultEnttHash) {
+            storage = read(node, 16);
+            break;
+        }
+        index = read(node, 0);
+    }
+    if (!sane(storage)) return false;
+    auto page = [&](int off, uint32_t idx, size_t max) -> uintptr_t {
+        auto const pages = read(storage, off);
+        if (idx >= count(pages, read(storage, off + 8), 8, max)) return 0;
+        return read(pages, idx * 8);
+    };
+    auto const sparse = page(enttSparsePagesOff, (entity >> 11) & 127, 128);
+    if (!sane(sparse)) return false;
+    auto const packed = read(sparse, (entity & 2047) * 4, 0u);
+    if ((packed ^ (entity & 0xfffc0000u)) > 0x3fffeu) return false;
+    auto const dense = page(enttDensePagesOff, (packed >> 7) & 2047, 2048);
+    if (!sane(dense)) return false;
+    auto const result = read(dense, (packed & 127) * hitResultComponentSize, AndroidHitResult{});
+    if (result.mType < 0 || result.mType > 3 || (!result.mType && result.mFacing > 5)) return false;
+    hit = result;
+    return true;
+}
+
+nlohmann::json GameAnchors::toFeaturesJson() const {
     return nlohmann::json{
-        {"mcpeFound",     mcpeFound                     },
-        {"resolveMs",     resolveMs                     },
         {"canHookUpdate", canHookUpdate                 },
         {"canWorld",      canWorld                      },
+        {"levelTick",     levelTick                     },
+        {"dimension",     dimension                     },
+        {"hasHeldItem",     hasHeldItem                 },
+        {"hasHitResult",    hasHitResult                },
+        {"hasWorldTarget",  hasWorldTarget              },
+        {"hasBlockInspect", hasBlockInspect             },
+        {"hasDigVerify",    hasDigVerify                },
         {"canSlot",       canSlot                       },
         {"canLook",       canLook                       },
         {"canTimeScale",  canTimeScale                  },
@@ -6822,10 +7370,24 @@ nlohmann::json GameAnchors::toSummaryJson() const {
         {"canSend",       canSend                       },
         {"canTap",        canTap                        },
         {"canStack",      canStack                      },
+    };
+}
+
+nlohmann::json GameAnchors::toSummaryJson() const {
+    auto summary = nlohmann::json{
+        {"mcpeFound",     mcpeFound                     },
+        {"resolveMs",     resolveMs                     },
+        {"features",      toFeaturesJson()              },
         {"errorCount",    errors.size()                 },
         {"errors",        errors                        },
         {"notes",         notes                         },
     };
+    // Preserve the original flat state/anchors fields.
+    summary.update(summary.at("features"));
+    if (isValidCodePtr(levelGetCurrentTickVa)) {
+        summary["levelGetCurrentTick_rva"] = formatHexRva(levelGetCurrentTickVa, loadBias);
+    }
+    return summary;
 }
 
 nlohmann::json GameAnchors::toJson() const {
@@ -6843,23 +7405,7 @@ nlohmann::json GameAnchors::toJson() const {
         {"mcpePath",  mcpePath                                         },
         {"loadBias",  mcpeFound ? nlohmann::json(formatHexPtr(loadBias)) : nlohmann::json(nullptr)},
         {"resolveMs", resolveMs                                        },
-        {"features",
-         {
-             {"canHookUpdate", canHookUpdate},
-             {"canWorld",      canWorld     },
-             {"canSlot",       canSlot      },
-             {"canLook",       canLook      },
-             {"canTimeScale",  canTimeScale },
-             {"canJoin",       canJoin      },
-             {"canSettings",   canSettings  },
-             {"canInput",      canInput     },
-             {"canAction",     canAction    },
-             {"canButton",     canButton    },
-             {"canJsonUi",     canJsonUi    },
-             {"canSend",       canSend      },
-             {"canTap",        canTap       },
-             {"canStack",      canStack     },
-         }                                                             },
+        {"features",  toFeaturesJson()                                 },
         {"vtables",
          {
              {"ClientInstance",               rva(vtableClientInstance)         },
@@ -6869,6 +7415,8 @@ nlohmann::json GameAnchors::toJson() const {
              {"Minecraft",                    rva(vtableMinecraft)              },
              {"MinecraftGame",                rva(vtableMinecraftGame)          },
              {"Level",                        rva(vtableLevel)                  },
+             {"BlockSource",                  rva(vtableBlockSource)            },
+             {"HitResultContainer::LocalPlayerContainer", rva(vtableHitResultLocalPlayer)},
              {"SceneStack",                   rva(vtableSceneStack)             },
              {"PlayerInventory",              rva(vtablePlayerInventory)        },
              {"Options",                      rva(vtableOptions)                },
@@ -6957,6 +7505,23 @@ nlohmann::json GameAnchors::toJson() const {
              {"ciUpdate_rva",                rva(ciUpdateVa)                 },
              {"getLocalPlayer_slot",         ciGetLocalPlayerSlot            },
              {"getLocalPlayer_rva",          rva(ciGetLocalPlayerVa)         },
+             {"actorGetDimensionBlockSource_rva", rva(actorGetDimensionBlockSourceVa)},
+             {"blockSourceGetLevel_rva",      rva(blockSourceGetLevelVa)      },
+             {"blockSourceGetBlock_slot",     blockSourceGetBlockSlot          },
+             {"blockSourceGetBlock_rva",      rva(blockSourceGetBlockVa)       },
+             {"blockBlockType_off",           off(blockBlockTypeOff)           },
+             {"blockTypeName_off",            off(blockTypeNameOff)            },
+             {"blockIsAir_rva",               rva(blockIsAirVa)                },
+             {"blockTypeIsAir_rva",           rva(blockTypeIsAirVa)            },
+             {"blockAirHash",                 formatHexPtr(blockAirHash)       },
+             {"hitResultEnttHash",            formatHexPtr(hitResultEnttHash)  },
+             {"hitResultComponentSize",       off(hitResultComponentSize)      },
+             {"blockSourceGetDimensionId_rva", rva(blockSourceGetDimensionIdVa)},
+             {"blockSourceDimension_off",     off(blockSourceDimensionOff)    },
+             {"levelGetCurrentTick_slot",     levelGetCurrentTickSlot         },
+             {"levelGetCurrentTick_rva",      rva(levelGetCurrentTickVa)      },
+             {"levelGetLevelData_voff",       off(levelGetLevelDataVoff)      },
+             {"levelDataCurrentTick_off",     off(levelDataCurrentTickOff)    },
              {"sceneStackTopScreen_slot",    sceneStackGetTopScreenSlot      },
              {"getTopScreenName_slot",       ciGetTopScreenNameSlot          },
              {"getTopScreenName_rva",        rva(ciGetTopScreenNameVa)       },

@@ -21,11 +21,17 @@
 // Both apply only while the mouse is grabbed and no screen is showing, so a menu or chat opened on
 // the client is never walked through.
 //
+// With "until" ({distance}, {position:{x, z, within}} or {ticks}) the request itself waits: the
+// override lives until the player has moved that far, is that close to the point, or that many
+// client ticks passed (or timeoutMs), then it ends and the reply says where the player got. A
+// caller (an agent) says where to stop instead of refreshing the override every 100 ms.
+//
 // If either hook does not install, "input" falls back to the virtual keys of the default keymap
 // (W/A/S/D, SPACE, LSHIFT, LCTRL) and reports via:'keys'; a timer thread lets them go at the deadline.
 // Everything here is off unless config.json has "gameHooks": true.
 #include "BeDD.h"
 #include "VersionCompat.h"
+#include "WsServer.h"
 
 #include <algorithm>
 #include <array>
@@ -49,6 +55,8 @@
 
 namespace bedd {
 
+std::chrono::steady_clock::time_point stepDeadline();
+
 namespace {
 
 using json  = nlohmann::json;
@@ -65,10 +73,12 @@ struct Override {
     uint64_t          untilTick = 0;
     bool              active = false;
     uint64_t          owner  = 0; // the client that set it (currentClient(); 0 = none)
+    uint64_t          gen    = 0; // which request set it (an "until" request waits on its own)
 };
 
 std::mutex gMutex;
 Override   gOverride; // guarded by gMutex
+uint64_t   gGen = 0;  // guarded by gMutex
 
 bool                  gInstalled = false;
 std::atomic<bool>     gRawHooked{false}, gStateHooked{false};
@@ -297,6 +307,120 @@ json badArgs(std::string const& what) {
     };
 }
 
+struct Until {
+    bool     any = false;
+    double   distance = -1;                  // horizontal blocks from where it started
+    bool     hasPoint = false;
+    double   px = 0, pz = 0, within = 0.5;   // that close (horizontally) to the point
+    int64_t  ticks = -1;                     // client ticks
+    int64_t  timeoutMs = 10000;
+};
+
+json parseUntil(json const& j, Until& u) {
+    json const& v = j["until"];
+    if (!v.is_object() || v.empty()) return badArgs("until must be {distance}, {position:{x, z, within}} or {ticks}");
+    for (auto const& item : v.items())
+        if (item.key() != "distance" && item.key() != "position" && item.key() != "ticks")
+            return badArgs("unknown until condition '" + item.key() + "' (distance, position, ticks)");
+    if (v.contains("distance")) {
+        if (!v["distance"].is_number() || v["distance"].get<double>() <= 0) return badArgs("until.distance must be > 0 (blocks)");
+        u.distance = v["distance"].get<double>();
+    }
+    if (v.contains("position")) {
+        json const& p = v["position"];
+        if (!p.is_object() || !p.contains("x") || !p.contains("z") || !p["x"].is_number() || !p["z"].is_number())
+            return badArgs("until.position must be {x, z, within?}");
+        u.hasPoint = true;
+        u.px       = p["x"].get<double>();
+        u.pz       = p["z"].get<double>();
+        if (p.contains("within")) {
+            if (!p["within"].is_number() || p["within"].get<double>() <= 0) return badArgs("until.position.within must be > 0");
+            u.within = p["within"].get<double>();
+        }
+    }
+    if (v.contains("ticks")) {
+        if (!v["ticks"].is_number_integer() || v["ticks"].get<int64_t>() < 1) return badArgs("until.ticks must be >= 1");
+        u.ticks = v["ticks"].get<int64_t>();
+    }
+    if (j.contains("ttlMs") || j.contains("ttlTicks")) return badArgs("until replaces ttlMs and ttlTicks: give timeoutMs for the longest wait");
+    if (j.contains("timeoutMs")) {
+        if (!j["timeoutMs"].is_number_integer() || j["timeoutMs"].get<int64_t>() < 1) return badArgs("timeoutMs must be >= 1");
+        u.timeoutMs = std::min<int64_t>(j["timeoutMs"].get<int64_t>(), kMaxTtlMs);
+    }
+    u.any = true;
+    return nullptr;
+}
+
+bool ownsOverride(Override const& o) {
+    return gOverride.owner == o.owner && gOverride.gen == o.gen;
+}
+
+void releaseOverride(Override const* expected) {
+    // Take these in the same order as a key refresh. No replacement can install its keys
+    // between the ownership check and the key-up messages.
+    std::lock_guard keys(gKeyMutex);
+    {
+        std::lock_guard lock(gMutex);
+        if (expected && !ownsOverride(*expected)) return;
+        gOverride = {};
+    }
+    applyKeysLocked(nullptr);
+}
+
+json waitUntil(Until const& u, Override const& o, WorldPose const& start, uint64_t startTick, json r) {
+    auto const      connection = currentConnection();
+    std::string     outcome;
+    WorldPose       at = start;
+    for (;;) {
+        std::this_thread::sleep_until(std::min(o.deadline, Clock::now() + std::chrono::milliseconds(10)));
+        at = worldPose();
+        {
+            std::lock_guard lock(gMutex);
+            if (!ownsOverride(o)) {
+                outcome = gOverride.gen ? "replaced" : "released";
+                break;
+            }
+        }
+        if (!at.inLevel) {
+            outcome = "left";
+            break;
+        }
+        // live() may have retired this same generation at its deadline already.
+        if (Clock::now() >= o.deadline) {
+            outcome = "timeout";
+            break;
+        }
+        if (connection && connection->closed()) {
+            outcome = "cancelled";
+            break;
+        }
+        double moved   = std::hypot(at.x - start.x, at.z - start.z);
+        bool   reached = (u.distance > 0 && moved >= u.distance) || (u.hasPoint && std::hypot(at.x - u.px, at.z - u.pz) <= u.within)
+                    || (u.ticks > 0 && clientTicks() - startTick >= static_cast<uint64_t>(u.ticks));
+        if (reached) {
+            outcome = "reached";
+            break;
+        }
+    }
+    r["reached"]  = outcome == "reached";
+    r["moved"]    = std::round(std::hypot(at.x - start.x, at.z - start.z) * 100) / 100;
+    r["ticks"]    = clientTicks() - startTick;
+    r["position"] = {{"x", at.x}, {"y", at.y}, {"z", at.z}};
+    if (outcome == "reached") return r;
+    r["ok"] = false;
+    if (outcome == "timeout") {
+        r["code"]  = "timeout";
+        r["error"] = "input until: not there within timeoutMs";
+    } else if (outcome == "left") {
+        r["code"]  = "not_in_level";
+        r["error"] = "input until: the client left the world";
+    } else {
+        r["code"]  = "busy";
+        r["error"] = "input until: the move was " + outcome + " before it got there";
+    }
+    return r;
+}
+
 } // namespace
 
 void installMoveInputHooks() {
@@ -344,16 +468,7 @@ void uninstallMoveInputHooks() {
 #endif
 }
 
-void clearMoveInput() {
-    {
-        std::lock_guard lock(gMutex);
-        gOverride.active = false;
-    }
-    if (gInstalled && !viaHooks()) {
-        std::lock_guard lock(gKeyMutex);
-        applyKeysLocked(nullptr);
-    }
-}
+void clearMoveInput() { releaseOverride(nullptr); }
 
 json moveInputOp(json const& j) {
     if (!options().gameHooks || !gInstalled) return disabled();
@@ -362,7 +477,21 @@ json moveInputOp(json const& j) {
         {"via", viaHooks() ? "hooks" : "keys"},
     };
     bool action = j.contains("move") || j.contains("jump") || j.contains("sneak") || j.contains("sprint") || j.contains("ttlMs")
-        || j.contains("ttlTicks");
+        || j.contains("ttlTicks") || j.contains("until");
+    Until until;
+    WorldPose start;
+    uint64_t startTick = 0;
+    if (j.contains("until")) {
+        if (json e = parseUntil(j, until); !e.is_null()) return e;
+        start = worldPose();
+        startTick = clientTicks();
+        if (!start.inLevel)
+            return {
+                {"ok",    false                                },
+                {"code",  "not_in_level"                       },
+                {"error", "input until: not in a world"}
+            };
+    }
     if (!action) {
         auto o      = live();
         r["active"] = o.has_value();
@@ -386,7 +515,10 @@ json moveInputOp(json const& j) {
         o.jump   = j.value("jump", false);
         o.sneak  = j.value("sneak", false);
         o.sprint = j.value("sprint", false);
-        if (j.contains("ttlTicks")) {
+        if (until.any) {
+            o.active   = true;
+            o.deadline = std::min(stepDeadline(), Clock::now() + std::chrono::milliseconds(until.timeoutMs));
+        } else if (j.contains("ttlTicks")) {
             if (j.contains("ttlMs")) return badArgs("ttlMs and ttlTicks are exclusive");
             auto ticks = j.at("ttlTicks").get<int64_t>();
             if (ticks < 0) return badArgs("ttlTicks must be >= 0");
@@ -411,20 +543,30 @@ json moveInputOp(json const& j) {
     } catch (json::exception const& e) {
         return badArgs(e.what());
     }
-    if (viaHooks()) {
-        std::lock_guard lock(gMutex);
-        gOverride = o;
-    } else {
+    struct Cleanup {
+        Override const& request;
+        bool wait;
+        ~Cleanup() {
+            if (wait && request.gen) releaseOverride(&request);
+        }
+    } cleanup{o, until.any};
+    {
         std::lock_guard keys(gKeyMutex);
         {
             std::lock_guard lock(gMutex);
+            if (until.any && Clock::now() >= o.deadline)
+                return {{"ok", false}, {"code", "timeout"}, {"error", "input until: timed out before moving"}};
+            o.gen = ++gGen;
             gOverride = o;
         }
-        auto n = normalized(o);
-        applyKeysLocked(o.active ? &n : nullptr);
+        if (!viaHooks()) {
+            auto n = normalized(o);
+            applyKeysLocked(o.active ? &n : nullptr);
+        }
     }
     r["tick"] = gTicks.load();
-    return r;
+    if (!until.any) return r;
+    return waitUntil(until, o, start, startTick, std::move(r));
 }
 
 } // namespace bedd

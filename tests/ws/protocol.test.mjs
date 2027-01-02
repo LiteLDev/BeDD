@@ -198,7 +198,7 @@ describe('BeDD WebSocket protocol', { skip }, () => {
       assert.equal(r.pid, ep.pid);
       if (isClient) {
         assert.equal(r.defaultMode, 'bedboo');
-        assert.deepEqual(r.modes.bedboo, ['world', 'look', 'input', 'slot', 'action', 'button', 'settings', 'send', 'stack', 'timescale', 'join', 'tap']);
+        assert.deepEqual(r.modes.bedboo, ['world', 'look', 'input', 'slot', 'action', 'button', 'settings', 'send', 'stack', 'timescale', 'join', 'tap', 'dig']);
         assert.deepEqual(r.modes.input, ['key', 'text', 'mouse', 'raw', 'release', 'flush', 'focus', 'window', 'screenshot']);
         assert.deepEqual(r.modes.ui, ['ui', 'oreui']);
         assert.ok('hwnd' in r);
@@ -390,6 +390,162 @@ describe('BeDD WebSocket protocol', { skip }, () => {
       assert.ok(nodes.length <= Object.keys(all.nodes).length);
       assert.ok(nodes.some((n) => n.text === named.text));
       for (const n of nodes) if (n.parent) assert.ok(found.nodes[n.parent], `parent ${n.parent} of ${n.ref} kept`);
+    } finally {
+      await c.close();
+    }
+  });
+  it('ui: revisions and since answer only what changed', { skip: !isClient }, async () => {
+    const c = await Client.open();
+    try {
+      const first = await c.request({ op: 'ui' });
+      assert.equal(first.ok, true, JSON.stringify(first));
+      assert.match(first.revision, /^r\d+$/);
+      const same = await c.request({ op: 'ui', since: first.revision });
+      assert.equal(same.ok, true, JSON.stringify(same));
+      assert.equal(same.full, false);
+      assert.match(same.revision, /^r\d+$/);
+      assert.notEqual(same.revision, first.revision);
+      if (same.changed) assert.match(same.diff, /^[+~-] /m);
+      else assert.equal(same.diff, undefined);
+      const latest = await c.request({ op: 'ui', since: 'latest' });
+      assert.equal(latest.full, false, JSON.stringify(latest));
+      const gone = await c.request({ op: 'ui', since: 'r0' });
+      assert.equal(gone.full, true);
+      assert.equal(typeof gone.view, 'string');
+      const bad = await c.request({ op: 'ui', since: 12 });
+      assert.equal(bad.code, 'bad_args');
+    } finally {
+      await c.close();
+    }
+  });
+  it('ping lists features; world takes fields', { skip: !isClient }, async () => {
+    const c = await Client.open();
+    try {
+      const p = await c.request({ op: 'ping' });
+      for (const f of ['steps', 'wait', 'uiSince', 'uiFind', 'worldFields', 'worldTarget', 'inputUntil', 'dig']) assert.ok(p.features.includes(f), f);
+      const w = await c.request({ op: 'world', fields: ['inLevel', 'topScreen', 'player.eye'] });
+      if (w.code === 'disabled') return;
+      assert.equal(w.ok, true, JSON.stringify(w));
+      // player is null outside a world, else only its eye.
+      assert.deepEqual(Object.keys(w).filter((k) => k !== 'id').sort(), ['inLevel', 'ok', 'player', 'topScreen']);
+      if (w.player) assert.deepEqual(Object.keys(w.player), ['eye']);
+      const bad = await c.request({ op: 'world', fields: ['nope'] });
+      assert.equal(bad.code, 'bad_args');
+    } finally {
+      await c.close();
+    }
+  });
+  it('steps: checks every step first, runs in order, stops at a failure, observes', { skip: !isClient }, async () => {
+    const c = await Client.open();
+    try {
+      const nothing = await c.request({ op: 'steps', steps: [{ op: 'flush' }, { op: 'world' }] });
+      assert.equal(nothing.ok, false);
+      assert.equal(nothing.code, 'bad_args');
+      assert.equal(nothing.failedStep, 1);
+      assert.equal(nothing.executed, 0);
+      const nested = await c.request({ op: 'steps', steps: [{ op: 'steps', steps: [{ op: 'flush' }] }] });
+      assert.equal(nested.code, 'bad_args');
+      const two = await c.request({ op: 'steps', steps: [{ op: 'flush' }, { op: 'wait', until: { ms: 30 } }], observe: { ui: {} } });
+      assert.equal(two.ok, true, JSON.stringify(two));
+      assert.equal(two.executed, 2);
+      assert.equal(two.results.length, 2);
+      assert.ok(two.results[1].waitedMs >= 30);
+      assert.equal(typeof two.observation.ui, 'object');
+      const stop = await c.request({
+        op: 'steps',
+        steps: [{ op: 'ui', action: 'click', find: 'no control is called this 9f1c' }, { op: 'flush' }],
+      });
+      assert.equal(stop.ok, false);
+      assert.equal(stop.code, 'not_found');
+      assert.equal(stop.failedStep, 0);
+      assert.equal(stop.executed, 1);
+    } finally {
+      await c.close();
+    }
+  });
+  it('wait: holds until the conditions hold, or times out with what it saw', { skip: !isClient }, async () => {
+    const c = await Client.open();
+    try {
+      const t0 = Date.now();
+      const slept = await c.request({ op: 'wait', until: { ms: 100 } });
+      assert.equal(slept.ok, true, JSON.stringify(slept));
+      assert.ok(Date.now() - t0 >= 90);
+      const never = await c.request({ op: 'wait', until: { ui: { find: 'no control is called this 9f1c' } }, timeoutMs: 300 });
+      assert.equal(never.ok, false);
+      assert.equal(never.code, 'timeout');
+      assert.equal(typeof never.last, 'object');
+      const absent = await c.request({ op: 'wait', until: { ui: { find: 'no control is called this 9f1c', present: false } }, timeoutMs: 3000 });
+      assert.equal(absent.ok, true, JSON.stringify(absent));
+      const unknown = await c.request({ op: 'wait', until: { soon: true } });
+      assert.equal(unknown.code, 'bad_args');
+    } finally {
+      await c.close();
+    }
+  });
+  it('ui: zero observation leaves a targeted mouse move unverified', { skip: !isClient }, async (t) => {
+    const c = await Client.open();
+    try {
+      const tree = await c.request({ op: 'ui', format: 'json' });
+      assert.equal(tree.ok, true, JSON.stringify(tree));
+      const target = Object.values(tree.nodes).find(({ source, state, bounds: b }) =>
+        source.kind !== 'oreui' && state.visible && b.w > 0 && b.h > 0 &&
+        b.x + b.w / 2 >= 1 && b.x + b.w / 2 < tree.client.w - 1 &&
+        b.y + b.h / 2 >= 1 && b.y + b.h / 2 < tree.client.h - 1);
+      if (!target) return t.skip('no visible control in the window');
+      const r = await c.request({ op: 'mouse', action: 'move', ref: target.ref, observeMs: 0 });
+      assert.equal(r.ok, true, JSON.stringify(r));
+      assert.equal(r.ref, target.ref);
+      assert.equal(r.outcome, 'unverified');
+      assert.equal(r.changed, false);
+      assert.equal(r.target, null);
+      for (const field of ['screen', 'revision', 'view', 'diff']) assert.equal(r[field], undefined);
+    } finally {
+      await c.close();
+    }
+  });
+  it('world: the player carries what it holds and what the crosshair is on', { skip: !isClient }, async () => {
+    const c = await Client.open();
+    try {
+      const w = await c.request({ op: 'world' });
+      if (w.code === 'disabled' || !w.player) return;
+      assert.ok('heldItem' in w.player && 'target' in w.player, JSON.stringify(w.player));
+      if (w.player.heldItem) assert.equal(typeof w.player.heldItem.name, 'string');
+      if (w.player.target) assert.ok(['block', 'entity'].includes(w.player.target.type));
+    } finally {
+      await c.close();
+    }
+  });
+  it('input until and dig: checked arguments, and a short walk that stops by itself', { skip: !isClient }, async () => {
+    const c = await Client.open();
+    try {
+      const both = await c.request({ op: 'input', move: { z: 1 }, until: { ticks: 2 }, ttlMs: 100 });
+      assert.ok(['bad_args', 'disabled'].includes(both.code), JSON.stringify(both));
+      const badUntil = await c.request({ op: 'input', move: { z: 1 }, until: { soon: 1 } });
+      assert.ok(['bad_args', 'disabled'].includes(badUntil.code), JSON.stringify(badUntil));
+      const badBlock = await c.request({ op: 'dig', block: { x: 1.5, y: 2, z: 3 } });
+      assert.ok(['bad_args', 'disabled'].includes(badBlock.code), JSON.stringify(badBlock));
+      const w = await c.request({ op: 'world' });
+      if (!w.player || w.showingMenu || !w.mouseGrabbed) return; // a walk needs the world in front
+      const walk = await c.request({ op: 'input', until: { ticks: 4 }, timeoutMs: 3000 });
+      assert.equal(walk.ok, true, JSON.stringify(walk));
+      assert.equal(walk.reached, true);
+      assert.ok(walk.ticks >= 4);
+      const after = await c.request({ op: 'input' });
+      assert.equal(after.active, false);
+    } finally {
+      await c.close();
+    }
+  });
+  it('ui: an action by find names its target, or refuses', { skip: !isClient }, async () => {
+    const c = await Client.open();
+    try {
+      const none = await c.request({ op: 'ui', action: 'click', find: 'no control is called this 9f1c' });
+      assert.equal(none.ok, false);
+      assert.equal(none.code, 'not_found');
+      const empty = await c.request({ op: 'ui', action: 'scroll', find: '' });
+      assert.equal(empty.code, 'bad_args');
+      const neither = await c.request({ op: 'ui', action: 'click' });
+      assert.equal(neither.code, 'bad_request');
     } finally {
       await c.close();
     }

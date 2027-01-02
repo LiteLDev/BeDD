@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -10,12 +11,32 @@
 
 namespace bedd::android {
 
+// Android HitResultComponent stores a pair of HitResults. Snapshot only the first;
+// WeakEntityRef is borrowed and must never be destroyed or dereferenced as an Actor*.
+struct AndroidHitResult {
+    float   mStartPos[3];        // +0x00
+    float   mRayDir[3];          // +0x0c
+    int32_t mType;               // +0x18 0=TILE, 1=ENTITY, 2=ENTITY_OUT_OF_RANGE, 3=NO_HIT
+    uint8_t mFacing;             // +0x1c
+    int32_t mBlock[3];           // +0x20 BlockPos
+    float   mPos[3];             // +0x2c Vec3
+    uint8_t mWeakEntityRef[48];  // +0x38 WeakEntityRef, fields at +0x38/+0x40/+0x48
+    uint8_t mIsHitLiquid;        // +0x68
+    uint8_t mLiquidFacing;       // +0x69
+    int32_t mLiquid[3];          // +0x6c
+    float   mLiquidPos[3];       // +0x78
+    uint8_t mIndirectHit;        // +0x84
+};
+static_assert(sizeof(AndroidHitResult) == 0x88 && offsetof(AndroidHitResult, mIndirectHit) == 0x84);
+
 struct GameAnchors {
     bool        mcpeFound = false;
     std::string mcpePath;
     uintptr_t   loadBias  = 0;
     uintptr_t   textStart = 0;
     uintptr_t   textEnd   = 0;
+    uintptr_t   relroStart = 0;
+    uintptr_t   relroEnd   = 0;
     double      resolveMs = 0.0;
 
     // RTTI primary vtable address points (offset_to_top == 0)
@@ -26,6 +47,8 @@ struct GameAnchors {
     uintptr_t vtableMinecraft               = 0;
     uintptr_t vtableMinecraftGame           = 0;
     uintptr_t vtableLevel                   = 0;
+    uintptr_t vtableBlockSource             = 0;
+    uintptr_t vtableHitResultLocalPlayer    = 0;
     uintptr_t vtableSceneStack              = 0;
     uintptr_t vtablePlayerInventory         = 0;
     uintptr_t vtableOptions                 = 0;
@@ -80,6 +103,13 @@ struct GameAnchors {
     // Feature availability flags (validated against R-X segment & field offset bounds)
     bool canHookUpdate = false;
     bool canWorld      = false;
+    bool levelTick     = false;
+    bool dimension     = false;
+    bool hasHeldItem     = false;
+    bool hasHitResult    = false;
+    bool hasWorldTarget  = false;
+    bool hasBlockInspect = false;
+    bool hasDigVerify    = false;
     bool canSlot       = false;
     bool canLook       = false;
     bool canTimeScale  = false;
@@ -128,6 +158,23 @@ struct GameAnchors {
     uintptr_t ciUpdateVa                 = 0;
     int       ciGetLocalPlayerSlot       = -1;
     uintptr_t ciGetLocalPlayerVa         = 0;
+    uintptr_t actorGetDimensionBlockSourceVa = 0;
+    uintptr_t blockSourceGetLevelVa          = 0;
+    uintptr_t blockSourceGetDimensionIdVa    = 0;
+    int32_t   blockSourceDimensionOff        = -1;
+    int       blockSourceGetBlockSlot        = -1;
+    uintptr_t blockSourceGetBlockVa          = 0;
+    int32_t   blockBlockTypeOff              = -1;
+    int32_t   blockTypeNameOff               = -1; // HashedString: hash at +0, libc++ mStr at +8
+    uintptr_t blockIsAirVa                   = 0;  // bool(Block const*)
+    uintptr_t blockTypeIsAirVa               = 0;  // bool(BlockType const*)
+    uint64_t  blockAirHash                   = 0;  // inline comparison only
+    uint32_t  hitResultEnttHash              = 0;
+    int32_t   hitResultComponentSize         = -1;
+    int       levelGetCurrentTickSlot        = -1;
+    uintptr_t levelGetCurrentTickVa          = 0;
+    int32_t   levelGetLevelDataVoff          = -1;
+    int32_t   levelDataCurrentTickOff        = -1;
     int       sceneStackGetTopScreenSlot = -1;
     int       ciGetTopScreenNameSlot     = -1;
     uintptr_t ciGetTopScreenNameVa       = 0;
@@ -387,6 +434,9 @@ struct GameAnchors {
         return off >= 0 && off <= 0x2000;
     }
 
+    // Call on the game thread, while the LocalPlayer is alive.
+    [[nodiscard]] bool probeHitResult(void const* player, AndroidHitResult& hit) const noexcept;
+    [[nodiscard]] nlohmann::json toFeaturesJson() const;
     [[nodiscard]] nlohmann::json toJson() const;
     [[nodiscard]] nlohmann::json toSummaryJson() const;
 };

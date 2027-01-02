@@ -88,7 +88,7 @@ larger, and pixel coordinates can change when the layout shifts.
    ```
 
    Without bedboo, send its ops yourself: `world`, `look`, `input`, `slot`, `action`, `button`, `settings`, `send`, `stack`,
-   `timescale`, `join`, `tap`. A request `{id, op, ...}` gets `{id, ok:true, ...}` or `{id, ok:false, error, code}`
+   `timescale`, `join`, `tap`, `dig`. A request `{id, op, ...}` gets `{id, ok:true, ...}` or `{id, ok:false, error, code}`
    once the game has handled it (Node 22+):
 
    ```js
@@ -99,8 +99,8 @@ larger, and pixel coordinates can change when the layout shifts.
    console.log(await call('ping'), await call('world')); // modes on offer; screen and player
    ```
 
-2. **`ui`** for menus and screens bedboo does not cover: `await call('ui')` answers `{ok, view, screen, truncated}`,
-   one line per control, `[ref]` on what takes an action:
+2. **`ui`** for menus and screens bedboo does not cover. On Windows, `await call('ui')` returns
+   `{ok, view, screen, truncated, revision}`, one line per control, `[ref]` on what takes an action:
 
    ```
    screen start_screen
@@ -110,12 +110,124 @@ larger, and pixel coordinates can change when the layout shifts.
    under: toast_screen, debug_screen, cubemap_background_screen
    ```
 
-   `await call('ui', { action: 'click', ref: 'e1' })` clicks Play (also `setText`, `scroll`).
+   `await call('ui', { action: 'click', ref: 'e1' })` clicks Play. Windows also supports `setText` and `scroll`;
+   Android supports `tap` and `scroll`. On both platforms, `ui` actions and `mouse` also
+   accept `{ find: 'Play', role: 'button' }` in place of `ref`. `role` is optional. Matching ignores case and tries
+   exact matches before substrings. No match gives `not_found`; `ambiguous` lists `candidates` as Windows lines
+   or Android objects with `ref`, `role` and `text`.
+
+   `await call('ui', { since: 'latest' })` compares with this connection's last revision. You can also pass an
+   earlier `revision`. A missing or expired revision returns `full: true` with the current view.
+
+   - **Windows** keeps 16 text revisions (`'r12'`, etc.) across connections. `changed` reports whether the view
+     changed; `diff` lists changed lines (`+`, `-`, `~`). If the front screen can be read in time, actions return its revision and a diff
+     for changes on the same screen, or `view` when the screen changes.
+   - **Android** reads return ordered `nodes` and an increasing integer `revision`. Each connection has its own
+     refs and keeps 16 revisions. With `since`, `changed` and a `diff` array replace `nodes`; each change has
+     `op` (`add`, `remove` or `update`), `ref` and optionally `node`. For `add` and `update`, `index` is the
+     zero-based position in the resulting `nodes` array. Comparing across sources or named scenes, or requesting `full: true`,
+     returns `full: true` with `nodes`. Verified actions return the unfiltered post-action revision and a `diff`
+     on the same screen, or `full: true` with `nodes` for `outcome: 'closed'`.
+
+   For Windows actions and Android reads or actions with over 40 changes, `diff` contains the first 40. The same
+   reply includes `truncated: true`, `full: true` and the complete, uncapped `view` or `nodes`. Use that full result.
+
+   `observeMs` limits verification after input (default 150 ms, range 0–5000). Each read fits within the remaining
+   time. Verification stops at the deadline or on change; Windows may take one settling read, and Android keeps
+   the same source. Check `outcome`: `changed`, `unchanged`, `closed` or `unverified` (zero budget or unreadable UI).
 3. **Simulated input**, last resort: `key`, `text`, `mouse`, `raw`, `release`, `flush`, `focus`, `window`,
    `screenshot`.
 
+Send the actions you already know in one request, and let the game tell you when it is ready instead of polling:
+`await call('steps', { steps: [{ op: 'ui', action: 'click', find: 'Play' }, { op: 'wait', until: { screen: '/play/all' } }], observe: { ui: {} } })`.
+
+`steps` checks up to 64 steps before starting and stops on the first failure. Delays, actions, waits and
+the final `observe` share 60 seconds. On Windows, the input lock covers the whole batch, including `look`
+and `input`; reads and standalone waits can still run. A `wait` succeeds only if all conditions hold before
+its deadline (`timeoutMs`: default 5000, maximum 60000). On timeout, `last` shows the most recent readings.
+
+```js
+await call('steps', {
+  steps: [{ op: 'wait', until: { inLevel: true, ticks: 2 }, timeoutMs: 10000 }],
+  observe: { world: { fields: ['topScreen', 'tick', 'player.eye.x', 'player.rot'] } }
+});
+```
+
+`world.fields` and `observe.world.fields` keep the requested nesting. A missing player stays `null`;
+unknown fields return `bad_args`. `until.tick` is an absolute threshold and `until.ticks` is relative;
+choose one. Windows uses client ticks. Android hybrid uses `levelTick` when present, otherwise native
+update count `ticks`. A relative wait starts at the first sample and resets its baseline if the source changes.
+The proxy keeps native fields, including `dimension` when available, and maps `screen` to `topScreen`,
+`inGame && localPlayer` to `inLevel`, and `pos`, `rot` and `slot` to `player.eye`, `player.rot` and `player.slot`.
+
+Check `ping.features` for `steps`, `wait`, `uiSince`, `uiFind` and `worldFields`. The Android proxy adds
+enabled native flags and keeps the original boolean map in `nativeFeatures`. ADB-only targets support
+`ui` and `ms` waits. `screen` needs a name or URL, which ADB-only dumps can omit. `world`, `inLevel`
+and tick conditions require hybrid mode.
+
+### Inspect, move and dig
+
+Check `ping.features` for `worldTarget`, `inputUntil` and `dig`. Windows clients expose all three
+(`gameHooks` required). Android hybrid lists each enabled native capability separately; `hasHeldItem`
+covers the selected stack. With an older module, the proxy rejects unadvertised `input.until` and `dig`
+with `unsupported`, including in `steps`.
+
+```js
+await call('world', { fields: ['player.heldItem', 'player.target'] });
+await call('input', { move: { z: 1 }, until: { distance: 3, ticks: 60 }, timeoutMs: 5000 });
+await call('dig', { block: { x: 10, y: 64, z: -3 } });
+```
+
+- `player.heldItem` is `{name, count}` or `null`. `player.target` is a block (`type`, `x`, `y`, `z`,
+  `face`), an entity (`type: "entity"`) or `null`. Windows can include `runtimeId` and `entityType`;
+  Android's `entityId` is local. The proxy keeps the raw `target` and maps `type: "none"` to `null`
+  under `player`. The same fields work in `steps.observe.world.fields`.
+- `input.until` stops at the first match: horizontal `distance`, `position: {x, z, within}` (radius
+  defaults to 0.5), or elapsed `ticks`. Omit `ttlMs` and `ttlTicks`. Success returns `reached: true`,
+  `moved`, `ticks` and `position`.
+- `dig` aims at the requested block or uses the current target. It verifies the hit before pressing
+  attack (`refused` on mismatch). Only a change to the original block gives `broken: true`, `block`
+  and `ticks`. Moving off an unchanged block gives `refused`.
+
+Both actions share the remaining `steps` budget and take `timeoutMs` (default 10000, maximum 60000).
+Expiry returns `timeout`, release or replacement returns `busy`, and leaving the world returns
+`not_in_level`. Closing the caller's socket cancels its pending action without releasing a replacement.
+Loss of the Android upstream connection returns `upstream_unavailable`.
+
 Protocol: [`spec/bedd.asyncapi.yaml`](spec/bedd.asyncapi.yaml) (AsyncAPI 3.0) and the
 [WebSocket reference](https://levimc.org/BeDD/reference/websocket).
+
+## Agents (MCP)
+
+`BeDD.exe agent mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server on stdio for AI agents
+(Claude Code, Cursor, Codex, ...). Register it as a command, e.g. `claude mcp add bedd -- BeDD.exe agent mcp`, or in an
+`mcp.json`: `{"mcpServers": {"bedd": {"command": "BeDD.exe", "args": ["agent", "mcp"]}}}`. It drives the running
+games with four tools:
+
+| Tool | Does |
+|---|---|
+| `game` | lists the running games, selects one (pid, instance or label); the only running game is selected by itself |
+| `observe` | a world line and the UI of the screen in front: the whole view once, then only what changed; a screenshot (an image) on request |
+| `act` | several steps in one call (`click`, `type`, `key`, `move` with `distance`, `look`, `slot`, `dig`, `command`, `wait`, ...), stopping at the first that fails, then what changed |
+| `wait` | until a screen, a text shows or is gone, a world, some ticks: one reply instead of observing in a loop |
+
+`--pid`, `--instance` or `--label` pick the game up front. If it disconnects, select again with `game.select`
+(numeric PID or string). A session never silently switches games.
+
+Send one JSON-RPC object per line. Call `initialize` with `protocolVersion`, `capabilities` and `clientInfo`
+(`name`, `version`), check the negotiated version, then send `notifications/initialized`. Supported versions:
+`2025-11-25`, `2025-06-18` and `2024-11-05`. The two newer versions add titles, annotations and `structuredContent`.
+`2025-03-26` and JSON-RPC batches are unsupported. `tools/list` gives the accepted schemas. Omit `arguments`
+only for `game` or `observe`; otherwise pass an object. `wait` needs a condition (`text` and `gone` are exclusive).
+
+- `observe` supports `fields` with `worldFields`, `role`, `maxNodes`, and compact screenshots. Check `ui.revision`
+  and `ui.truncated`; retry with `full:true` or narrow by `find` or `ref`. Android `ref` selects one exact node.
+  Android reports native `pos`; `heldItem` needs `hasHeldItem` and `target` needs `worldTarget` (Windows: `worldTarget` for both).
+- `act` checks all steps first. Use a ref (`e1`, `json-1`, `ore-2`, `n3`) or a name (`uiFind` on Android).
+  Android `type.into` clicks, types at the cursor and optionally presses Enter. `move.to.within` is a positive
+  radius (default 0.5). `move` requires `inputUntil` and accepts `timeoutMs` 1–60000; `dig` requires `dig`
+  and accepts 100–60000. Older games use sequential steps and polling under one 60-second budget.
+  If observation fails, `isError` can be true even with `actionOk:true`. Check `executed` and `completed` before retrying.
 
 ## Commands
 

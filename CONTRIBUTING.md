@@ -65,6 +65,8 @@ arguments, else runs the command line attached to the parent console. `app/BeDD/
 `app/BeDD/Core/`: shared by commands and window (`Paths`, `Discovery`, `Instances`, the WebSocket client, launching,
 mod install, servers, `BuildInfo`), plus the Android subsystem (`AdbClient`, `AndroidSdkInstaller`, `AndroidVmManager`,
 `AndroidGoogleAuth`, `AndroidModDeploy`, `AndroidProxyServer`).
+`app/BeDD/Agent/`: `BeDD.exe agent mcp`, the MCP server for AI agents (`McpServer` JSON-RPC over stdio, `AgentTools`
+the four tools, `AgentSession` the selected game and its connections).
 `app/BeDD/Gui/`: the manager window (`ManagerApp`) attaches over each game's WebSocket. `InputForwarder` sends
 input to the selected game. PC previews use DWM thumbnails (`DwmRegisterThumbnail`). For Android emulators and
 physical devices, `scrcpy-server` v3.3.4 streams H.264 video and Windows Media Foundation decodes it on the host.
@@ -209,7 +211,7 @@ cmake --build build-android --target bedd_android bedd_android_selftest bedd_and
   identical.
 - CLI (`app/BeDD/Cli/Command.cs` has the details), after LeviLauncher's:
   - `BeDD.exe <noun> <verb> [arguments] [flags]`, or one word (`launch`, `dev`, `version`; `ps`/`stop` alias
-    `process list|stop`). Nouns: `instance`, `mod`, `world`, `server`, `manager`, `process`, `android`.
+    `process list|stop`). Nouns: `instance`, `mod`, `world`, `server`, `manager`, `process`, `android`, `agent`.
   - Each command registers itself from a `[ModuleInitializer]` in its own file and touches no other file.
   - stdout carries only the result. `--json`: one document (array for lists, else object; camelCase, RFC 3339
     times, sizes in bytes). `-q`: identifiers only. Notices, warnings, `-v` go to stderr.
