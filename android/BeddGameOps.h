@@ -42,6 +42,7 @@ public:
     bool init(GameOpsHookBackend backend, std::atomic<bool> const* cancelled = nullptr);
     void shutdown();
     void releaseOverrides();
+    void onClientDisconnected(uint64_t connId);
 
     [[nodiscard]] bool           isReady() const;
     [[nodiscard]] GameOpsStatus  getStatus() const;
@@ -63,7 +64,7 @@ public:
     [[nodiscard]] nlohmann::json opInput(nlohmann::json const& req, GameOpClient const& client = {});
     [[nodiscard]] nlohmann::json opDig(nlohmann::json const& req, GameOpClient const& client = {});
     [[nodiscard]] nlohmann::json opAction(nlohmann::json const& req);
-    [[nodiscard]] nlohmann::json opButton(nlohmann::json const& req);
+    [[nodiscard]] nlohmann::json opButton(nlohmann::json const& req, uint64_t connId = 0);
 };
 
 BeddGameOps& gameOps();

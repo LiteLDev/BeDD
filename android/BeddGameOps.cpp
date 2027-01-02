@@ -846,6 +846,20 @@ void BeddGameOps::releaseOverrides() {
     }
 }
 
+void BeddGameOps::onClientDisconnected(uint64_t connId) {
+    if (!connId) return;
+    {
+        std::lock_guard lock(gInputMutex);
+        if (gMoveOverride.owner == connId) gMoveOverride = {};
+    }
+    std::lock_guard lock(gButtonMutex);
+    for (auto& button : gHeldButtons) {
+        if (button.down && button.owner == connId && !button.hasAutoRelease && !button.dig) {
+            button.releaseRequested = true;
+        }
+    }
+}
+
 void BeddGameOps::shutdown() {
     releaseOverrides();
     bool pendingAttack;
@@ -2038,7 +2052,7 @@ nlohmann::json BeddGameOps::opAction(nlohmann::json const& req) {
 // =============================================================================
 // Op 10: button (attack, use, pick; click, down, up; holdTicks)
 // =============================================================================
-nlohmann::json BeddGameOps::opButton(nlohmann::json const& req) {
+nlohmann::json BeddGameOps::opButton(nlohmann::json const& req, uint64_t connId) {
     GameAnchors const a = getAnchors();
     if (!a.canButton || !isReady()) {
         return makeError("unavailable", "button op unavailable (button anchors or update hook not ready)");
@@ -2138,6 +2152,7 @@ nlohmann::json BeddGameOps::opButton(nlohmann::json const& req) {
                 h                = {};
                 if (btnIdx == 0) h.generation = ++gAttackGeneration;
                 h.down           = true;
+                h.owner          = connId;
                 h.hasAutoRelease = (holdTicks > 0);
                 h.releaseAtTick  = (holdTicks > 0) ? (curTick + static_cast<uint64_t>(holdTicks)) : 0u;
                 held             = heldButtonNamesLocked();
