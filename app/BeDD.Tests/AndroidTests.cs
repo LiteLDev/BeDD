@@ -970,16 +970,10 @@ public sealed class AndroidTests : IDisposable
         Assert.Equal(2400, (int?)state["height"]);
         Assert.Contains("com.mojang.minecraftpe", (string?)state["focus"]);
 
-        // screenshot to file and in-memory
-        string shotPath = Path.Combine(_dir, "shot.png");
-        var shotFile = await client.CallAsync(new JsonObject { ["op"] = "screenshot", ["path"] = shotPath }, Wait, ct);
-        Assert.True(GameClient.IsOk(shotFile));
-        Assert.True(File.Exists(shotPath));
-        Assert.Equal(1080, (int?)shotFile["width"]);
-        Assert.Equal(2400, (int?)shotFile["height"]);
-
         var shotMem = await client.CallAsync(new JsonObject { ["op"] = "screenshot" }, Wait, ct);
         Assert.True(GameClient.IsOk(shotMem));
+        Assert.Equal(1080, (int?)shotMem["width"]);
+        Assert.Equal(2400, (int?)shotMem["height"]);
         Assert.Equal("png", (string?)shotMem["format"]);
         Assert.Equal(Convert.ToBase64String(adb.ScreenshotBytes), (string?)shotMem["data"]);
         Assert.False(shotMem.ContainsKey("base64"));
@@ -1651,23 +1645,20 @@ public sealed class AndroidTests : IDisposable
         Assert.True(GameClient.IsOk(symbols));
         Assert.Equal(42, (int?)symbols["count"]);
 
-        // screenshot preferNative:true writes decoded EGL PNG to file and does NOT invoke ADB screencap.
+        // preferNative uses EGL without invoking ADB screencap.
         adb.ShellCommands.Clear();
-        string eglPath = Path.Combine(_dir, "egl_shot.png");
-        var eglShotFile = await client.CallAsync(new JsonObject
+        var eglShot = await client.CallAsync(new JsonObject
         {
             ["op"] = "screenshot",
             ["preferNative"] = true,
-            ["path"] = eglPath,
         }, Wait, ct);
-        Assert.True(GameClient.IsOk(eglShotFile));
-        Assert.Equal("egl", (string?)eglShotFile["source"]);
-        Assert.Equal("png", (string?)eglShotFile["format"]);
-        Assert.Equal(640, (int?)eglShotFile["width"]);
-        Assert.Equal(360, (int?)eglShotFile["height"]);
-        Assert.Equal(eglPng.Length, (int?)eglShotFile["bytes"]);
-        Assert.True(File.Exists(eglPath));
-        Assert.Equal(eglPng, File.ReadAllBytes(eglPath));
+        Assert.True(GameClient.IsOk(eglShot));
+        Assert.Equal("egl", (string?)eglShot["source"]);
+        Assert.Equal("png", (string?)eglShot["format"]);
+        Assert.Equal(640, (int?)eglShot["width"]);
+        Assert.Equal(360, (int?)eglShot["height"]);
+        Assert.Equal(eglPng.Length, (int?)eglShot["bytes"]);
+        Assert.Equal(eglB64, (string?)eglShot["data"]);
         Assert.DoesNotContain("exec-out:screencap -p", adb.ShellCommands);
 
         // screenshot with source:"egl" in-memory keeps data.
@@ -1678,18 +1669,16 @@ public sealed class AndroidTests : IDisposable
 
         // screenshot preferNative:true automatically falls back to ADB when upstream returns ERR_NO_EGL_CONTEXT.
         failEglScreenshot = true;
-        string fallbackPath = Path.Combine(_dir, "fallback_shot.png");
         var fallbackShot = await client.CallAsync(new JsonObject
         {
             ["op"] = "screenshot",
             ["preferNative"] = true,
-            ["path"] = fallbackPath,
         }, Wait, ct);
         Assert.True(GameClient.IsOk(fallbackShot));
         Assert.Equal("adb", (string?)fallbackShot["source"]);
         Assert.Equal(1080, (int?)fallbackShot["width"]);
         Assert.Equal(2400, (int?)fallbackShot["height"]);
-        Assert.Equal(adb.ScreenshotBytes, File.ReadAllBytes(fallbackPath));
+        Assert.Equal(Convert.ToBase64String(adb.ScreenshotBytes), (string?)fallbackShot["data"]);
         Assert.Contains("exec-out:screencap -p", adb.ShellCommands);
 
         // Default screenshot (without preferNative/source) uses ADB directly.
@@ -3579,6 +3568,9 @@ public sealed class AndroidTests : IDisposable
         Assert.Equal("adb", (string?)adbDefault["source"]);
         Assert.Equal(adbB64, (string?)adbDefault["data"]);
         Assert.False(adbDefault.ContainsKey("base64"));
+        var compact = await client.CallAsync(new JsonObject { ["op"] = "screenshot", ["compact"] = true }, Wait, ct);
+        Assert.Equal(adbB64, (string?)compact["data"]);
+        Assert.False(compact.ContainsKey("base64"));
 
         // compact:false also repeats it in "base64".
         var adbFull = await client.CallAsync(new JsonObject { ["op"] = "screenshot", ["compact"] = false }, Wait, ct);
@@ -3613,6 +3605,31 @@ public sealed class AndroidTests : IDisposable
             ["region"] = new JsonObject { ["x"] = 0, ["ry"] = 0, ["w"] = 5, ["h"] = 5 },
         }, Wait, ct);
         Assert.Equal("invalid_arg", (string?)badRegion["code"]);
+
+        foreach (var (key, value) in new (string, JsonNode)[] { ("format", "png"), ("quality", 80), ("maxWidth", 0) })
+        {
+            var failed = await client.CallAsync(new JsonObject { ["op"] = "screenshot", [key] = value }, Wait, ct);
+            Assert.Equal("unavailable", (string?)failed["code"]);
+            Assert.False(failed.ContainsKey("data"));
+        }
+
+        eglB64 = "!invalid!";
+        adb.ScreenshotBytes = WicTranscoderTests.Png(64, 32);
+        var cropped = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "screenshot", ["source"] = "egl", ["format"] = "jpeg", ["maxWidth"] = 8,
+            ["region"] = new JsonObject { ["x"] = 8, ["y"] = 0, ["w"] = 32, ["h"] = 16 },
+        }, Wait, ct);
+        Assert.Equal("adb", (string?)cropped["source"]);
+        Assert.Equal(8, (int?)cropped["width"]);
+        Assert.Equal(4, (int?)cropped["height"]);
+        Assert.Equal(8, (int?)cropped["region"]?["x"]);
+        Assert.Equal(new byte[] { 0xff, 0xd8 }, Convert.FromBase64String((string)cropped["data"]!)[..2]);
+
+        adb.ScreenshotBytes = [];
+        var missing = await client.CallAsync(new JsonObject { ["op"] = "screenshot", ["source"] = "egl", ["quality"] = 90 }, Wait, ct);
+        Assert.Equal("unavailable", (string?)missing["code"]);
+        Assert.False(missing.ContainsKey("data"));
     }
 
     [Fact]

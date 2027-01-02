@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
-- Android `screenshot` sends the base64 once, in `data`; pass `compact: false` to also get the old duplicate `base64` field. A screenshot returned in the reply is now cropped, scaled and encoded like on Windows (JPEG, quality 80, at most 960 px wide); one written to `path` stays as captured unless `format`, `quality`, `maxWidth` or `region` is given.
+- Android `screenshot` no longer writes to `path`. Save the decoded `data` on the caller. Both platforms send the image once by default; pass `compact: false` to also get the duplicate `base64` field.
+- `screenshot` accepts only `png` or `jpeg`, integer `quality` (1–100) and integer `maxWidth` (0–1000000000). Android uses the Windows defaults (JPEG, quality 80, at most 960 px wide).
 
 ### Added
 
@@ -19,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Android retries malformed EGL captures via ADB and returns `unavailable` if an explicit screenshot transformation fails.
 - `{op:"ui", format:"json", find}` returned the whole tree: it now returns only the matching nodes and the nodes above them.
 - A `ui` action whose result could not be read answered `changed: true`; it now answers `changed: false` with `outcome: "unverified"`.
 - The WebSocket spec gave `screenshot` the wrong defaults (`format` is `jpeg`, `quality` 80, `maxWidth` 0 means full size).

@@ -117,19 +117,47 @@ public class WicTranscoderTests
     [Fact]
     public void RequestParsingFollowsTheModsDefaults()
     {
-        Assert.True(AndroidProxyServer.TryParseImageRequest(new JsonObject(), wantsPath: false, out var image, out _));
+        Assert.True(AndroidProxyServer.TryParseImageRequest(new JsonObject(), out var image, out _));
         Assert.NotNull(image);
         Assert.False(image.Png);
         Assert.Equal((80, 960), (image.Quality, image.MaxWidth));
 
-        // A file keeps the captured picture unless the request asks for a change.
-        Assert.True(AndroidProxyServer.TryParseImageRequest(new JsonObject(), wantsPath: true, out image, out _));
-        Assert.Null(image);
-        Assert.True(AndroidProxyServer.TryParseImageRequest(new JsonObject { ["maxWidth"] = 320 }, wantsPath: true, out image, out _));
-        Assert.Equal(320, image!.MaxWidth);
+        Assert.False(image.RequiresTransform);
+        Assert.True(AndroidProxyServer.TryParseImageRequest(new JsonObject { ["maxWidth"] = 0 }, out image, out _));
+        Assert.True(image.RequiresTransform);
+        Assert.Equal(0, image.MaxWidth);
+    }
 
-        Assert.False(AndroidProxyServer.TryParseImageRequest(new JsonObject { ["format"] = "gif" }, false, out _, out var error));
+    [Theory]
+    [InlineData("format", "42")]
+    [InlineData("format", "null")]
+    [InlineData("format", "{}")]
+    [InlineData("format", "\"jpg\"")]
+    [InlineData("format", "\"PNG\"")]
+    [InlineData("quality", "0")]
+    [InlineData("quality", "101")]
+    [InlineData("quality", "80.5")]
+    [InlineData("quality", "\"80\"")]
+    [InlineData("quality", "true")]
+    [InlineData("maxWidth", "-1")]
+    [InlineData("maxWidth", "1000000001")]
+    [InlineData("maxWidth", "0.5")]
+    [InlineData("maxWidth", "\"640\"")]
+    [InlineData("maxWidth", "null")]
+    [InlineData("region", "{\"x\":0,\"y\":0,\"w\":1.1,\"h\":1}")]
+    public void RejectsInvalidImageOptions(string key, string json)
+    {
+        var req = new JsonObject { [key] = JsonNode.Parse(json) };
+        Assert.False(AndroidProxyServer.TryParseImageRequest(req, out _, out var error));
         Assert.Equal("invalid_arg", (string?)error!["code"]);
-        Assert.False(AndroidProxyServer.TryParseImageRequest(new JsonObject { ["quality"] = 0 }, false, out _, out _));
+    }
+
+    [Fact]
+    public void RoundsFractionalEdgesAndRejectsPartialPixelCrops()
+    {
+        var png = Png(5, 5);
+        var shot = WicTranscoder.Transcode(png, new ImageRequest { HasRegion = true, Fractions = true, X = .5, W = .5, H = 1 });
+        Assert.Equal((3, 2), (shot!.CropX, shot.CropW));
+        Assert.Throws<ArgumentException>(() => WicTranscoder.Transcode(png, new ImageRequest { HasRegion = true, X = 4, W = 2, H = 1 }));
     }
 }

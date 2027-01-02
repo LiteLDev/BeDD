@@ -3881,16 +3881,17 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         string sourceReq = ((string?)req["source"] ?? "").Trim().ToLowerInvariant();
         bool preferNative = TryGetBool(req, "preferNative", out bool pn) && pn;
         // The base64 goes out once, in "data"; compact:false also repeats it in "base64" (older clients).
-        bool compact = !(TryGetBool(req, "compact", out bool cmp) && !cmp);
-        bool wantsPath = !string.IsNullOrWhiteSpace((string?)req["path"]);
-        if (!TryParseImageRequest(req, wantsPath, out ImageRequest? image, out JsonObject? invalid))
+        bool compact = true;
+        if (req.ContainsKey("compact") && !TryGetBool(req, "compact", out compact))
+            return Error("invalid_arg", "compact must be a boolean");
+        if (!TryParseImageRequest(req, out ImageRequest image, out JsonObject? invalid))
             return invalid!;
 
         if ((sourceReq == "egl" || preferNative) && IsHybrid && UpstreamConnected)
         {
-            var upstreamReq = (JsonObject)req.DeepClone();
-            upstreamReq.Remove("path");
-            var forwarded = await TryForwardUpstreamAsync(upstreamReq, cancel).ConfigureAwait(false);
+            // Request the full frame. The proxy applies the crop and scale exactly once.
+            var capture = new JsonObject { ["op"] = "screenshot", ["timeoutMs"] = req["timeoutMs"]?.DeepClone() };
+            var forwarded = await TryForwardUpstreamAsync(capture, cancel).ConfigureAwait(false);
             if (forwarded is not null && GameClient.IsOk(forwarded))
             {
                 string? b64 = (string?)forwarded["data"] ?? (string?)forwarded["base64"];
@@ -3904,6 +3905,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                     }
                     catch (FormatException)
                     {
+                        // Retry with ADB; the original payload cannot be cropped or re-encoded.
                     }
 
                     if (decoded is { Length: > 0 })
@@ -3913,71 +3915,60 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                             TryGetCoord(forwarded, "width", out nw);
                             TryGetCoord(forwarded, "height", out nh);
                         }
-                        return BuildScreenshotReply(req, decoded, b64, nw, nh, fmt, source: "egl", compact, image);
-                    }
-
-                    if (!wantsPath)
-                    {
-                        TryGetCoord(forwarded, "width", out int nw);
-                        TryGetCoord(forwarded, "height", out int nh);
-                        if (nw <= 0 || nh <= 0)
-                            TryParsePngSizeFromBase64Prefix(b64, out nw, out nh);
-                        int byteLen = TryGetCoord(forwarded, "bytes", out int bl) && bl > 0
-                            ? bl
-                            : EstimateBase64ByteLength(b64);
-                        return BuildScreenshotReplyFromBase64(byteLen, b64, nw, nh, fmt, source: "egl", compact);
+                        return BuildScreenshotReply(decoded, b64, nw, nh, fmt, source: "egl", compact, image);
                     }
                 }
             }
         }
 
-        byte[] png = _adb.ExecOutBytes(Serial, "screencap -p", 30000);
+        byte[] png;
+        try
+        {
+            png = _adb.ExecOutBytes(Serial, "screencap -p", 30000);
+        }
+        catch (Exception e) when (e is InvalidOperationException or IOException or TimeoutException)
+        {
+            return Error("unavailable", e.Message);
+        }
         if (!TryParsePngSize(png, out int width, out int height))
-            (width, height) = TryGetScreenSize();
+            return Error("unavailable", "ADB screencap did not return a PNG");
 
-        return BuildScreenshotReply(req, png, existingBase64: null, width, height, format: "png", source: "adb", compact, image);
+        return BuildScreenshotReply(png, existingBase64: null, width, height, format: "png", source: "adb", compact, image);
     }
 
-    // What the request asks of the picture, or null to pass it through unchanged: a picture that
-    // goes to a file stays as captured unless format, quality, maxWidth or region is given; one
-    // that goes back in the reply is reduced like the Windows mod's (JPEG 80, at most 960 px wide).
-    internal static bool TryParseImageRequest(JsonObject req, bool wantsPath, out ImageRequest? image, out JsonObject? error)
+    internal static bool TryParseImageRequest(JsonObject req, out ImageRequest image, out JsonObject? error)
     {
-        image = null;
+        image = new ImageRequest
+        {
+            RequiresTransform = req.ContainsKey("format") || req.ContainsKey("quality") || req.ContainsKey("maxWidth") || req["region"] is not null,
+        };
         error = null;
-        bool explicitParams = req.ContainsKey("format") || req.ContainsKey("quality") || req.ContainsKey("maxWidth") ||
-            (req["region"] is not null);
-        if (wantsPath && !explicitParams)
-            return true;
-
-        var result = new ImageRequest();
         if (req.ContainsKey("format"))
         {
-            string fmt = ((string?)req["format"] ?? "").Trim().ToLowerInvariant();
-            if (fmt is not ("png" or "jpeg" or "jpg"))
+            if (req["format"] is not JsonValue format || !format.TryGetValue(out string? fmt) || fmt is not ("png" or "jpeg"))
             {
                 error = Error("invalid_arg", "format must be \"png\" or \"jpeg\"");
                 return false;
             }
-            result = result with { Png = fmt == "png" };
+            image = image with { Png = fmt == "png" };
         }
         if (req.ContainsKey("quality"))
         {
-            if (!TryGetCoord(req, "quality", out int q) || q < 1 || q > 100)
+            if (req["quality"] is not JsonValue quality || !quality.TryGetValue(out int q) || q is < 1 or > 100)
             {
                 error = Error("invalid_arg", "quality must be 1..100");
                 return false;
             }
-            result = result with { Quality = q };
+            image = image with { Quality = q };
         }
         if (req.ContainsKey("maxWidth"))
         {
-            if (!TryGetCoord(req, "maxWidth", out int mw) || mw < 0)
+            if (req["maxWidth"] is not JsonValue width || !width.TryGetValue(out int mw) || mw is < 0 or > 1_000_000_000)
             {
-                error = Error("invalid_arg", "maxWidth must be >= 0 (0 = full size)");
+                error = Error("invalid_arg", "maxWidth must be an integer in 0..1000000000 (0 = full size)");
                 return false;
             }
-            result = result with { MaxWidth = mw };
+            image = image with { MaxWidth = mw };
         }
         if (req["region"] is JsonNode regionNode)
         {
@@ -3992,21 +3983,20 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             var v = new double[4];
             bool ok = px != fr;
             for (int i = 0; ok && i < 4; i++)
-                ok = TryGetDouble(region, keys[i], out v[i]) && double.IsFinite(v[i]);
-            ok = ok && v[0] >= 0 && v[1] >= 0 && v[2] > 0 && v[3] > 0 && (!fr || (v[0] + v[2] <= 1.0001 && v[1] + v[3] <= 1.0001));
+                ok = region[keys[i]]?.GetValueKind() == JsonValueKind.Number && TryGetDouble(region, keys[i], out v[i]) &&
+                    double.IsFinite(v[i]) && (fr || (v[i] == Math.Truncate(v[i]) && v[i] <= 1e9));
+            ok = ok && v[0] >= 0 && v[1] >= 0 && v[2] > 0 && v[3] > 0 && (!fr || (v[0] + v[2] <= 1 + 1e-9 && v[1] + v[3] <= 1 + 1e-9));
             if (!ok)
             {
                 error = Error("invalid_arg", "region must be {x,y,w,h} (pixels, w and h > 0) or {rx,ry,rw,rh} (fractions within 0..1)");
                 return false;
             }
-            result = result with { HasRegion = true, Fractions = fr, X = v[0], Y = v[1], W = v[2], H = v[3] };
+            image = image with { HasRegion = true, Fractions = fr, X = v[0], Y = v[1], W = v[2], H = v[3] };
         }
-        image = result;
         return true;
     }
 
     private static JsonObject BuildScreenshotReply(
-        JsonObject req,
         byte[] bytes,
         string? existingBase64,
         int width,
@@ -4014,22 +4004,19 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         string format,
         string source,
         bool compact,
-        ImageRequest? image)
+        ImageRequest image)
     {
-        TranscodedImage? shot = null;
-        if (image is not null)
+        TranscodedImage? shot;
+        try
         {
-            try
-            {
-                shot = WicTranscoder.Transcode(bytes, image);
-            }
-            catch (ArgumentException e)
-            {
-                return Error("invalid_arg", e.Message);
-            }
-            if (shot is null && image.HasRegion)
-                return Error("unavailable", "the picture could not be decoded to cut the region");
+            shot = WicTranscoder.Transcode(bytes, image);
         }
+        catch (ArgumentException e)
+        {
+            return Error("invalid_arg", e.Message);
+        }
+        if (shot is null && image.RequiresTransform)
+            return Error("unavailable", "the picture could not be transformed as requested");
         if (shot is not null)
         {
             bytes = shot.Bytes;
@@ -4039,31 +4026,19 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             height = shot.Height;
         }
 
-        JsonObject reply;
-        string? outPath = (string?)req["path"];
-        if (!string.IsNullOrWhiteSpace(outPath))
+        string b64 = existingBase64 ?? Convert.ToBase64String(bytes);
+        var reply = new JsonObject
         {
-            string fullPath = Path.GetFullPath(outPath);
-            string? parent = Path.GetDirectoryName(fullPath);
-            if (!string.IsNullOrEmpty(parent))
-                Directory.CreateDirectory(parent);
-            File.WriteAllBytes(fullPath, bytes);
-            reply = new JsonObject
-            {
-                ["ok"] = true,
-                ["path"] = fullPath,
-                ["bytes"] = bytes.Length,
-                ["width"] = width,
-                ["height"] = height,
-                ["format"] = format,
-                ["source"] = source,
-            };
-        }
-        else
-        {
-            string b64 = existingBase64 ?? Convert.ToBase64String(bytes);
-            reply = BuildScreenshotReplyFromBase64(bytes.Length, b64, width, height, format, source, compact);
-        }
+            ["ok"] = true,
+            ["format"] = format,
+            ["bytes"] = bytes.Length,
+            ["width"] = width,
+            ["height"] = height,
+            ["data"] = b64,
+            ["source"] = source,
+        };
+        if (!compact)
+            reply["base64"] = b64;
         if (shot is not null)
         {
             if (shot.Width != shot.CropW || shot.Height != shot.CropH)
@@ -4074,61 +4049,6 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             reply["region"] = new JsonObject { ["x"] = shot.CropX, ["y"] = shot.CropY, ["w"] = shot.CropW, ["h"] = shot.CropH };
         }
         return reply;
-    }
-
-    private static JsonObject BuildScreenshotReplyFromBase64(
-        int byteLen,
-        string b64,
-        int width,
-        int height,
-        string format,
-        string source,
-        bool compact)
-    {
-        var reply = new JsonObject
-        {
-            ["ok"] = true,
-            ["format"] = format,
-            ["bytes"] = byteLen,
-            ["width"] = width,
-            ["height"] = height,
-            ["data"] = b64,
-        };
-        if (!compact)
-            reply["base64"] = b64;
-        reply["source"] = source;
-        return reply;
-    }
-
-    private static bool TryParsePngSizeFromBase64Prefix(string b64, out int width, out int height)
-    {
-        ReadOnlySpan<char> chars = b64.AsSpan().TrimStart();
-        if (chars.Length >= 36)
-        {
-            Span<byte> header = stackalloc byte[27];
-            if (Convert.TryFromBase64Chars(chars[..36], header, out int written) &&
-                TryParsePngSize(header[..written], out width, out height))
-            {
-                return true;
-            }
-        }
-        width = 0;
-        height = 0;
-        return false;
-    }
-
-    private static int EstimateBase64ByteLength(string b64)
-    {
-        ReadOnlySpan<char> chars = b64.AsSpan().Trim();
-        int len = chars.Length;
-        if (len == 0)
-            return 0;
-        int padding = 0;
-        if (chars[^1] == '=')
-            padding++;
-        if (len >= 2 && chars[^2] == '=')
-            padding++;
-        return Math.Max(0, (len / 4) * 3 - padding);
     }
 
     private bool TryResolveMousePoint(

@@ -7,6 +7,7 @@ namespace BeDD.Core;
 // defaults as the Windows mod's screenshot op (Screenshot.cpp): JPEG, quality 80, at most 960 px.
 internal sealed record ImageRequest
 {
+    public bool RequiresTransform { get; init; }
     public bool Png { get; init; }
     public int Quality { get; init; } = 80;
     public int MaxWidth { get; init; } = 960;
@@ -144,7 +145,7 @@ internal static unsafe partial class WicTranscoder
                 if (req.MaxWidth > 0 && outW > req.MaxWidth)
                 {
                     outW = req.MaxWidth;
-                    outH = Math.Max(1, (int)Math.Round((double)crop.Height * req.MaxWidth / crop.Width));
+                    outH = Math.Max(1, (int)Math.Round((double)crop.Height * req.MaxWidth / crop.Width, MidpointRounding.AwayFromZero));
                     // CreateBitmapScaler (11), IWICBitmapScaler::Initialize (8).
                     Check(((delegate* unmanaged[Stdcall]<void*, void**, int>)Vtbl(factory)[11])(factory, &scaler), "CreateBitmapScaler");
                     Check(((delegate* unmanaged[Stdcall]<void*, void*, uint, uint, uint, int>)Vtbl(scaler)[8])(
@@ -207,19 +208,17 @@ internal static unsafe partial class WicTranscoder
     {
         if (!req.HasRegion)
             return new WICRect { Width = w, Height = h };
-        double x = req.X, y = req.Y, rw = req.W, rh = req.H;
         if (req.Fractions)
         {
-            x *= w;
-            y *= h;
-            rw *= w;
-            rh *= h;
+            static int Round(double v) => (int)Math.Round(v, MidpointRounding.AwayFromZero);
+            int x = Math.Min(w - 1, Round(req.X * w)), y = Math.Min(h - 1, Round(req.Y * h));
+            int right = Math.Clamp(Round((req.X + req.W) * w), x + 1, w);
+            int bottom = Math.Clamp(Round((req.Y + req.H) * h), y + 1, h);
+            return new WICRect { X = x, Y = y, Width = right - x, Height = bottom - y };
         }
-        int left = (int)Math.Floor(x), top = (int)Math.Floor(y);
-        int right = Math.Min(w, (int)Math.Ceiling(x + rw)), bottom = Math.Min(h, (int)Math.Ceiling(y + rh));
-        if (left < 0 || top < 0 || right <= left || bottom <= top)
-            throw new ArgumentException($"region {rw:0}x{rh:0} at {x:0},{y:0} is outside the {w}x{h} picture");
-        return new WICRect { X = left, Y = top, Width = right - left, Height = bottom - top };
+        if (req.X < 0 || req.Y < 0 || req.W <= 0 || req.H <= 0 || req.X + req.W > w || req.Y + req.H > h)
+            throw new ArgumentException($"region {req.W}x{req.H} at {req.X},{req.Y} is outside the {w}x{h} picture");
+        return new WICRect { X = (int)req.X, Y = (int)req.Y, Width = (int)req.W, Height = (int)req.H };
     }
 
     // IStream: Seek (5), Read (3).
@@ -238,10 +237,10 @@ internal static unsafe partial class WicTranscoder
                 uint read;
                 Check(((delegate* unmanaged[Stdcall]<void*, byte*, uint, uint*, int>)Vtbl(stream)[3])(stream, p + got, (uint)(bytes.Length - got), &read), "Read");
                 if (read == 0)
-                    break;
+                    throw new COMException("Incomplete encoded image");
                 got += (int)read;
             }
         }
-        return got == bytes.Length ? bytes : bytes[..got];
+        return bytes.Length > 0 ? bytes : throw new COMException("Empty encoded image");
     }
 }

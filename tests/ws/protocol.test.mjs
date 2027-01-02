@@ -208,6 +208,22 @@ describe('BeDD WebSocket protocol', { skip }, () => {
     }
   });
 
+  it('screenshot: compact defaults to a single copy of the image', { skip: !isClient }, async () => {
+    const c = await Client.open();
+    try {
+      for (const compact of [undefined, true, false]) {
+        const r = await c.request({ op: 'screenshot', maxWidth: 64, compact });
+        assert.equal(r.ok, true, r.error);
+        assert.ok(r.data.length > 0);
+        assert.equal(Buffer.from(r.data, 'base64').length, r.bytes);
+        if (compact === false) assert.equal(r.base64, r.data);
+        else assert.ok(!('base64' in r));
+      }
+    } finally {
+      await c.close();
+    }
+  });
+
   it('errors keep the envelope', async () => {
     const c = await Client.open();
     try {

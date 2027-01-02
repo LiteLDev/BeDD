@@ -64,6 +64,7 @@ struct Region {
 };
 
 struct Params {
+    bool                  compact  = true;
     bool                  png      = false;
     int                   quality  = kDefaultQuality;
     int                   maxWidth = kDefaultMaxWidth;
@@ -90,6 +91,10 @@ double numArg(json const& j, char const* name) {
 
 Params parse(json const& req) {
     Params p;
+    if (req.contains("compact")) {
+        if (!req["compact"].is_boolean()) throw BadArgs("'compact' must be a boolean");
+        p.compact = req["compact"].get<bool>();
+    }
     if (req.contains("format")) {
         if (!req["format"].is_string()) throw BadArgs("'format' must be \"png\" or \"jpeg\"");
         auto f = req["format"].get<std::string>();
@@ -97,10 +102,12 @@ Params parse(json const& req) {
         else if (f != "jpeg") throw BadArgs("unknown format '" + f + "' (png or jpeg)");
     }
     if (req.contains("quality")) {
+        if (!req["quality"].is_number_integer()) throw BadArgs("'quality' must be an integer");
         p.quality = intArg(req, "quality"); // validated for png too, though only JPEG uses it
         if (p.quality < 1 || p.quality > 100) throw BadArgs("'quality' must be 1..100");
     }
     if (req.contains("maxWidth")) {
+        if (!req["maxWidth"].is_number_integer()) throw BadArgs("'maxWidth' must be an integer");
         p.maxWidth = intArg(req, "maxWidth");
         if (p.maxWidth < 0) throw BadArgs("'maxWidth' must be >= 0 (0 = full size)");
     }
@@ -323,7 +330,7 @@ json shoot(Params const& p) {
         } coGuard{SUCCEEDED(co)};
         int         w = 0, h = 0;
         std::string bytes = encode(px, p, w, h);
-        return {
+        json reply = {
             {"ok",     true                                                                                               },
             {"width",  w                                                                                                  },
             {"height", h                                                                                                  },
@@ -333,6 +340,8 @@ json shoot(Params const& p) {
             {"region", {{"x", px.crop.left}, {"y", px.crop.top}, {"w", px.w}, {"h", px.h}}                               },
             {"data",   base64Encode(bytes)                                                                                },
         };
+        if (!p.compact) reply["base64"] = reply["data"];
+        return reply;
     } catch (BadArgs const& e) {
         return fail("bad_args", e.what());
     } catch (std::exception const& e) {
