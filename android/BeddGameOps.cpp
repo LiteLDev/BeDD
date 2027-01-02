@@ -14,8 +14,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <mutex>
+#include <numbers>
+#include <optional>
 #include <queue>
 #include <string>
 #include <string_view>
@@ -88,6 +91,7 @@ using CiConnectToThirdPartyServerFn = void (*)(void* ci, McLibcxxString const* h
 
 struct GameTask {
     std::function<void(void* ci)> fn;
+    std::exception_ptr            failure;
     std::mutex                    mtx;
     std::condition_variable       cv;
     bool                          done      = false;
@@ -124,11 +128,24 @@ inline void writeField(void* base, int32_t offset, T const& val) noexcept {
     std::memcpy(reinterpret_cast<uint8_t*>(base) + offset, &val, sizeof(T));
 }
 
+void* localPlayer(void* ci, GameAnchors const& a) {
+    if (!reinterpret_cast<CiBoolFn>(a.ciIsInGameVa)(ci)) return nullptr;
+    void* player = reinterpret_cast<CiGetLocalPlayerFn>(a.ciGetLocalPlayerVa)(ci);
+    return isSanePtr(player) ? player : nullptr;
+}
+
+void* dimensionSource(void* player, GameAnchors const& a) {
+    using GetPtr = void* (*)(void*);
+    auto* source = reinterpret_cast<GetPtr>(a.actorGetDimensionBlockSourceVa)(player);
+    if (!isSanePtr(source) || stripTag(readField<uintptr_t>(source, 0)) != a.vtableBlockSource) return nullptr;
+    return source;
+}
+
 void appendWorldState(json& out, void* player, GameAnchors const& a) {
     if (!a.levelTick && !a.dimension) return;
     using GetPtr = void* (*)(void*);
-    auto* source = reinterpret_cast<GetPtr>(a.actorGetDimensionBlockSourceVa)(player);
-    if (!isSanePtr(source) || stripTag(readField<uintptr_t>(source, 0)) != a.vtableBlockSource) return;
+    auto* source = dimensionSource(player, a);
+    if (!source) return;
 
     if (a.dimension && isSanePtr(readField<void*>(source, a.blockSourceDimensionOff))) {
         using GetId = int32_t (*)(void*);
@@ -150,6 +167,76 @@ void appendWorldState(json& out, void* player, GameAnchors const& a) {
     // Tick const& is returned in x0; tickID is the full unsigned first word.
     auto const* tick = reinterpret_cast<GetPtr>(a.levelGetCurrentTickVa)(level);
     if (isSanePtr(tick)) out["levelTick"] = readField<uint64_t>(tick, 0);
+}
+
+using BlockPos = std::array<int32_t, 3>;
+
+json blockCoords(BlockPos const& pos) {
+    return {{"x", pos[0]}, {"y", pos[1]}, {"z", pos[2]}};
+}
+
+struct BlockInfo {
+    bool        air;
+    std::string name;
+};
+
+std::optional<BlockInfo> inspectBlock(void* source, GameAnchors const& a, BlockPos const& pos) {
+    if (!source || !a.hasBlockInspect) return {};
+    using GetBlock = void const* (*)(void*, BlockPos const&);
+    using IsAir = bool (*)(void const*);
+    auto* block = reinterpret_cast<GetBlock>(a.blockSourceGetBlockVa)(source, pos);
+    if (!isSanePtr(block)) return {};
+    auto* type = readField<uint8_t const*>(block, a.blockBlockTypeOff);
+    if (!isSanePtr(type)) return {};
+    auto* name = type + a.blockTypeNameOff;
+    bool air;
+    if (a.isValidCodePtr(a.blockIsAirVa)) air = reinterpret_cast<IsAir>(a.blockIsAirVa)(block);
+    else if (a.isValidCodePtr(a.blockTypeIsAirVa)) air = reinterpret_cast<IsAir>(a.blockTypeIsAirVa)(type);
+    else if (a.blockAirHash) air = readField<uint64_t>(name, 0) == a.blockAirHash;
+    else return {};
+    if (air) return BlockInfo{true, "minecraft:air"};
+
+    // Borrow HashedString::mStr without destroying the game's string.
+    auto const* str = name + sizeof(uint64_t);
+    bool const heap = (*str & 1u) != 0;
+    size_t const size = heap ? readField<size_t>(str, 8) : *str >> 1;
+    auto* data = heap ? readField<char const*>(str, 16) : reinterpret_cast<char const*>(str + 1);
+    if (!isSanePtr(data) || !size || size > (heap ? 4096u : 22u)) return {};
+    std::string id(data, size);
+    if (id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_:.-/") != std::string::npos)
+        return {};
+    if (id.find(':') == std::string::npos) id.insert(0, "minecraft:");
+    return BlockInfo{false, std::move(id)};
+}
+
+json worldTarget(void* player, GameAnchors const& a) {
+    AndroidHitResult hit{};
+    if (!a.hasWorldTarget || !a.probeHitResult(player, hit)) return nullptr;
+    if (hit.mType != 0 && hit.mType != 1) return {{"type", "none"}};
+    json result{{"hitPos", hit.mPos}};
+    if (hit.mType == 1) {
+        // The borrowed weak reference stores a registry weak_ptr followed by the EnTT id.
+        result["type"] = "entity";
+        result["entityId"] = readField<uint32_t>(hit.mWeakEntityRef, 2 * sizeof(uintptr_t));
+        return result;
+    }
+    static constexpr std::array faces{"down", "up", "north", "south", "west", "east"};
+    auto const pos = std::to_array(hit.mBlock);
+    result.update(blockCoords(pos));
+    result["type"] = "block";
+    result["pos"] = pos;
+    result["face"] = hit.mFacing < faces.size() ? faces[hit.mFacing] : "unknown";
+    if (a.hasBlockInspect) {
+        auto const info = inspectBlock(dimensionSource(player, a), a, pos);
+        if (info && info->air) return {{"type", "none"}};
+        if (info) result["block"] = info->name;
+    }
+    return result;
+}
+
+bool canDig(GameAnchors const& a) {
+    return a.canWorld && a.hasHitResult && a.hasWorldTarget && a.hasDigVerify && a.hasBlockInspect
+        && a.isValidCodePtr(a.mihBtnAttackDownVa) && a.isValidCodePtr(a.mihBtnAttackUpVa);
 }
 
 float wrapDegrees(float d) noexcept {
@@ -210,6 +297,8 @@ struct MoveOverride {
     bool              sneak  = false;
     bool              sprint = false;
     bool              active = false;
+    uint64_t          owner = 0;
+    uint64_t          generation = 0;
     Clock::time_point deadline{};
 };
 
@@ -220,20 +309,65 @@ constexpr int   kDefaultInputTtl  = 3000;
 
 std::mutex   gInputMutex;
 MoveOverride gMoveOverride{};
+uint64_t     gMoveGeneration = 0;
 bool         gMoveWritten = false; // Client-thread flag: last tick wrote RawMoveInputComponent
+
+bool ownsMoveLocked(MoveOverride const& move) {
+    return move.generation && move.generation == gMoveOverride.generation && move.owner == gMoveOverride.owner;
+}
+
+struct MoveCleanup {
+    MoveOverride const& move;
+    ~MoveCleanup() {
+        std::lock_guard lock(gInputMutex);
+        if (ownsMoveLocked(move)) gMoveOverride = {};
+    }
+};
 
 // Held button state (attack=0, use=1, pick=2), ticked down in ClientInstance::update detour
 constexpr std::array<char const*, 3> kButtonNames = {"attack", "use", "pick"};
+
+enum class DigEnd { Holding, Broken, Moved, Left, Timeout, Cancelled, Unavailable };
+
+struct DigHold {
+    uint64_t          owner = 0;
+    uint64_t          generation = 0;
+    Clock::time_point deadline;
+    BlockPos          pos{};
+    std::string       name;
+    void*             source = nullptr;
+    uint64_t          startTick = 0;
+    uint64_t          ticks = 0;
+    DigEnd            end = DigEnd::Holding;
+};
 
 struct HeldButton {
     bool     down           = false;
     bool     hasAutoRelease = false;
     uint64_t releaseAtTick  = 0;
+    bool     releaseRequested = false;
+    uint64_t owner = 0;
+    uint64_t generation = 0;
+    std::shared_ptr<DigHold> dig;
 };
 
 std::mutex                gButtonMutex;
 std::array<HeldButton, 3> gHeldButtons{};
-std::atomic<bool>         gReleaseButtonsRequested{false};
+uint64_t                  gAttackGeneration = 0;
+std::condition_variable   gButtonChanged;
+
+bool ownsAttackLocked(DigHold const& dig) {
+    auto const& held = gHeldButtons[0];
+    return dig.generation && held.down && held.generation == dig.generation && held.owner == dig.owner;
+}
+
+struct DigCleanup {
+    DigHold const& dig;
+    ~DigCleanup() {
+        std::lock_guard lock(gButtonMutex);
+        if (ownsAttackLocked(dig)) gHeldButtons[0].releaseRequested = true;
+    }
+};
 
 std::mutex                            gTaskMutex;
 std::queue<std::shared_ptr<GameTask>> gTaskQueue;
@@ -358,11 +492,17 @@ void drainGameTasks(void* ci) {
         auto task = std::move(local.front());
         local.pop();
         if (!task) continue;
-        if (!gStopping.load(std::memory_order_acquire) && task->fn) {
-            task->fn(ci);
-        }
         {
+            // Callers borrow stack data. A timeout must either withdraw the callback or
+            // synchronize with its completion before those references can go out of scope.
             std::lock_guard tlock(task->mtx);
+            if (!task->cancelled && !gStopping.load(std::memory_order_acquire) && task->fn) {
+                try {
+                    task->fn(ci);
+                } catch (...) {
+                    task->failure = std::current_exception();
+                }
+            }
             task->done = true;
         }
         task->cv.notify_all();
@@ -468,25 +608,13 @@ void ciusTickDetour(void* self, void* execCtx) {
     gInputTicks.fetch_add(1u, std::memory_order_relaxed);
 
     if (!gStopping.load(std::memory_order_acquire)) {
-        MoveOverride snap{};
-        bool         shouldApply = false;
-        bool         shouldClear = false;
+        bool pending;
         {
             std::lock_guard lock(gInputMutex);
-            if (gMoveOverride.active) {
-                if (Clock::now() >= gMoveOverride.deadline) {
-                    gMoveOverride.active = false;
-                } else {
-                    snap        = gMoveOverride;
-                    shouldApply = true;
-                }
-            }
-            if (!shouldApply && gMoveWritten) {
-                shouldClear = true;
-            }
+            pending = gMoveOverride.active || gMoveWritten;
         }
 
-        if (shouldApply || shouldClear) {
+        if (pending) {
             void*              ci = gClientInstance.load(std::memory_order_acquire);
             GameAnchors const& a  = gDetourAnchors;
             if (isSanePtr(ci) && a.canInput) {
@@ -496,8 +624,10 @@ void ciusTickDetour(void* self, void* execCtx) {
                     void* lp = reinterpret_cast<CiGetLocalPlayerFn>(a.ciGetLocalPlayerVa)(ci);
                     void* rc = isSanePtr(lp) ? lookupRawMoveInputComponent(lp, a) : nullptr;
                     if (isSanePtr(rc)) {
-                        if (shouldApply && !showingMenu) {
-                            writeMoveToRawComponent(rc, a, &snap);
+                        std::lock_guard lock(gInputMutex);
+                        if (Clock::now() >= gMoveOverride.deadline) gMoveOverride.active = false;
+                        if (gMoveOverride.active && !showingMenu) {
+                            writeMoveToRawComponent(rc, a, &gMoveOverride);
                             gMoveWritten = true;
                             gInputApplied.fetch_add(1u, std::memory_order_relaxed);
                         } else if (gMoveWritten) {
@@ -564,8 +694,22 @@ json heldButtonNamesLocked() {
     return arr;
 }
 
+DigEnd checkDig(void* ci, GameAnchors const& a, DigHold const& dig) {
+    if (Clock::now() >= dig.deadline) return DigEnd::Timeout;
+    auto* player = localPlayer(ci, a);
+    if (!player || dimensionSource(player, a) != dig.source) return DigEnd::Left;
+    // A break normally moves the crosshair to the block behind the one just mined.
+    auto const info = inspectBlock(dig.source, a, dig.pos);
+    if (!info) return DigEnd::Unavailable;
+    if (info->air || info->name != dig.name) return DigEnd::Broken;
+    AndroidHitResult hit{};
+    if (!a.probeHitResult(player, hit)) return DigEnd::Unavailable;
+    if (hit.mType != 0 || std::to_array(hit.mBlock) != dig.pos) return DigEnd::Moved;
+    if (reinterpret_cast<CiBoolFn>(a.ciIsShowingMenuVa)(ci)) return DigEnd::Cancelled;
+    return DigEnd::Holding;
+}
+
 void tickHeldButtonsOnGameThread(void* ci, uint64_t curTick) noexcept {
-    bool const           releaseAll = gReleaseButtonsRequested.exchange(false, std::memory_order_acq_rel);
     std::array<bool, 3>  toRelease{};
     bool                 any = false;
     {
@@ -573,10 +717,18 @@ void tickHeldButtonsOnGameThread(void* ci, uint64_t curTick) noexcept {
         for (size_t i = 0; i < gHeldButtons.size(); ++i) {
             auto& h = gHeldButtons[i];
             if (!h.down) continue;
-            if (releaseAll || (h.hasAutoRelease && curTick >= h.releaseAtTick)) {
-                h.down           = false;
-                h.hasAutoRelease = false;
-                h.releaseAtTick  = 0;
+            if (h.dig) {
+                auto& dig = *h.dig;
+                try {
+                    dig.end = h.releaseRequested ? DigEnd::Cancelled : checkDig(ci, gDetourAnchors, dig);
+                } catch (...) {
+                    dig.end = DigEnd::Unavailable;
+                }
+                dig.ticks = curTick - dig.startTick;
+                h.releaseRequested = dig.end != DigEnd::Holding;
+            }
+            if (h.releaseRequested || (h.hasAutoRelease && curTick >= h.releaseAtTick)) {
+                h = {};
                 toRelease[i]     = true;
                 any              = true;
             }
@@ -589,6 +741,7 @@ void tickHeldButtonsOnGameThread(void* ci, uint64_t curTick) noexcept {
             dispatchButtonEdgeOnGameThread(ci, a, i, false);
         }
     }
+    gButtonChanged.notify_all();
 }
 
 bool clientInstanceUpdateDetour(void* ci, bool a, bool b) {
@@ -683,20 +836,35 @@ bool BeddGameOps::init(GameOpsHookBackend backend, std::atomic<bool> const* canc
 void BeddGameOps::releaseOverrides() {
     {
         std::lock_guard lock(gInputMutex);
-        gMoveOverride.active = false;
+        ++gMoveGeneration;
+        gMoveOverride = {};
     }
-    gReleaseButtonsRequested.store(true, std::memory_order_release);
+    std::lock_guard lock(gButtonMutex);
+    ++gAttackGeneration;
+    for (auto& button : gHeldButtons) {
+        if (button.down) button.releaseRequested = true;
+    }
 }
 
 void BeddGameOps::shutdown() {
+    releaseOverrides();
+    bool pendingAttack;
+    {
+        std::lock_guard lock(gButtonMutex);
+        pendingAttack = gHeldButtons[0].down;
+    }
+    // Give the update hook a chance to deliver the final up edge before detaching it.
+    if (pendingAttack && isReady()) {
+        std::string ignored;
+        (void)runOnGameThread([](void*) {}, 250, ignored);
+    }
     gStopping.store(true, std::memory_order_release);
     gTargetTimeScale.store(0.0f, std::memory_order_release);
-    releaseOverrides();
     {
         std::lock_guard lock(gButtonMutex);
         gHeldButtons = {};
     }
-    gReleaseButtonsRequested.store(false, std::memory_order_release);
+    gButtonChanged.notify_all();
 
     // Wake all pending game-thread waiters immediately so close/disable never deadlocks
     {
@@ -752,6 +920,9 @@ GameOpsStatus BeddGameOps::getStatus() const {
     st.inputHooked  = gInputHooked.load(std::memory_order_acquire);
     st.canJsonUi    = gAnchors.canJsonUi;
     st.canInput     = gAnchors.canInput;
+    st.worldTarget  = isReady() && gAnchors.canWorld && gAnchors.hasHitResult && gAnchors.hasWorldTarget && gAnchors.hasBlockInspect;
+    st.inputUntil   = isReady() && st.inputHooked && st.canInput && gAnchors.canWorld;
+    st.dig          = isReady() && canDig(gAnchors) && gAnchors.canLook;
     st.hasClient    = gClientInstance.load(std::memory_order_acquire) != nullptr;
     st.updateTicks  = gUpdateTicks.load(std::memory_order_relaxed);
     st.inputTicks   = gInputTicks.load(std::memory_order_relaxed);
@@ -774,7 +945,9 @@ nlohmann::json BeddGameOps::getAnchorsSummaryJson() const {
     return gAnchors.toSummaryJson();
 }
 
-bool BeddGameOps::runOnGameThread(std::function<void(void* ci)> fn, int timeoutMs, std::string& outError) {
+bool BeddGameOps::runOnGameThread(
+    std::function<void(void* ci)> fn, int timeoutMs, std::string& outError, GameOpClient const* client
+) {
     if (gStopping.load(std::memory_order_acquire)) {
         outError = "BeDD is shutting down";
         return false;
@@ -795,19 +968,24 @@ bool BeddGameOps::runOnGameThread(std::function<void(void* ci)> fn, int timeoutM
         gTaskQueue.push(task);
     }
 
-    int const        clampedMs = std::clamp(timeoutMs, 50, 30000);
+    int const        clampedMs = std::clamp(timeoutMs, 1, 60000);
     std::unique_lock tlock(task->mtx);
-    bool const       finished = task->cv.wait_for(tlock, std::chrono::milliseconds(clampedMs), [&] {
-        return task->done || gStopping.load(std::memory_order_acquire);
-    });
-    if (!finished) {
-        outError = "timed out waiting for Minecraft game thread";
-        return false;
+    auto const deadline = Clock::now() + std::chrono::milliseconds(clampedMs);
+    while (!task->done && !gStopping.load(std::memory_order_acquire)) {
+        auto const now = Clock::now();
+        if (now >= deadline || (client && client->closed())) {
+            task->cancelled = true;
+            outError = now >= deadline ? "timed out waiting for Minecraft game thread" : "client disconnected";
+            return false;
+        }
+        task->cv.wait_until(tlock, client ? std::min(deadline, now + std::chrono::milliseconds(10)) : deadline);
     }
     if (task->cancelled || gStopping.load(std::memory_order_acquire)) {
+        task->cancelled = true;
         outError = "game-thread task cancelled during shutdown";
         return false;
     }
+    if (task->failure) std::rethrow_exception(task->failure);
     return true;
 }
 
@@ -852,6 +1030,7 @@ nlohmann::json BeddGameOps::opWorld(nlohmann::json const& req) {
                 {"inputModeRaw", inputRaw                                     },
                 {"ticks",        gUpdateTicks.load(std::memory_order_relaxed) },
                 {"localPlayer",  inGame && isSanePtr(lp)                      },
+                {"player",       nullptr                                      },
                 {"pos",          nullptr                                      },
                 {"rot",          nullptr                                      },
                 {"slot",         nullptr                                      },
@@ -859,6 +1038,9 @@ nlohmann::json BeddGameOps::opWorld(nlohmann::json const& req) {
 
             if (inGame && isSanePtr(lp)) {
                 appendWorldState(out, lp, a);
+                out["heldItem"] = a.hasHeldItem ? netOps().readHeldItemJson(lp) : json(nullptr);
+                out["target"] = worldTarget(lp, a);
+                out["player"] = {{"heldItem", out["heldItem"]}, {"target", out["target"]}};
                 void* svc = readField<void*>(lp, a.actorStateVectorOff);
                 if (isSanePtr(svc)) {
                     Vec3 const pos = readField<Vec3>(svc, 0);
@@ -1455,14 +1637,191 @@ nlohmann::json BeddGameOps::opSettings(nlohmann::json const& req) {
 // =============================================================================
 // Op 8: input (continuous locomotion via RawMoveInputComponent hook)
 // =============================================================================
-nlohmann::json BeddGameOps::opInput(nlohmann::json const& req) {
+namespace {
+
+int remainingMs(Clock::time_point deadline) {
+    return static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count());
+}
+
+struct MoveUntil {
+    double distance = 0;
+    bool position = false;
+    double x = 0, z = 0, within = 0.5;
+    std::optional<uint64_t> tick, ticks;
+    std::string screen;
+    std::optional<bool> inLevel;
+    json target;
+    int timeoutMs = 10000;
+};
+
+json parseMoveUntil(json const& req, GameAnchors const& a, MoveUntil& u) {
+    auto const& v = req.at("until");
+    if (!v.is_object() || v.empty()) return makeError("bad_args", "until must be a non-empty object");
+    if (req.contains("ttlMs") || req.contains("ttlTicks") || req.contains("clear"))
+        return makeError("bad_args", "until replaces ttlMs and ttlTicks and cannot be combined with clear");
+    if (req.contains("timeoutMs")) {
+        if (!req["timeoutMs"].is_number_integer() || req["timeoutMs"].get<int64_t>() < 1)
+            return makeError("bad_args", "timeoutMs must be >= 1");
+        u.timeoutMs = static_cast<int>(std::min<int64_t>(req["timeoutMs"].get<int64_t>(), 60000));
+    }
+    auto finite = [](json const& n) { return n.is_number() && std::isfinite(n.get<double>()); };
+    for (auto const& [key, value] : v.items()) {
+        if (key == "distance") {
+            if (!finite(value) || value <= 0) return makeError("bad_args", "until.distance must be > 0");
+            u.distance = value.get<double>();
+        } else if (key == "pos" || key == "position") {
+            if (u.position) return makeError("bad_args", "give only one of until.pos and until.position");
+            if (value.is_object() && value.contains("x") && value.contains("z") && finite(value["x"]) && finite(value["z"])) {
+                u.x = value["x"].get<double>();
+                u.z = value["z"].get<double>();
+                if (value.contains("within")) {
+                    if (v.contains("within") || !finite(value["within"]) || value["within"] <= 0)
+                        return makeError("bad_args", "give one positive within radius");
+                    u.within = value["within"].get<double>();
+                }
+            } else if (value.is_array() && (value.size() == 2 || value.size() == 3)
+                       && std::all_of(value.begin(), value.end(), finite)) {
+                u.x = value.front().get<double>();
+                u.z = value.back().get<double>();
+            } else return makeError("bad_args", "until.position must be {x, z, within?} or [x, y, z]");
+            u.position = true;
+        } else if (key == "within") {
+            if ((!v.contains("pos") && !v.contains("position")) || !finite(value) || value <= 0)
+                return makeError("bad_args", "until.within requires a position and a positive radius");
+            u.within = value.get<double>();
+        } else if (key == "tick" || key == "ticks") {
+            if (!value.is_number_integer() || value.get<int64_t>() < (key == "ticks" ? 1 : 0))
+                return makeError("bad_args", "until.tick must be >= 0 and until.ticks must be >= 1");
+            (key == "tick" ? u.tick : u.ticks) = value.get<uint64_t>();
+        } else if (key == "screen") {
+            if (!value.is_string() || value == "") return makeError("bad_args", "until.screen must be a screen name");
+            u.screen = value.get<std::string>();
+        } else if (key == "inLevel") {
+            if (!value.is_boolean()) return makeError("bad_args", "until.inLevel must be boolean");
+            u.inLevel = value.get<bool>();
+        } else if (key == "target") {
+            if (!a.hasWorldTarget) return makeError("unavailable", "until.target needs a resolved hit result");
+            u.target = value.is_string() ? json{{"type", value}} : value;
+            if (!u.target.is_object()) return makeError("bad_args", "until.target must describe a block or entity");
+            if (!u.target.contains("type")) {
+                if (u.target.contains("block")) u.target["type"] = "block";
+                else if (u.target.contains("entityId")) u.target["type"] = "entity";
+            }
+            if (u.target["type"] != "block" && u.target["type"] != "entity")
+                return makeError("bad_args", "until.target.type must be block or entity");
+            if (u.target.contains("block") && !a.hasBlockInspect)
+                return makeError("unavailable", "until.target.block needs block inspection");
+        } else return makeError("bad_args", "unknown until condition: " + key);
+    }
+    return nullptr;
+}
+
+struct MoveSample {
+    Vec3 pos;
+    uint64_t updates = 0;
+    std::optional<uint64_t> levelTick;
+    std::string screen;
+    json target;
+};
+
+bool sampleMove(void* ci, GameAnchors const& a, MoveUntil const& u, MoveSample& sample) {
+    auto* player = localPlayer(ci, a);
+    if (!player) return false;
+    auto* state = readField<void*>(player, a.actorStateVectorOff);
+    if (!isSanePtr(state)) return false;
+    sample.pos = readField<Vec3>(state, 0);
+    sample.updates = gUpdateTicks.load(std::memory_order_relaxed);
+    if (a.levelTick) {
+        json world;
+        appendWorldState(world, player, a);
+        sample.levelTick.reset();
+        if (world.contains("levelTick")) sample.levelTick = world["levelTick"].get<uint64_t>();
+    }
+    if (!u.screen.empty()) sample.screen = callGetTopScreenName(ci, a.ciGetTopScreenNameVa);
+    if (!u.target.is_null()) sample.target = worldTarget(player, a);
+    return true;
+}
+
+bool reached(MoveUntil const& u, MoveSample const& at, double moved, uint64_t tick, uint64_t elapsed) {
+    if ((u.distance > 0 && moved >= u.distance) || (u.position && std::hypot(at.pos.x - u.x, at.pos.z - u.z) <= u.within)
+        || (u.tick && tick >= *u.tick) || (u.ticks && elapsed >= *u.ticks)
+        || (!u.screen.empty() && at.screen == u.screen) || u.inLevel.value_or(false)) return true;
+    if (u.target.is_null()) return false;
+    for (auto const& [key, value] : u.target.items()) {
+        if (!at.target.contains(key) || at.target[key] != value) return false;
+    }
+    return true;
+}
+
+json moveUntil(BeddGameOps& ops, GameAnchors const& a, MoveOverride& move, MoveUntil const& u, GameOpClient const& client) {
+    MoveSample start, at;
+    MoveCleanup cleanup{move};
+    uint64_t previous;
+    {
+        std::lock_guard lock(gInputMutex);
+        previous = gMoveGeneration;
+    }
+    move.deadline = Clock::now() + std::chrono::milliseconds(u.timeoutMs);
+    std::string err;
+    json result{{"ok", false}, {"via", "hooks"}, {"active", false}, {"reached", false}};
+    for (;;) {
+        bool const initial = !move.generation;
+        bool const ran = remainingMs(move.deadline) > 0 && ops.runOnGameThread([&](void* ci) {
+            if (!sampleMove(ci, a, u, at)) {
+                result.update(makeError("not_in_level", "input until: not in a world"));
+                return;
+            }
+            std::lock_guard lock(gInputMutex);
+            if (initial ? previous != gMoveGeneration : !ownsMoveLocked(move)) {
+                result.update(makeError("busy", "input until: the move was released or replaced"));
+                return;
+            }
+            if (Clock::now() >= move.deadline) return;
+            if (client.closed()) {
+                result.update(makeError("busy", "input until: client disconnected"));
+                return;
+            }
+            if (initial) {
+                start = at;
+                move.generation = ++gMoveGeneration;
+                gMoveOverride = move;
+                return;
+            }
+            bool const level = start.levelTick && at.levelTick;
+            auto const tick = level ? *at.levelTick : at.updates;
+            auto const first = level ? *start.levelTick : start.updates;
+            auto const elapsed = tick - std::min(tick, first);
+            auto const moved = std::hypot(at.pos.x - start.pos.x, at.pos.z - start.pos.z);
+            result["ticks"] = elapsed;
+            result["moved"] = std::round(moved * 100) / 100;
+            result["position"] = {{"x", at.pos.x}, {"y", at.pos.y}, {"z", at.pos.z}};
+            if (reached(u, at, moved, tick, elapsed)) {
+                gMoveOverride = {};
+                result["ok"] = result["reached"] = true;
+            }
+        }, remainingMs(move.deadline), err, &client);
+        if (result.contains("code") || result["ok"] == true) return result;
+        if (!ran && Clock::now() < move.deadline && (client.closed() || !ops.isReady())) {
+            result.update(makeError("busy", "input until: cancelled"));
+            return result;
+        }
+        if (!ran || Clock::now() >= move.deadline) {
+            result.update(makeError("timeout", "input until: not there within timeoutMs"));
+            return result;
+        }
+    }
+}
+
+} // namespace
+
+nlohmann::json BeddGameOps::opInput(nlohmann::json const& req, GameOpClient const& client) {
     GameAnchors const a = getAnchors();
     if (!a.canInput || !isReady() || !gInputHooked.load(std::memory_order_acquire)) {
         return makeError("unavailable", "input op unavailable (RawMoveInput anchors or CIUS::tick hook not ready)");
     }
 
     bool const hasAction = req.contains("move") || req.contains("jump") || req.contains("sneak")
-                        || req.contains("sprint") || req.contains("ttlMs") || req.contains("clear");
+                        || req.contains("sprint") || req.contains("ttlMs") || req.contains("clear") || req.contains("until");
 
     if (!hasAction) {
         bool active = false;
@@ -1482,10 +1841,16 @@ nlohmann::json BeddGameOps::opInput(nlohmann::json const& req) {
         };
     }
 
+    MoveUntil until;
+    if (req.contains("until")) {
+        if (!a.canWorld) return makeError("unavailable", "input until needs world observations");
+        if (auto error = parseMoveUntil(req, a, until); !error.is_null()) return error;
+    }
     if (req.contains("clear") && req["clear"].is_boolean() && req["clear"].get<bool>()) {
         {
             std::lock_guard lock(gInputMutex);
-            gMoveOverride.active = false;
+            ++gMoveGeneration;
+            gMoveOverride = {};
         }
         return json{
             {"ok",     true   },
@@ -1542,7 +1907,8 @@ nlohmann::json BeddGameOps::opInput(nlohmann::json const& req) {
         if (rawTtl == 0) {
             {
                 std::lock_guard lock(gInputMutex);
-                gMoveOverride.active = false;
+                ++gMoveGeneration;
+                gMoveOverride = {};
             }
             return json{
                 {"ok",     true   },
@@ -1555,9 +1921,12 @@ nlohmann::json BeddGameOps::opInput(nlohmann::json const& req) {
     }
 
     next.active   = true;
+    next.owner    = client.id;
+    if (req.contains("until")) return moveUntil(*this, a, next, until, client);
     next.deadline = Clock::now() + std::chrono::milliseconds(ttlMs);
     {
         std::lock_guard lock(gInputMutex);
+        next.generation = ++gMoveGeneration;
         gMoveOverride = next;
     }
 
@@ -1728,10 +2097,12 @@ nlohmann::json BeddGameOps::opButton(nlohmann::json const& req) {
                 json held;
                 {
                     std::lock_guard lock(gButtonMutex);
+                    if (btnIdx == 0) ++gAttackGeneration;
                     gHeldButtons[btnIdx] = {};
                     held                 = heldButtonNamesLocked();
                 }
                 dispatchButtonEdgeOnGameThread(ci, a, btnIdx, false);
+                gButtonChanged.notify_all();
                 out = json{
                     {"ok",     true   },
                     {"button", btnName},
@@ -1764,11 +2135,14 @@ nlohmann::json BeddGameOps::opButton(nlohmann::json const& req) {
             {
                 std::lock_guard lock(gButtonMutex);
                 auto& h          = gHeldButtons[btnIdx];
+                h                = {};
+                if (btnIdx == 0) h.generation = ++gAttackGeneration;
                 h.down           = true;
                 h.hasAutoRelease = (holdTicks > 0);
                 h.releaseAtTick  = (holdTicks > 0) ? (curTick + static_cast<uint64_t>(holdTicks)) : 0u;
                 held             = heldButtonNamesLocked();
             }
+            gButtonChanged.notify_all();
 
             out = json{
                 {"ok",        true     },
@@ -1784,6 +2158,135 @@ nlohmann::json BeddGameOps::opButton(nlohmann::json const& req) {
     );
     if (!ran) return makeError("timeout", err);
     return out;
+}
+
+nlohmann::json BeddGameOps::opDig(nlohmann::json const& req, GameOpClient const& client) {
+    auto const a = getAnchors();
+    if (!isReady() || !canDig(a))
+        return makeError("unavailable", "dig needs block verification and both attack callbacks");
+    int timeoutMs = 10000;
+    if (req.contains("timeoutMs")) {
+        if (!req["timeoutMs"].is_number_integer()) return makeError("bad_args", "timeoutMs must be an integer");
+        timeoutMs = static_cast<int>(std::clamp<int64_t>(req["timeoutMs"].get<int64_t>(), 100, 60000));
+    }
+    auto dig = std::make_shared<DigHold>();
+    dig->owner = client.id;
+    dig->deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
+    DigCleanup cleanup{*dig};
+    uint64_t previous;
+    {
+        std::lock_guard lock(gButtonMutex);
+        previous = gAttackGeneration;
+    }
+    std::optional<BlockPos> requested;
+    std::string err;
+    if (req.contains("block")) {
+        auto const& b = req["block"];
+        for (auto key : {"x", "y", "z"}) {
+            if (!b.contains(key) || !b[key].is_number_integer() || b[key] < INT32_MIN || b[key] > INT32_MAX)
+                return makeError("bad_args", "block must be {x, y, z} (integers)");
+        }
+        requested = BlockPos{b["x"].get<int32_t>(), b["y"].get<int32_t>(), b["z"].get<int32_t>()};
+        if (!a.canLook) return makeError("unavailable", "dig with a block needs look");
+        std::optional<Vec3> eye;
+        if (!runOnGameThread([&](void* ci) {
+                auto* player = localPlayer(ci, a);
+                auto* state = player ? readField<void*>(player, a.actorStateVectorOff) : nullptr;
+                if (isSanePtr(state)) eye = readField<Vec3>(state, 0);
+            }, remainingMs(dig->deadline), err, &client)) return makeError(client.closed() ? "busy" : "timeout", err);
+        if (!eye) return makeError("not_in_level", "dig: not in a world");
+        auto const [x, y, z] = *requested;
+        double const dx = x + 0.5 - eye->x, dy = y + 0.5 - eye->y, dz = z + 0.5 - eye->z;
+        double const yaw = std::atan2(-dx, dz) * 180.0 / std::numbers::pi;
+        double const pitch = -std::atan2(dy, std::hypot(dx, dz)) * 180.0 / std::numbers::pi;
+        if (client.closed()) return makeError("busy", "dig: client disconnected");
+        int const left = remainingMs(dig->deadline);
+        if (left <= 0) return makeError("timeout", "dig: timed out before aiming");
+        auto look = opLook({{"yaw", yaw}, {"pitch", pitch}, {"timeoutMs", std::min(left, 5000)}});
+        if (!look.value("ok", false)) return look;
+        auto const settle = gUpdateTicks.load() + 2;
+        auto const limit = std::min(dig->deadline, Clock::now() + std::chrono::seconds(1));
+        while (gUpdateTicks.load() < settle && Clock::now() < limit) {
+            if (client.closed() || !isReady()) return makeError("busy", "dig: aiming cancelled");
+            std::this_thread::sleep_until(std::min(limit, Clock::now() + std::chrono::milliseconds(5)));
+        }
+    }
+
+    json error;
+    if (remainingMs(dig->deadline) <= 0) return makeError("timeout", "dig: timed out before attack");
+    bool const ran = runOnGameThread([&](void* ci) {
+        auto* player = localPlayer(ci, a);
+        if (!player) {
+            error = makeError("not_in_level", "dig: not in a world");
+            return;
+        }
+        if (reinterpret_cast<CiBoolFn>(a.ciIsShowingMenuVa)(ci)) {
+            error = makeError("busy", "dig: a screen is open");
+            return;
+        }
+        AndroidHitResult hit{};
+        if (!a.probeHitResult(player, hit)) {
+            error = makeError("unavailable", "dig: hit result unavailable");
+            return;
+        }
+        if (hit.mType != 0) {
+            error = makeError("refused", "dig: no block is targeted");
+            return;
+        }
+        dig->pos = std::to_array(hit.mBlock);
+        dig->source = dimensionSource(player, a);
+        auto const block = inspectBlock(dig->source, a, dig->pos);
+        if (!block) {
+            error = makeError("unavailable", "dig: cannot inspect the targeted block");
+            return;
+        }
+        if ((requested && *requested != dig->pos) || block->air) {
+            error = makeError("refused", "dig: the requested block is obstructed or out of reach");
+            error["target"] = blockCoords(dig->pos);
+            return;
+        }
+        dig->name = block->name;
+        std::lock_guard lock(gButtonMutex);
+        if (previous != gAttackGeneration || client.closed() || !isReady()) {
+            error = makeError("busy", "dig: attack cancelled");
+            return;
+        }
+        if (Clock::now() >= dig->deadline) {
+            error = makeError("timeout", "dig: timed out before attack");
+            return;
+        }
+        auto& attack = gHeldButtons[0];
+        bool const press = !attack.down;
+        attack = {};
+        attack.down = true;
+        attack.owner = dig->owner;
+        attack.generation = dig->generation = ++gAttackGeneration;
+        dig->startTick = gUpdateTicks.load();
+        attack.dig = dig;
+        if (press) dispatchButtonEdgeOnGameThread(ci, a, 0, true);
+        gButtonChanged.notify_all();
+    }, remainingMs(dig->deadline), err, &client);
+    if (!ran) return makeError(client.closed() ? "busy" : "timeout", err);
+    if (!error.is_null()) return error;
+
+    std::unique_lock lock(gButtonMutex);
+    while (ownsAttackLocked(*dig) && isReady() && !client.closed() && Clock::now() < dig->deadline) {
+        gButtonChanged.wait_until(lock, std::min(dig->deadline, Clock::now() + std::chrono::milliseconds(10)));
+    }
+    DigEnd end = dig->end;
+    if (end == DigEnd::Holding)
+        end = ownsAttackLocked(*dig) && Clock::now() >= dig->deadline ? DigEnd::Timeout : DigEnd::Cancelled;
+    json result{{"ok", end == DigEnd::Broken}, {"broken", end == DigEnd::Broken},
+                {"block", blockCoords(dig->pos)}, {"ticks", dig->ticks}};
+    switch (end) {
+    case DigEnd::Broken: break;
+    case DigEnd::Timeout: result.update(makeError("timeout", "dig: the block did not break within timeoutMs")); break;
+    case DigEnd::Moved: result.update(makeError("refused", "dig: the crosshair left the block before it broke")); break;
+    case DigEnd::Left: result.update(makeError("not_in_level", "dig: the player left the world")); break;
+    case DigEnd::Unavailable: result.update(makeError("unavailable", "dig: cannot verify the original block")); break;
+    default: result.update(makeError("busy", "dig: the attack was cancelled or replaced")); break;
+    }
+    return result;
 }
 
 BeddGameOps& gameOps() {

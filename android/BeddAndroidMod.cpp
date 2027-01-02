@@ -499,7 +499,8 @@ private:
         state->callbacks.runSettings = [](nlohmann::json const& req) {
             return bedd::android::gameOps().opSettings(req);
         };
-        state->callbacks.runInput    = [](nlohmann::json const& req) { return bedd::android::gameOps().opInput(req); };
+        state->callbacks.runInput = [](auto const& req, auto const& client) { return bedd::android::gameOps().opInput(req, client); };
+        state->callbacks.runDig   = [](auto const& req, auto const& client) { return bedd::android::gameOps().opDig(req, client); };
         state->callbacks.runAction   = [](nlohmann::json const& req) {
             return bedd::android::gameOps().opAction(req);
         };

@@ -2,6 +2,8 @@
 #include "MiniPng.h"
 #include "SymbolProbe.h"
 
+#include <poll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -19,6 +21,18 @@
 #include <nlohmann/json.hpp>
 
 namespace bedd::android {
+
+// The message callback runs on the socket reader. Peek without consuming the next frame
+// so a waiting operation can also see a peer close before the read loop resumes.
+static bool clientClosed(ws::Connection const& conn) {
+    if (conn.closed()) return true;
+    pollfd fd{conn.fd(), POLLIN | POLLRDHUP, 0};
+    if (::poll(&fd, 1, 0) <= 0) return false;
+    if (fd.revents & (POLLERR | POLLHUP | POLLRDHUP | POLLNVAL)) return true;
+    uint8_t first = 0;
+    auto const n = ::recv(fd.fd, &first, 1, MSG_PEEK | MSG_DONTWAIT);
+    return n == 0 || (n == 1 && (first & 0x0f) == 8);
+}
 
 std::string formatIso8601UtcNow() {
     auto        now = std::chrono::system_clock::now();
@@ -214,7 +228,7 @@ ws::Handlers makeRpcHandlers(std::shared_ptr<RuntimeState> state) {
             st.reason = "game ops status callback is not configured";
             return st;
         };
-        auto dispatchGameOp = [&](std::function<nlohmann::json(nlohmann::json const&)> const& fn, char const* opName) {
+        auto dispatchGameOp = [&](auto const& fn, char const* opName, auto const&... args) {
             if (!fn) {
                 resp["ok"]    = false;
                 resp["code"]  = "unavailable";
@@ -222,7 +236,7 @@ ws::Handlers makeRpcHandlers(std::shared_ptr<RuntimeState> state) {
                 conn->sendText(resp.dump());
                 return;
             }
-            nlohmann::json result = fn(req);
+            nlohmann::json result = fn(req, args...);
             if (result.is_object()) {
                 for (auto& [k, v] : result.items()) {
                     resp[k] = std::move(v);
@@ -255,6 +269,10 @@ ws::Handlers makeRpcHandlers(std::shared_ptr<RuntimeState> state) {
                     resp["features"] = *it;
                 }
             }
+            auto const status = getGameOpsStatus();
+            resp["features"]["worldTarget"] = status.worldTarget && state->callbacks.runWorld;
+            resp["features"]["inputUntil"]  = status.inputUntil && state->callbacks.runInput;
+            resp["features"]["dig"]         = status.dig && state->callbacks.runDig;
             resp["client"]      = {
                 {"w",      sz.width },
                 {"h",      sz.height},
@@ -294,6 +312,10 @@ ws::Handlers makeRpcHandlers(std::shared_ptr<RuntimeState> state) {
                 "symbols",
                 "close",
             });
+            if (resp["features"]["dig"] == true) {
+                resp["ops"].push_back("dig");
+                resp["modes"]["bedboo"].push_back("dig");
+            }
             conn->sendText(resp.dump());
             return;
         }
@@ -721,8 +743,10 @@ ws::Handlers makeRpcHandlers(std::shared_ptr<RuntimeState> state) {
             return;
         }
 
-        if (op == "input") {
-            dispatchGameOp(state->callbacks.runInput, "input");
+        if (op == "input" || op == "dig") {
+            auto const& fn = op == "dig" ? state->callbacks.runDig : state->callbacks.runInput;
+            GameOpClient client{conn->id(), [conn] { return clientClosed(*conn); }};
+            dispatchGameOp(fn, op.c_str(), client);
             return;
         }
 
