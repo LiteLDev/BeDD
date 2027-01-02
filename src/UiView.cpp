@@ -189,9 +189,9 @@ std::string screenName(Screen const& s) {
     return s.route.substr(0, s.route.find('?'));
 }
 
-std::shared_ptr<Tree> readTree(WalkOptions const& opt, int timeoutMs, bool dom, json& error) {
+std::shared_ptr<Tree> readTree(WalkOptions const& opt, int timeoutMs, bool dom, json& error, ObservationBudget budget) {
     auto tree = std::make_shared<Tree>();
-    if (!runOnClientThread([tree, opt] { *tree = walk(opt); }, std::chrono::milliseconds(timeoutMs))) {
+    if (!runOnClientThread([tree, opt] { *tree = walk(opt); }, budget.until(timeoutMs))) {
         error = fail("not_ready", "the client thread did not read the UI within the timeout (still loading?)");
         return nullptr;
     }
@@ -207,7 +207,13 @@ std::shared_ptr<Tree> readTree(WalkOptions const& opt, int timeoutMs, bool dom, 
         for (size_t i = 0; i < t.screens.size(); ++i)
             if (t.screens[i].kind == "oreui" && t.screens[i].root >= 0) ore = static_cast<int>(i);
         if (ore >= 0) {
-            json d = oreUiOp({{"timeoutMs", timeoutMs}, {"maxNodes", 4000}, {"maxText", 120}});
+            json d = budget.limited() ? observeOre(budget, timeoutMs)
+                                      : oreUiOp({{"timeoutMs", timeoutMs}, {"maxNodes", 4000}, {"maxText", 120}});
+            if (budget.limited() && (d.is_null() || !d.value("ok", false))) {
+                // A missing page would make every DOM control look as if it had disappeared.
+                error = fail("not_ready", "the page was not read during observation");
+                return nullptr;
+            }
             if (d.value("ok", false)) spliceDom(t, static_cast<size_t>(ore), d);
             else t.screens[static_cast<size_t>(ore)].domError = d.value("error", std::string("not read"));
         }
@@ -370,12 +376,6 @@ std::vector<std::string> capLines(std::vector<std::string> lines, int max, std::
         lines = std::move(kept);
     }
     return lines;
-}
-
-std::string joinLines(std::vector<std::string> const& lines) {
-    std::string view;
-    for (auto const& l : lines) view += l + "\n";
-    return view;
 }
 
 json linesReply(std::vector<std::string> lines, int max, std::string const& more) {
@@ -717,8 +717,8 @@ std::vector<std::string> frontLines(Tree const& t) {
     return viewLines(t, json::object(), t.active);
 }
 
-bool frontRead(int timeoutMs, uint64_t& front, std::string& screen, std::vector<std::string>& lines, json& error) {
-    auto tree = readTree(WalkOptions{}, std::clamp(timeoutMs, 100, 30000), true, error);
+bool frontRead(ObservationBudget budget, int timeoutMs, uint64_t& front, std::string& screen, std::vector<std::string>& lines, json& error) {
+    auto tree = readTree(WalkOptions{}, timeoutMs, true, error, budget);
     if (!tree) return false;
     Tree const& t = *tree;
     if (t.active >= 0) {

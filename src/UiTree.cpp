@@ -3,12 +3,14 @@
 // timeout). This file holds that job queue and the node fields every reply uses; UiView.cpp builds
 // the replies, UiActions.cpp acts on refs.
 #include "UiTree.h"
+#include "UiOre.h"
 #include "VersionCompat.h"
 
 #include "BeDD.h"
 
 #include <cmath>
 #include <condition_variable>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -30,13 +32,15 @@ using namespace std::chrono_literals;
 // Client-thread jobs
 // ---------------------------------------------------------------------------------------------
 struct Job {
-    std::function<void()> fn;
-    bool                  done = false, ran = false, cancelled = false; // guarded by gJobsMutex
+    std::function<void()>   fn;
+    ObservationBudget::Time deadline;
+    bool                    done = false, ran = false, cancelled = false; // guarded by gJobsMutex
 };
 
 std::mutex                        gJobsMutex;
 std::condition_variable           gJobsCv;
 std::vector<std::shared_ptr<Job>> gJobs;           // guarded by gJobsMutex
+std::shared_future<json>          gOreRead;         // guarded by gJobsMutex
 bool                              gRunning = false; // the frame hook is installed (gJobsMutex)
 std::atomic<bool>                 gHooked{false};
 
@@ -141,15 +145,39 @@ json nodeJson(Node const& n, POINT client) {
     return j;
 }
 
-bool runOnClientThread(std::function<void()> fn, std::chrono::milliseconds timeout) {
-    auto job = std::make_shared<Job>();
-    job->fn  = std::move(fn);
+bool runOnClientThread(std::function<void()> fn, ObservationBudget::Time deadline) {
+    auto job      = std::make_shared<Job>();
+    job->fn       = std::move(fn);
+    job->deadline = deadline;
     std::unique_lock lock(gJobsMutex);
-    if (!gRunning) return false;
+    if (!gRunning || ObservationBudget::Clock::now() >= deadline) return false;
     gJobs.push_back(job);
-    bool done = gJobsCv.wait_for(lock, timeout, [&] { return job->done; });
+    bool done = gJobsCv.wait_until(lock, deadline, [&] { return job->done; });
     if (!done) job->cancelled = true; // it captured what it writes by value: it may still run, harmlessly
     return done && job->ran;
+}
+
+// Ore reads serialize and may need to finish an in-flight script after timeout. Keep one
+// outstanding read alive through cleanup, without extending the action's wait or queuing more.
+json observeOre(ObservationBudget budget, int timeoutMs) {
+    auto const deadline = budget.until(timeoutMs);
+    std::shared_future<json> page;
+    try {
+        {
+            std::lock_guard lock(gJobsMutex);
+            if (!gRunning || !budget.canRead()) return nullptr;
+            if (gOreRead.valid() && gOreRead.wait_for(0ms) != std::future_status::ready) return nullptr;
+            page = gOreRead = std::async(std::launch::async, [deadline, timeoutMs]() -> json {
+                int ms = ObservationBudget{deadline}.remainingMs(timeoutMs);
+                if (!ms) return nullptr;
+                return oreUiOp({{"timeoutMs", ms}, {"maxNodes", 4000}, {"maxText", 120}}, deadline);
+            }).share();
+        }
+        if (page.wait_until(deadline) == std::future_status::ready) return page.get();
+    } catch (std::exception const&) {
+        return nullptr;
+    }
+    return nullptr;
 }
 
 namespace {
@@ -166,7 +194,7 @@ void drainJobs() {
         bool run;
         {
             std::lock_guard lock(gJobsMutex);
-            run = !job->cancelled;
+            run = !job->cancelled && ObservationBudget::Clock::now() < job->deadline;
         }
         bool ran = false;
         if (run) {
@@ -180,7 +208,7 @@ void drainJobs() {
         {
             std::lock_guard lock(gJobsMutex);
             job->done = true;
-            job->ran  = ran;
+            job->ran  = ran && ObservationBudget::Clock::now() <= job->deadline;
         }
     }
     gJobsCv.notify_all();
@@ -220,13 +248,16 @@ void startUi() {
 }
 
 void stopUi() {
+    std::shared_future<nlohmann::json> page;
     {
         std::lock_guard lock(ui::gJobsMutex);
         ui::gRunning = false;
+        page = std::move(ui::gOreRead);
         for (auto& job : ui::gJobs) job->done = true; // never ran: the waiter answers not_ready
         ui::gJobs.clear();
     }
     ui::gJobsCv.notify_all();
+    if (page.valid()) page.wait();
     if (ui::gHooked) {
         HookPause pause;
         UiFrameHook::unhook(false);

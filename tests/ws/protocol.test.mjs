@@ -418,6 +418,27 @@ describe('BeDD WebSocket protocol', { skip }, () => {
       await c.close();
     }
   });
+  it('ui: zero observation leaves a targeted mouse move unverified', { skip: !isClient }, async (t) => {
+    const c = await Client.open();
+    try {
+      const tree = await c.request({ op: 'ui', format: 'json' });
+      assert.equal(tree.ok, true, JSON.stringify(tree));
+      const target = Object.values(tree.nodes).find(({ source, state, bounds: b }) =>
+        source.kind !== 'oreui' && state.visible && b.w > 0 && b.h > 0 &&
+        b.x + b.w / 2 >= 1 && b.x + b.w / 2 < tree.client.w - 1 &&
+        b.y + b.h / 2 >= 1 && b.y + b.h / 2 < tree.client.h - 1);
+      if (!target) return t.skip('no visible control in the window');
+      const r = await c.request({ op: 'mouse', action: 'move', ref: target.ref, observeMs: 0 });
+      assert.equal(r.ok, true, JSON.stringify(r));
+      assert.equal(r.ref, target.ref);
+      assert.equal(r.outcome, 'unverified');
+      assert.equal(r.changed, false);
+      assert.equal(r.target, null);
+      for (const field of ['screen', 'revision', 'view', 'diff']) assert.equal(r[field], undefined);
+    } finally {
+      await c.close();
+    }
+  });
   it('ui: an action by find names its target, or refuses', { skip: !isClient }, async () => {
     const c = await Client.open();
     try {

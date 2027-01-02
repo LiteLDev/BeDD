@@ -30,11 +30,11 @@ using json = nlohmann::json;
 int timeoutOf(json const& req) { return std::clamp(req.value("timeoutMs", 3000), 100, 30000); }
 
 // The live tree of scene `scene` and the screens above it (what can cover it); dom: with the page.
-std::shared_ptr<Tree> liveTree(json const& req, uint64_t scene, bool dom, json& error) {
+std::shared_ptr<Tree> liveTree(json const& req, uint64_t scene, bool dom, json& error, ObservationBudget budget = {}) {
     WalkOptions opt;
     opt.fromScene        = scene;
     opt.includeInvisible = true;
-    return readTree(opt, timeoutOf(req), dom, error);
+    return readTree(opt, timeoutOf(req), dom, error, budget);
 }
 
 int findLive(Tree const& t, StoredNode const& s) {
@@ -220,40 +220,22 @@ void copyTiming(json const& from, json& to) {
 // observeMs), the target's line as it is now (null: gone), the screen in front with its revision
 // and, when another screen came to the front, its view (as {op:"ui"} gives it), else what changed.
 json after(json const& req, Target const& tg, json r) {
-    using clock      = std::chrono::steady_clock;
+    using Clock = ObservationBudget::Clock;
     auto const limit = std::chrono::milliseconds(std::clamp(req.value("observeMs", 150), 0, 5000));
-    auto const start = clock::now();
-    bool const dom   = tg.stored.kind == "dom";
-    Tree const& was  = *tg.tree;
-    std::string const before = digest(was);
-    std::shared_ptr<Tree> now;
-    std::string           outcome;
-    for (;;) {
-        json err;
-        now = liveTree(req, tg.stored.sceneId, dom, err); // runs on the next frame
-        if (!now) {
-            outcome = "unverified";
-            break;
-        }
-        if (now->nodes.empty()) {
-            outcome = "closed";
-            break;
-        }
-        if (digest(*now) != before) {
-            // A label shows typed text, a screen fills in, a frame or two after the first change.
-            json settleErr;
-            if (auto again = liveTree(req, tg.stored.sceneId, dom, settleErr)) now = std::move(again);
-            outcome = now->nodes.empty() ? "closed" : "changed";
-            break;
-        }
-        auto left = limit - (clock::now() - start);
-        if (left <= clock::duration::zero()) {
-            outcome = "unchanged";
-            break;
-        }
-        // Each read is a job on the client thread (and, on an Ore UI page, a script): not every frame.
-        std::this_thread::sleep_for(std::min<clock::duration>(left, std::chrono::milliseconds(30)));
-    }
+    ObservationBudget const budget{Clock::now() + limit};
+    bool const dom = tg.stored.kind == "dom";
+    Tree const& was = *tg.tree;
+    std::string const before = limit.count() ? digest(was) : std::string{};
+    auto [now, outcome] = observe(
+        budget,
+        [&](ObservationBudget window) {
+            json err;
+            return liveTree(req, tg.stored.sceneId, dom, err, window);
+        },
+        [&](Tree const& t) { return digest(t) != before; },
+        Clock::now,
+        [](auto until) { std::this_thread::sleep_until(until); }
+    );
     bool const live = now && !now->nodes.empty();
     r["ok"]         = true;
     r["ref"]        = tg.stored.ref;
@@ -282,7 +264,7 @@ json after(json const& req, Target const& tg, json r) {
         lines           = frontLines(*now);
     } else {
         json err;
-        if (!frontRead(timeoutOf(req), front, screen, lines, err)) return r;
+        if (!now || !budget.canRead() || !frontRead(budget, timeoutOf(req), front, screen, lines, err)) return r;
     }
     r["screen"]   = screen;
     json view     = viewReply(lines, json::object());
@@ -291,17 +273,7 @@ json after(json const& req, Target const& tg, json r) {
         r["view"] = view["view"];
     } else if (reuse && outcome == "changed") {
         // The same screen in front, read the same way before and after: only what changed on it.
-        auto d = diffLines(frontLines(was), lines);
-        if (!d.empty()) {
-            if (d.size() > 40) {
-                size_t cut = d.size() - 40;
-                d.resize(40);
-                d.push_back("... " + std::to_string(cut) + " more changes: read again with {\"op\":\"ui\",\"since\":\"" + view["revision"].get<std::string>() + "\"}");
-            }
-            std::string text;
-            for (auto const& l : d) text += l + "\n";
-            r["diff"] = text;
-        }
+        addActionDiff(r, diffLines(frontLines(was), lines), lines);
     }
     return r;
 }
