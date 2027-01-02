@@ -113,6 +113,8 @@ json run(json step, clock::time_point deadline) {
     } else if (op == "timescale") {
         if (left < 50ms) return timeout();
         if (!step.contains("timeoutMs")) limit = std::min(limit, 2000ms);
+    } else if (op == "dig" || (op == "input" && step.contains("until"))) {
+        if (!step.contains("timeoutMs")) limit = std::min(limit, 10000ms);
     } else if (!step.contains("timeoutMs")) {
         limit = std::min(limit, 5000ms);
     }

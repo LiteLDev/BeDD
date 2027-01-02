@@ -490,17 +490,22 @@ json digAttack(json const& block, std::chrono::steady_clock::time_point deadline
         }
     } cleanup{c};
     gQueue.push_back(c);
-    while (!c->cancelled && !c->dig->disconnected() && Clock::now() < deadline) {
+    bool inWorld = worldPose().inLevel;
+    while (inWorld && !c->cancelled && !c->dig->disconnected() && Clock::now() < deadline) {
         if (c->done && (!c->reply.value("ok", false) || c->dig->reason)) break;
         gApplied.wait_until(lock, std::min(deadline, Clock::now() + 10ms));
+        inWorld = worldPose().inLevel;
     }
     if (!c->done) {
+        if (!inWorld) return fail("not_in_level", "dig: the player left the world");
         if (c->cancelled || c->dig->disconnected()) return fail("busy", "dig: cancelled before attack");
         return fail("timeout", "dig: timed out before attack");
     }
     if (!c->reply.value("ok", false)) return std::move(c->reply);
     auto const& d = *c->dig;
-    c->reply["reason"] = d.reason ? d.reason : (d.disconnected() ? "disconnected" : "timeout");
+    if (d.reason) c->reply["reason"] = d.reason;
+    else if (!inWorld) c->reply["reason"] = "noPlayer";
+    else c->reply["reason"] = d.disconnected() ? "disconnected" : "timeout";
     c->reply["ticks"] = clientTicks() - d.startTick;
     return std::move(c->reply);
 }

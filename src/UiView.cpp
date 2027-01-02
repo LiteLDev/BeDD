@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <deque>
 #include <memory>
@@ -438,10 +439,9 @@ bool findRevision(std::string const& since, std::vector<std::string>& out) {
     }
     if (since.size() < 2 || since[0] != 'r') return false;
     uint64_t id = 0;
-    for (size_t i = 1; i < since.size(); ++i) {
-        if (!std::isdigit(static_cast<unsigned char>(since[i]))) return false;
-        id = id * 10 + static_cast<uint64_t>(since[i] - '0');
-    }
+    auto const end = since.data() + since.size();
+    auto const [ptr, ec] = std::from_chars(since.data() + 1, end, id);
+    if (ec != std::errc{} || ptr != end) return false;
     for (auto const& r : gRevs)
         if (r.id == id) {
             out = r.lines;
