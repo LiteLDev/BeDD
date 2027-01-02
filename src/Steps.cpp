@@ -36,7 +36,7 @@ constexpr auto    kBudget     = std::chrono::seconds(60);
 // `observe`, the tap, the manager link and nested batches are not steps.
 std::unordered_set<std::string> const kStepOps{
     "key", "text", "mouse", "raw", "release", "flush", "focus", "ui", "look", "input", "slot", "action", "button", "settings",
-    "send", "stack", "timescale", "join", "wait",
+    "send", "stack", "timescale", "join", "wait", "dig",
 };
 
 // A step's own reply fields worth returning (the rest stays out of a batch's reply).

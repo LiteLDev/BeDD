@@ -4081,7 +4081,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     private static readonly HashSet<string> StepOps =
     [
         "key", "text", "mouse", "raw", "release", "flush", "focus", "ui", "look", "input", "slot", "action", "button", "settings",
-        "send", "stack", "timescale", "join", "wait",
+        "send", "stack", "timescale", "join", "wait", "dig",
     ];
     private static readonly string[] StepKeep =
     [
