@@ -635,7 +635,7 @@ components:
         - `stopped`: BeDD is unloading (the game closes).
         - `join_failed`: the client gave up joining and shows why.
         - `not_allowed`: the host is off this PC and config `loopbackOnly` keeps the game from it (not in `allowHosts`).
-        - `unavailable`: a game hook the op needs did not install (see the game log).
+        - `unavailable`: a game hook the op needs did not install (see the game log), or the Android proxy could not decode a screenshot to cut its `region`.
         - `no_client`: the client instance does not exist yet.
         - `remote`: the world is on a server this game does not host (its speed cannot change from here).
         - `server_led`: that server runs BeDD and leads the game speed: change it there.
@@ -1730,7 +1730,7 @@ components:
         - `{op:"ui", ref}`: that control and everything below it, nothing folded.
         - `{op:"ui", ref, detail:true}`: `node`, every field of that control (UiNode, plus `ancestors`).
         - `{op:"ui", format:"json"}`: the tree as objects, for programs (`nodes` by ref, `roots`,
-          `screens`, `active`).
+          `screens`, `active`). With `find`, only the matching nodes and the nodes above them.
 
         A ref names one control (scene + path) for as long as its screen is on the stack, across reads
         and connections; it is never moved to another control.
@@ -1790,7 +1790,11 @@ components:
               action: { type: string, description: 'Action: the action done.' }
               ref: { type: string, description: 'Action: the target.' }
               point: { $ref: '#/components/schemas/Point' }
-              changed: { type: boolean, description: 'Action: whether any text, state, place or the screen in front changed.' }
+              changed: { type: boolean, description: 'Action: whether any text, state, place or the screen in front changed (false when the UI could not be read again: see `outcome`).' }
+              outcome:
+                type: string
+                enum: [changed, unchanged, closed, unverified]
+                description: 'Action: `changed`/`unchanged` as read after observeMs; `closed`: the target''s screen left the stack; `unverified`: the UI could not be read again, so nothing is known about the result.'
               target: { type: [string, 'null'], description: 'Action: the target''s line now; null when it is gone.' }
               snapshot: { type: string, description: 'json: a name for this read (informational).' }
               tick: { type: integer, description: 'json: client ticks seen.' }
@@ -2055,7 +2059,11 @@ components:
       description: |
         Windows: PrintWindow (`PW_RENDERFULLCONTENT`) of the game window, encoded with WIC; works
         while the window is covered or off screen. Android: ADB `screencap` by default, or in-game
-        native EGL framebuffer capture when `preferNative: true` or `source: "egl"` in hybrid mode.
+        native EGL framebuffer capture when `preferNative: true` or `source: "egl"` in hybrid mode; the
+        proxy crops, scales and encodes the picture with the same defaults as Windows (JPEG, quality
+        80, at most 960 px wide). With `path`, the Android proxy writes the file instead of returning
+        `data`, unchanged unless `format`, `quality`, `maxWidth` or `region` is given. Android sends
+        the base64 once, in `data`; `compact: false` also repeats it in `base64`.
         Costly for an agent: prefer `world` or `ui`.
       tags: [{ $ref: '#/components/tags/input' }]
       payload:
@@ -2064,10 +2072,12 @@ components:
         properties:
           id: { $ref: '#/components/schemas/Id' }
           op: { const: screenshot }
-          format: { type: string, enum: [png, jpeg], default: png }
-          quality: { type: integer, minimum: 1, maximum: 100, description: 'JPEG quality.' }
-          maxWidth: { type: integer, minimum: 1, default: 960, description: 'Scaled down to at most this width.' }
+          format: { type: string, enum: [png, jpeg], default: jpeg }
+          quality: { type: integer, minimum: 1, maximum: 100, default: 80, description: 'JPEG quality.' }
+          maxWidth: { type: integer, minimum: 0, default: 960, description: 'Scaled down to at most this width (0: full size; never scaled up).' }
           region: { $ref: '#/components/schemas/Rect' }
+          path: { type: string, description: 'Android only: write the picture to this file and reply without `data`.' }
+          compact: { type: boolean, default: true, description: 'Android only: `false` also repeats the base64 in `base64`.' }
           preferNative: { type: boolean, default: false, description: 'Android hybrid only: prefer native EGL capture over ADB `screencap`.' }
           source: { type: string, enum: [auto, egl, adb], description: 'Android only: capture backend (`auto`, `egl` native hook, or `adb` screencap).' }
       examples:
@@ -2083,7 +2093,7 @@ components:
         allOf:
           - $ref: '#/components/schemas/Reply'
           - type: object
-            required: [width, height, format, data]
+            required: [width, height, format]
             properties:
               width: { type: integer }
               height: { type: integer }
@@ -2092,7 +2102,10 @@ components:
               format: { type: string, enum: [png, jpeg] }
               bytes: { type: integer, description: 'Encoded image size in bytes.' }
               source: { type: string, enum: [win32, egl, adb], description: 'Capture backend that produced the image (e.g. `egl` or `adb` on Android).' }
+              region: { allOf: [{ $ref: '#/components/schemas/Rect' }], description: 'The crop in client pixels, before scaling.' }
               data: { type: string, contentEncoding: base64 }
+              base64: { type: string, contentEncoding: base64, description: 'Android with `compact: false`: the same as `data`.' }
+              path: { type: string, description: 'Android with `path`: the file written.' }
     inputDoneReply:
       name: inputDone
       title: input op reply
