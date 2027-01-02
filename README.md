@@ -138,6 +138,9 @@ larger, and pixel coordinates can change when the layout shifts.
 3. **Simulated input**, last resort: `key`, `text`, `mouse`, `raw`, `release`, `flush`, `focus`, `window`,
    `screenshot`.
 
+Send the actions you already know in one request, and let the game tell you when it is ready instead of polling:
+`await call('steps', { steps: [{ op: 'ui', action: 'click', find: 'Play' }, { op: 'wait', until: { screen: '/play/all' } }], observe: { ui: {} } })`.
+
 Protocol: [`spec/bedd.asyncapi.yaml`](spec/bedd.asyncapi.yaml) (AsyncAPI 3.0) and the
 [WebSocket reference](https://levimc.org/BeDD/reference/websocket).
 

@@ -418,6 +418,70 @@ describe('BeDD WebSocket protocol', { skip }, () => {
       await c.close();
     }
   });
+  it('ping lists features; world takes fields', { skip: !isClient }, async () => {
+    const c = await Client.open();
+    try {
+      const p = await c.request({ op: 'ping' });
+      for (const f of ['steps', 'wait', 'uiSince', 'uiFind', 'worldFields']) assert.ok(p.features.includes(f), f);
+      const w = await c.request({ op: 'world', fields: ['inLevel', 'topScreen', 'player.eye'] });
+      if (w.code === 'disabled') return;
+      assert.equal(w.ok, true, JSON.stringify(w));
+      // player is null outside a world, else only its eye.
+      assert.deepEqual(Object.keys(w).filter((k) => k !== 'id').sort(), ['inLevel', 'ok', 'player', 'topScreen']);
+      if (w.player) assert.deepEqual(Object.keys(w.player), ['eye']);
+      const bad = await c.request({ op: 'world', fields: ['nope'] });
+      assert.equal(bad.code, 'bad_args');
+    } finally {
+      await c.close();
+    }
+  });
+  it('steps: checks every step first, runs in order, stops at a failure, observes', { skip: !isClient }, async () => {
+    const c = await Client.open();
+    try {
+      const nothing = await c.request({ op: 'steps', steps: [{ op: 'flush' }, { op: 'world' }] });
+      assert.equal(nothing.ok, false);
+      assert.equal(nothing.code, 'bad_args');
+      assert.equal(nothing.failedStep, 1);
+      assert.equal(nothing.executed, 0);
+      const nested = await c.request({ op: 'steps', steps: [{ op: 'steps', steps: [{ op: 'flush' }] }] });
+      assert.equal(nested.code, 'bad_args');
+      const two = await c.request({ op: 'steps', steps: [{ op: 'flush' }, { op: 'wait', until: { ms: 30 } }], observe: { ui: {} } });
+      assert.equal(two.ok, true, JSON.stringify(two));
+      assert.equal(two.executed, 2);
+      assert.equal(two.results.length, 2);
+      assert.ok(two.results[1].waitedMs >= 30);
+      assert.equal(typeof two.observation.ui, 'object');
+      const stop = await c.request({
+        op: 'steps',
+        steps: [{ op: 'ui', action: 'click', find: 'no control is called this 9f1c' }, { op: 'flush' }],
+      });
+      assert.equal(stop.ok, false);
+      assert.equal(stop.code, 'not_found');
+      assert.equal(stop.failedStep, 0);
+      assert.equal(stop.executed, 1);
+    } finally {
+      await c.close();
+    }
+  });
+  it('wait: holds until the conditions hold, or times out with what it saw', { skip: !isClient }, async () => {
+    const c = await Client.open();
+    try {
+      const t0 = Date.now();
+      const slept = await c.request({ op: 'wait', until: { ms: 100 } });
+      assert.equal(slept.ok, true, JSON.stringify(slept));
+      assert.ok(Date.now() - t0 >= 90);
+      const never = await c.request({ op: 'wait', until: { ui: { find: 'no control is called this 9f1c' } }, timeoutMs: 300 });
+      assert.equal(never.ok, false);
+      assert.equal(never.code, 'timeout');
+      assert.equal(typeof never.last, 'object');
+      const absent = await c.request({ op: 'wait', until: { ui: { find: 'no control is called this 9f1c', present: false } }, timeoutMs: 3000 });
+      assert.equal(absent.ok, true, JSON.stringify(absent));
+      const unknown = await c.request({ op: 'wait', until: { soon: true } });
+      assert.equal(unknown.code, 'bad_args');
+    } finally {
+      await c.close();
+    }
+  });
   it('ui: zero observation leaves a targeted mouse move unverified', { skip: !isClient }, async (t) => {
     const c = await Client.open();
     try {
