@@ -15,8 +15,25 @@ internal sealed class AgentSession : IAsyncDisposable
     private readonly Func<IReadOnlyList<GameEndpoint>> _endpoints;
     private readonly Func<GameEndpoint, bool>? _preferred;
     private readonly TimeSpan _connectTimeout;
-    private GameClient? _control;
-    private GameClient? _observe;
+
+    private sealed class Selection(GameClient? control = null, string platform = "", bool disconnected = false) : IDisposable
+    {
+        public GameClient? Control { get; } = control;
+        public GameClient? Observe { get; set; }
+        public string Platform { get; } = platform;
+        public bool Disconnected { get; } = disconnected;
+        public HashSet<string> Features { get; } = new(StringComparer.Ordinal);
+        public string? Revision { get; set; }
+        public List<string>? Lines { get; set; }
+
+        public void Dispose()
+        {
+            Control?.Dispose();
+            Observe?.Dispose();
+        }
+    }
+
+    private Selection _current = new();
 
     public AgentSession(Func<IReadOnlyList<GameEndpoint>> endpoints, Func<GameEndpoint, bool>? preferred = null, TimeSpan? connectTimeout = null)
     {
@@ -25,14 +42,15 @@ internal sealed class AgentSession : IAsyncDisposable
         _connectTimeout = connectTimeout ?? TimeSpan.FromSeconds(10);
     }
 
-    public GameEndpoint? Selected { get; private set; }
-    public HashSet<string> Features { get; } = new(StringComparer.Ordinal);
-    public string Platform { get; private set; } = "";
+    public string ProtocolVersion { get; internal set; } = McpServer.LatestProtocol;
+    public GameEndpoint? Selected => _current.Control?.Endpoint;
+    public HashSet<string> Features => _current.Features;
+    public string Platform => _current.Platform;
     public bool Android => Platform == "android";
     // The revision of the last UI view this session saw (Windows: the baseline of the next `since`).
-    public string? LastRevision { get; set; }
+    public string? LastRevision { get => _current.Revision; set => _current.Revision = value; }
     // The last UI view this session saw (the baseline of the client-side diff).
-    public List<string>? LastUiLines { get; set; }
+    public List<string>? LastUiLines { get => _current.Lines; set => _current.Lines = value; }
 
     public IReadOnlyList<GameEndpoint> List() => _endpoints();
 
@@ -69,27 +87,45 @@ internal sealed class AgentSession : IAsyncDisposable
 
     public async Task SelectAsync(GameEndpoint endpoint, CancellationToken cancel)
     {
-        await DropAsync().ConfigureAwait(false);
-        Selected = endpoint;
-        LastUiLines = null;
-        LastRevision = null;
-        var control = await ControlAsync(cancel).ConfigureAwait(false);
-        var ping = await control.CallAsync(new JsonObject { ["op"] = "ping" }, TimeSpan.FromSeconds(10), cancel).ConfigureAwait(false);
-        Features.Clear();
-        if (ping["features"] is JsonArray features)
-            foreach (var f in features)
-                if (f is JsonValue v && v.TryGetValue(out string? s) && s is not null)
-                    Features.Add(s);
-        Platform = (string?)ping["platform"] ?? "windows";
+        var control = await ConnectNewAsync(endpoint, cancel).ConfigureAwait(false);
+        Selection next;
+        try
+        {
+            var ping = await control.CallAsync("ping", _connectTimeout, cancel).ConfigureAwait(false);
+            if (!GameClient.IsOk(ping) || !control.IsOpen)
+                throw new AgentError("the selected game failed its ping");
+            next = new Selection(control, (string?)ping["platform"] ?? "windows");
+            if (ping["features"] is JsonArray features)
+                foreach (var f in features)
+                    if (f is JsonValue v && v.TryGetValue(out string? s) && s is not null)
+                        next.Features.Add(s);
+            cancel.ThrowIfCancellationRequested();
+        }
+        catch
+        {
+            control.Dispose();
+            throw;
+        }
+        Interlocked.Exchange(ref _current, next).Dispose();
     }
 
     // The selected game, choosing one when none is: the one the command line named, or the only
     // running game client.
     public async Task<GameEndpoint> EnsureAsync(CancellationToken cancel)
     {
+        cancel.ThrowIfCancellationRequested();
+        if (_current.Disconnected)
+            throw Disconnected();
         var all = _endpoints();
-        if (Selected is { } selected && all.Any(e => e.Pid == selected.Pid && e.Url == selected.Url))
-            return selected;
+        if (_current.Control is { } control)
+        {
+            var selected = control.Endpoint;
+            if (control.IsOpen && all.Any(e => e.Pid == selected.Pid && e.Url == selected.Url &&
+                e.ProcessStartUtcTicks == selected.ProcessStartUtcTicks && e.Token == selected.Token))
+                return selected;
+            Interlocked.Exchange(ref _current, new Selection(disconnected: true)).Dispose();
+            throw Disconnected();
+        }
         var pick = _preferred is not null ? all.Where(_preferred).ToList() : all.Where(e => e.Kind == "client").ToList();
         if (pick.Count != 1)
             throw new AgentError(
@@ -98,48 +134,40 @@ internal sealed class AgentSession : IAsyncDisposable
         return pick[0];
     }
 
-    public async Task<GameClient> ControlAsync(CancellationToken cancel)
+    private static AgentError Disconnected() => new("the selected game disconnected; select a game again with game select");
+
+    public Task<GameClient> ControlAsync(CancellationToken cancel)
     {
-        if (_control is { IsOpen: true } open)
-            return open;
-        _control?.Dispose();
-        _control = null;
-        return _control = await ConnectNewAsync(cancel).ConfigureAwait(false);
+        cancel.ThrowIfCancellationRequested();
+        return _current.Control is { IsOpen: true } open ? Task.FromResult(open) : throw Disconnected();
     }
 
     public async Task<GameClient> ObserveAsync(CancellationToken cancel)
     {
-        if (_observe is { IsOpen: true } open)
+        var current = _current;
+        if (current.Control is not { IsOpen: true } control)
+            throw Disconnected();
+        if (current.Observe is { IsOpen: true } open)
             return open;
-        _observe?.Dispose();
-        _observe = null;
-        return _observe = await ConnectNewAsync(cancel).ConfigureAwait(false);
+        current.Observe?.Dispose();
+        return current.Observe = await ConnectNewAsync(control.Endpoint, cancel).ConfigureAwait(false);
     }
 
-    private async Task<GameClient> ConnectNewAsync(CancellationToken cancel)
+    private async Task<GameClient> ConnectNewAsync(GameEndpoint endpoint, CancellationToken cancel)
     {
-        var endpoint = Selected ?? throw new AgentError("no game selected");
         try
         {
             return await GameClient.ConnectAsync(endpoint, _connectTimeout, cancel).ConfigureAwait(false);
         }
-        catch (GameClientException e)
+        catch (GameClientException)
         {
-            throw new AgentError($"cannot reach game {Describe(endpoint)}: {e.Message}");
+            throw new AgentError($"cannot reach game {Describe(endpoint)}");
         }
     }
 
-    private async Task DropAsync()
+    public ValueTask DisposeAsync()
     {
-        var control = _control;
-        var observe = _observe;
-        _control = null;
-        _observe = null;
-        if (control is not null)
-            await control.DisposeAsync().ConfigureAwait(false);
-        if (observe is not null)
-            await observe.DisposeAsync().ConfigureAwait(false);
+        Interlocked.Exchange(ref _current, new Selection()).Dispose();
+        return ValueTask.CompletedTask;
     }
-
-    public async ValueTask DisposeAsync() => await DropAsync().ConfigureAwait(false);
 }

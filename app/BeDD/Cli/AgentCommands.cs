@@ -1,11 +1,14 @@
+using System.IO.Pipes;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using BeDD.Agent;
 using BeDD.Core;
+using Microsoft.Win32.SafeHandles;
 
 namespace BeDD.Cli;
 
-internal static class AgentCommands
+internal static partial class AgentCommands
 {
     [ModuleInitializer]
     internal static void Register() => Registry.Register(new Command
@@ -31,6 +34,39 @@ internal static class AgentCommands
 
     private static int Run(Ctx ctx)
     {
+        try { return ServeAsync(ctx).GetAwaiter().GetResult(); }
+        catch (CliError e) { return (int)e.Exit; }
+        catch (Exception e) when (e is IOException or ObjectDisposedException or OperationCanceledException)
+        {
+            return (int)ExitCode.Ok;
+        }
+        catch (Exception)
+        {
+            // The dispatcher may otherwise put a CLI error document on the protocol stream.
+            return (int)ExitCode.Failure;
+        }
+    }
+
+    [LibraryImport("kernel32.dll")]
+    private static partial nint GetStdHandle(int kind);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial uint GetFileType(nint handle);
+
+    private static Stream OpenOutput()
+    {
+        // Console streams suppress broken pipe errors on Windows. Detect a closed peer even
+        // when its stdin writer is still open. The process retains ownership of stdout.
+        const int StdOutput = -11;
+        const uint FileTypePipe = 3;
+        nint handle = GetStdHandle(StdOutput);
+        return GetFileType(handle) == FileTypePipe
+            ? new AnonymousPipeClientStream(PipeDirection.Out, new SafePipeHandle(handle, ownsHandle: false))
+            : Console.OpenStandardOutput();
+    }
+
+    private static async Task<int> ServeAsync(Ctx ctx)
+    {
         int? pid = ctx.Int("pid");
         string? instance = ctx.String("instance");
         string? label = ctx.String("label");
@@ -42,25 +78,23 @@ internal static class AgentCommands
                 (label is null || string.Equals(e.Label, label, StringComparison.OrdinalIgnoreCase));
         }
         using var stop = new CancellationTokenSource();
-        Console.CancelKeyPress += (_, e) =>
+        void OnCancel(object? sender, ConsoleCancelEventArgs e)
         {
             e.Cancel = true;
-            stop.Cancel();
-        };
-        var utf8 = new UTF8Encoding(false);
-        using var input = new StreamReader(Console.OpenStandardInput(), utf8);
-        using var output = new StreamWriter(Console.OpenStandardOutput(), utf8) { AutoFlush = false, NewLine = "\n" };
-        var session = new AgentSession(() => Discovery.List(prune: true), preferred);
+            try { stop.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
+        Console.CancelKeyPress += OnCancel;
         try
         {
-            new McpServer(session, ctx.Err).RunAsync(input, output, stop.Token).GetAwaiter().GetResult();
-        }
-        catch (OperationCanceledException)
-        {
+            using var input = Console.OpenStandardInput();
+            await using var output = new StreamWriter(OpenOutput(), new UTF8Encoding(false, true)) { NewLine = "\n" };
+            await using var session = new AgentSession(() => Discovery.List(prune: true), preferred);
+            await new McpServer(session, ctx.Err).RunAsync(input, output, stop.Token).ConfigureAwait(false);
         }
         finally
         {
-            session.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            Console.CancelKeyPress -= OnCancel;
         }
         return (int)ExitCode.Ok;
     }
