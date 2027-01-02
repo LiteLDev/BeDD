@@ -27,9 +27,9 @@ info:
        pipeline and network session: `world`, `look`, `input`, `slot`, `action`, `button`,
        `settings`, `send`, `stack`, `timescale`, `join`, `tap`. Small JSON in, small JSON out; this is what
        [bedboo](https://github.com/LiteLDev/bedboo)'s transport `bedd` uses.
-    2. **ui** (for menus and screens the bedboo ops do not cover): `ui` answers the screen in front
-       as one line per control (JSON UI and Ore UI alike) and acts on a control by its `ref` (click,
-       set text, scroll).
+    2. **ui** (for menus and screens the bedboo ops do not cover): `ui` reads the front screen
+       as text on Windows or ordered nodes on Android, compares revisions and acts on controls
+       by `ref` or `find`.
     3. **input** (the last resort): what a user does with a keyboard and mouse, plus screenshots:
        `key`, `text`, `mouse`, `raw`, `release`, `flush`, `focus`, `window`, `screenshot`.
        Screenshots and pixel coordinates cost an agent far more tokens than a `ui` view and break
@@ -384,7 +384,7 @@ operations:
     action: send
     channel: { $ref: '#/channels/v1' }
     title: ui
-    summary: Answers the screen in front as one line per control, or acts on a control by ref.
+    summary: Reads the front screen, compares revisions or acts on a control by ref or find.
     tags: [{ $ref: '#/components/tags/ui' }]
     messages: [{ $ref: '#/channels/v1/messages/uiRequest' }]
     reply:
@@ -639,10 +639,10 @@ components:
         - `no_client`: the client instance does not exist yet.
         - `remote`: the world is on a server this game does not host (its speed cannot change from here).
         - `server_led`: that server runs BeDD and leads the game speed: change it there.
-        - `bad_request`: the op cannot act on the request (an unknown `action`, a `ui` action without `ref`, `setText` without `text`, a binary message, `tap subscribe` / `manager attach` off a connection, `manager audio` / `manager input` from a connection that is not the attached manager).
+        - `bad_request`: the op cannot act on the request (an unknown `action`, a `ui` action without `ref` or `find`, `setText` without `text`, a binary message, `tap subscribe` / `manager attach` off a connection, `manager audio` / `manager input` from a connection that is not the attached manager).
         - `internal`: a `ui` action's input step answered unreadably (a bug: report it).
-        - `ambiguous`: a `ui` action's `find` matches several controls; `candidates` lists them with their refs.
-        - `not_found`: a `ui` action's `find` matches no control on the screen in front.
+        - `ambiguous`: `find` on a `ui` action or `mouse` matches several controls; `candidates` lists them with their refs.
+        - `not_found`: `find` on a `ui` action or `mouse` matches no control on the screen in front.
         - `stale_ref`: no such ref (its screen closed), or its control is gone or is another control now; `candidates` lists look-alike controls with their refs.
         - `occluded`: the control is hidden, outside the window, or covered at the point an action would hit (`occludedBy`).
         - `not_ready`: no UI to read yet (the game is loading, no scene), or the Ore UI page did not answer in time.
@@ -712,6 +712,19 @@ components:
           allOf: [{ $ref: '#/components/schemas/ErrorCode' }]
           description: 'Machine-readable error code. The Windows-hosted Android bridge/proxy (`android-bridge-0.2.0`) emits `unknown_op` for retired/unknown ops; direct Android native RPC (`BeddRpc.cpp`) emits `unsupported`; the Windows game mod omits `code` for unknown ops.'
         key: { $ref: '#/components/schemas/FeatureKey' }
+        candidates:
+          type: array
+          description: 'Matching controls for `ambiguous` or look-alikes for `stale_ref`.'
+          items:
+            oneOf:
+              - { type: string, description: 'Windows control line with ref.' }
+              - type: object
+                description: 'Android control.'
+                required: [ref, role, text]
+                properties:
+                  ref: { type: string }
+                  role: { type: string }
+                  text: { type: string }
       additionalProperties: true
 
     WindowInfo:
@@ -1723,11 +1736,14 @@ components:
         through the same virtual mouse and keyboard as the input ops.
 
         Android proxy: `source` selects JSON UI, Ore UI or UIAutomator. Reads return an ordered
-        `nodes` array. On JSON UI, `find` matches text, name or a string value (case-insensitive
-        substring) and keeps each ancestor once before its matches. Legacy `query`/`q` filters
-        are separate and do not select ancestors. A tap, click or scroll rereads the same source
-        after `observeMs`; an unreadable result gives `unverified` even if input succeeded.
-        Android refs refer to the last cached read.
+        `nodes` array and a monotonically increasing integer `revision`. On JSON UI, `find` matches
+        text, name or a string value (case-insensitive substring) and keeps each ancestor once
+        before its matches. Legacy `query`/`q` filters
+        are separate and do not select ancestors. Each connection has its own refs and keeps the
+        last 16 revisions. `since` accepts a prior integer revision or `"latest"` for this connection.
+        A comparison returns `changed` and a `diff` array in place of `nodes`. For `add` and `update`,
+        `index` is the zero-based position in the resulting `nodes` array. A missing or evicted base,
+        a different source or named scene, or a request with `full: true` returns `full: true` with ordered `nodes`.
 
         Windows read forms:
         - `{op:"ui"}`: `view`, the screens of `scope` as text. A header line `screen <name>` (an Ore UI
@@ -1748,17 +1764,31 @@ components:
         last revision this connection read or an action of it answered) answers only what changed since
         then: `changed`, and `diff` with one line per change, `+ <line>` (new), `- <line>` (gone),
         `~ <line>` (the control of that ref reads differently now). A revision no longer kept gives
-        the whole `view` with `full: true`.
+        `view` with `full: true`. The usual `maxNodes` cap applies to Windows text reads and their diffs.
 
         A Windows ref names one control (scene + path) for as long as its screen is on the stack, across reads
         and connections; it is never moved to another control.
 
-        Action forms: `ref`, or `find` (with `role` to narrow it): the one control on the screen in front
-        that takes an action and whose text, name or value is `find` (ignoring case), or contains it
-        when none is; `ambiguous` (with `candidates`) when several do, `not_found` when none does.
-        The reply comes once the UI changed (read again about every frame, then once more) or after
-        `observeMs`: `outcome`, the target's line, `screen`, `revision` and either `view` (another
-        screen came to the front) or `diff` (what changed on the same screen).
+        On both platforms, `ui` actions and `mouse` accept `ref` or `find` with an optional `role`.
+        Among actionable controls on the front screen, `find` tries case-insensitive exact matches
+        first, then case-insensitive substrings only if no exact match exists. Both check text,
+        name and value; Android also checks `ariaLabel` and `desc`.
+        No match gives `not_found`; multiple matches give `ambiguous` with `candidates`
+        (Windows control lines; Android objects with `ref`, `role` and `text`).
+
+        `observeMs` caps verification after input (default 150 ms, range 0–5000 ms).
+        Each read is bounded by the time remaining.
+        Stop at the deadline or on change; Windows may take one settling read within the budget.
+        Android taps, clicks and scrolls reread the same source. Zero or an unreadable result gives
+        `outcome: "unverified"` and `changed: false` even if input succeeded.
+
+        When the front screen can be read in time, Windows actions report the target line,
+        front `screen` and `revision`, with `view` on a
+        screen change or `diff` for changes on the same screen. Verified Android actions return
+        the unfiltered post-action `revision`, with `diff` on the same screen or `full: true` and
+        `nodes` for `closed`. For Windows actions and Android reads or actions with more than 40
+        changes, the reply includes the first 40 changes in `diff`, `truncated: true`, `full: true`
+        and the complete uncapped `view` (Windows) or `nodes` (Android). Use that full result.
       tags: [{ $ref: '#/components/tags/ui' }]
       payload:
         type: object
@@ -1770,10 +1800,16 @@ components:
           query: { type: string, description: 'Android only: filter by text, label or identifier; JSON UI also checks the name.' }
           q: { type: string, description: 'Android only: alias used when query is absent.' }
           scope: { type: string, default: active, description: '`active` (the screen in front), `all`, a screen name, or a screen id (`scene-...`).' }
-          find: { type: string, description: 'Read: only the lines containing it. Action: the control to act on, by its text.' }
+          find: { type: string, description: 'Read: substring filter; JSON UI trees include ancestors. Action: case-insensitive exact match before substring.' }
           role: { type: string, description: 'Action with `find`: only controls of this role (button, toggle, text_input, ...).' }
           ref: { type: string }
-          since: { type: string, description: 'Read: a revision (`r<n>` or `latest`): answer only what changed since it.' }
+          since:
+            description: 'Read: compare with a previous revision or the last revision on this connection.'
+            oneOf:
+              - { type: string, pattern: '^r[0-9]+$', description: 'Windows text revision.' }
+              - { type: integer, description: 'Android revision.' }
+              - { type: string, const: latest }
+          full: { type: boolean, default: false, description: 'Android read: force ordered `nodes` even with `since`.' }
           detail: { type: boolean, default: false }
           format: { type: string, enum: [text, json], default: text }
           maxNodes: { type: integer, minimum: 1, description: 'text: lines (default 80); json: nodes (default config `uiMaxNodes`).' }
@@ -1794,7 +1830,7 @@ components:
           submit: { type: boolean, default: false, description: 'setText: ENTER after.' }
           delayMs: { type: integer, minimum: 0, description: 'setText: between characters.' }
           notches: { type: integer, default: 1, description: 'scroll: wheel notches (positive scrolls down).' }
-          observeMs: { type: integer, minimum: 0, maximum: 5000, default: 150, description: 'The longest wait for the UI to change before the reply (it comes as soon as it changes).' }
+          observeMs: { type: integer, minimum: 0, maximum: 5000, default: 150, description: 'Maximum verification time after input, including individual reads. Zero gives `unverified`.' }
       examples:
         - name: read
           payload: { id: 20, op: ui }
@@ -1804,6 +1840,8 @@ components:
           payload: { id: 22, op: ui, action: click, ref: e1 }
         - name: type into a text box
           payload: { id: 23, op: ui, action: setText, ref: e53, text: My World }
+        - name: Android changes
+          payload: { id: 24, op: ui, source: jsonui, since: 12 }
     uiReply:
       name: ui
       title: ui reply
@@ -1813,12 +1851,33 @@ components:
           - $ref: '#/components/schemas/Reply'
           - type: object
             properties:
-              view: { type: string, description: 'Read (text) and `ref`: the lines. Action: present only when another screen (or Ore UI route) came to the front: its view.' }
+              view: { type: string, description: 'Windows text read or subtree. Actions include the view on a screen or route change and the uncapped view for over 40 changes.' }
               screen: { type: string, description: 'Read and action: the screen in front.' }
-              truncated: { type: boolean, description: 'maxNodes cut lines (text) or nodes (json).' }
-              revision: { type: string, description: 'Text read and action: the revision the view (the screen in front, for an action) is kept under.' }
-              full: { type: boolean, description: 'Read with `since`: false, only `diff`; true, that revision is no longer kept and `view` is whole.' }
-              diff: { type: string, description: 'Read with `since`, and an action on the same screen: one line per change (`+`, `-`, `~`).' }
+              truncated: { type: boolean, description: '`maxNodes` cut a read, or `diff` contains only the first 40 changes alongside the full result.' }
+              revision:
+                oneOf:
+                  - { type: string, pattern: '^r[0-9]+$', description: 'Windows text read or front screen after an action.' }
+                  - { type: integer, description: 'Android read or unfiltered view after a verified action. Increases monotonically per connection.' }
+              full: { type: boolean, description: 'True when `view` or `nodes` supplies the current state. If `diff` is also present, use the full result.' }
+              diff:
+                description: 'Changes since a read or on the same screen after an action.'
+                oneOf:
+                  - { type: string, description: 'Windows: one line per change (`+`, `-`, `~`).' }
+                  - type: array
+                    description: 'Android: ordered node changes.'
+                    maxItems: 40
+                    items:
+                      type: object
+                      required: [op, ref]
+                      properties:
+                        op: { type: string, enum: [add, remove, update] }
+                        ref: { type: string }
+                        node: { type: object, description: 'Resulting node when supplied.' }
+                        index: { type: integer, minimum: 0, description: 'Zero-based position in the resulting `nodes` array for `add` and `update`.' }
+                      oneOf:
+                        - properties: { op: { enum: [add, update] } }
+                          required: [node, index]
+                        - properties: { op: { const: remove } }
               node: { $ref: '#/components/schemas/UiNode' }
               action: { type: string, description: 'Action: the action done.' }
               ref: { type: string, description: 'Action: the target.' }
@@ -1827,7 +1886,7 @@ components:
               outcome:
                 type: string
                 enum: [changed, unchanged, closed, unverified]
-                description: 'Action: `changed`/`unchanged` as read after observeMs; `closed`: the target scene disappeared (Android: a verified empty tree or a different named scene); `unverified`: the UI could not be compared.'
+                description: 'Action: `changed`/`unchanged` during verification; `closed`: the target scene disappeared (Android: a verified empty tree or a different named scene); `unverified`: zero budget or the UI could not be compared.'
               target: { type: [string, 'null'], description: 'Action: the target''s line now; null when it is gone.' }
               snapshot: { type: string, description: 'json: a name for this read (informational).' }
               tick: { type: integer, description: 'json: client ticks seen.' }
@@ -1836,7 +1895,7 @@ components:
               active: { type: string, description: 'json: the id of the screen in front.' }
               roots: { type: array, items: { type: string }, description: 'json: refs of the root nodes.' }
               source: { type: string, enum: [jsonui, oreui, uiautomator], description: 'Android proxy: selected UI backend.' }
-              count: { type: integer, description: 'Android proxy: returned node count, including ancestors.' }
+              count: { type: integer, description: 'Android proxy: node count in the resulting view, including ancestors.' }
               nodes:
                 oneOf:
                   - type: object
@@ -1851,6 +1910,7 @@ components:
             id: 20
             ok: true
             screen: pause_screen
+            revision: r10
             truncated: false
             view: |
               screen pause_screen
@@ -1870,10 +1930,21 @@ components:
             outcome: changed
             target: '- button "Play" [e1]'
             screen: /play/all
+            revision: r11
             view: |
               screen /play/all (Ore UI)
               - button "Create new world" [e25]
               - button "My World 11/14/26" [e27]
+        - name: Android changes
+          payload:
+            id: 24
+            ok: true
+            source: jsonui
+            revision: 13
+            changed: true
+            diff:
+              - { op: remove, ref: n1 }
+              - { op: update, ref: n0, index: 0, node: { ref: n0, role: button, text: Play } }
 
     oreuiRequest:
       name: oreui
@@ -1981,9 +2052,11 @@ components:
       description: |
         Moves the virtual cursor (if a point or a node is given), then presses buttons or scrolls on the
         virtual GameInput mouse. A point is `x`,`y` (client pixels), `rx`,`ry` (fractions of the client
-        area) or `ref` (a point of a `ui` control: `anchor`, `offsetX`/`offsetY`; `stale_ref`, `occluded`;
-        the reply adds `outcome`, `changed`, `target`, `screen`, `revision` and `view` or `diff` as a
-        `ui` action does), or `find` (with `role`) for the control a `ui` action's `find` would pick.
+        area) or `ref` (a point of a `ui` control: `anchor`, `offsetX`/`offsetY`; `stale_ref`, `occluded`).
+        Both platforms also accept `find` with optional `role`, using the same case-insensitive exact
+        match before substring, `ambiguous` candidates and `not_found` errors as a `ui` action.
+        On Windows a UI target adds the same verification fields as a `ui` action, including `outcome`,
+        `changed`, `target`, `screen`, `revision` and any `view` or `diff`.
       tags: [{ $ref: '#/components/tags/input' }]
       payload:
         type: object
@@ -1999,6 +2072,8 @@ components:
           ref: { type: string }
           find: { type: string, description: 'The control with this text (as a `ui` action''s `find`).' }
           role: { type: string }
+          source: { type: string, enum: [auto, jsonui, oreui, uiautomator], default: auto, description: 'Android proxy: select the UI backend for `find`.' }
+          observeMs: { type: integer, minimum: 0, maximum: 5000, default: 150, description: 'Windows UI target: maximum verification time after input. Zero gives `unverified`.' }
           anchor: { type: string, default: center }
           offsetX: { type: integer, default: 0 }
           offsetY: { type: integer, default: 0 }

@@ -99,8 +99,8 @@ larger, and pixel coordinates can change when the layout shifts.
    console.log(await call('ping'), await call('world')); // modes on offer; screen and player
    ```
 
-2. **`ui`** for menus and screens bedboo does not cover: `await call('ui')` answers `{ok, view, screen, truncated}`,
-   one line per control, `[ref]` on what takes an action:
+2. **`ui`** for menus and screens bedboo does not cover. On Windows, `await call('ui')` returns
+   `{ok, view, screen, truncated, revision}`, one line per control, `[ref]` on what takes an action:
 
    ```
    screen start_screen
@@ -110,9 +110,31 @@ larger, and pixel coordinates can change when the layout shifts.
    under: toast_screen, debug_screen, cubemap_background_screen
    ```
 
-   `await call('ui', { action: 'click', ref: 'e1' })` clicks Play (also `setText`, `scroll`); `find: 'Play'` instead of
-   `ref` picks the control by its text. Each read answers a `revision`: `await call('ui', { since: 'latest' })` answers
-   only the lines that changed since then.
+   `await call('ui', { action: 'click', ref: 'e1' })` clicks Play. Windows also supports `setText` and `scroll`;
+   Android supports `tap` and `scroll`. On both platforms, `ui` actions and `mouse` also
+   accept `{ find: 'Play', role: 'button' }` in place of `ref`. `role` is optional. Matching ignores case and tries
+   exact matches before substrings. No match gives `not_found`; `ambiguous` lists `candidates` as Windows lines
+   or Android objects with `ref`, `role` and `text`.
+
+   `await call('ui', { since: 'latest' })` compares with this connection's last revision. You can also pass an
+   earlier `revision`. A missing or expired revision returns `full: true` with the current view.
+
+   - **Windows** keeps 16 text revisions (`'r12'`, etc.) across connections. `changed` reports whether the view
+     changed; `diff` lists changed lines (`+`, `-`, `~`). If the front screen can be read in time, actions return its revision and a diff
+     for changes on the same screen, or `view` when the screen changes.
+   - **Android** reads return ordered `nodes` and an increasing integer `revision`. Each connection has its own
+     refs and keeps 16 revisions. With `since`, `changed` and a `diff` array replace `nodes`; each change has
+     `op` (`add`, `remove` or `update`), `ref` and optionally `node`. For `add` and `update`, `index` is the
+     zero-based position in the resulting `nodes` array. Comparing across sources or named scenes, or requesting `full: true`,
+     returns `full: true` with `nodes`. Verified actions return the unfiltered post-action revision and a `diff`
+     on the same screen, or `full: true` with `nodes` for `outcome: 'closed'`.
+
+   For Windows actions and Android reads or actions with over 40 changes, `diff` contains the first 40. The same
+   reply includes `truncated: true`, `full: true` and the complete, uncapped `view` or `nodes`. Use that full result.
+
+   `observeMs` limits verification after input (default 150 ms, range 0–5000). Each read fits within the remaining
+   time. Verification stops at the deadline or on change; Windows may take one settling read, and Android keeps
+   the same source. Check `outcome`: `changed`, `unchanged`, `closed` or `unverified` (zero budget or unreadable UI).
 3. **Simulated input**, last resort: `key`, `text`, `mouse`, `raw`, `release`, `flush`, `focus`, `window`,
    `screenshot`.
 

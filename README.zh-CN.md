@@ -94,8 +94,8 @@ $second = "账号 B 的别名"
    console.log(await call('ping'), await call('world')); // modes on offer; screen and player
    ```
 
-2. **`ui`**，用于 bedboo 覆盖不到的菜单和界面：`await call('ui')` 回复 `{ok, view, screen, truncated}`，每个控件一行，
-   能执行动作的带 `[ref]`：
+2. **`ui`**，用于 bedboo 覆盖不到的菜单和界面。在 Windows 上，`await call('ui')` 返回
+   `{ok, view, screen, truncated, revision}`，每个控件一行，能执行动作的带 `[ref]`：
 
    ```
    screen start_screen
@@ -105,8 +105,28 @@ $second = "账号 B 的别名"
    under: toast_screen, debug_screen, cubemap_background_screen
    ```
 
-   `await call('ui', { action: 'click', ref: 'e1' })` 点击 Play（还有 `setText`、`scroll`）；用 `find: 'Play'` 代替 `ref`
-   可按文本选择控件。每次读取都会返回 `revision`：`await call('ui', { since: 'latest' })` 只返回此后变化的行。
+   `await call('ui', { action: 'click', ref: 'e1' })` 点击 Play。Windows 还支持 `setText` 和 `scroll`，Android 还支持
+   `tap` 和 `scroll`。两端的 `ui` 动作和 `mouse` 都可用 `{ find: 'Play', role: 'button' }` 代替 `ref`，其中 `role` 可选。
+   匹配时忽略大小写，先尝试完全匹配，无结果时再查子串。无匹配返回 `not_found`，多个匹配返回 `ambiguous`，
+   `candidates` 在 Windows 上列出控件文本行，在 Android 上列出带 `ref`、`role` 和 `text` 的对象。
+
+   `await call('ui', { since: 'latest' })` 与本连接上一次返回的版本比较。也可传入之前的 `revision`。
+   指定版本不存在或已过期时，返回 `full: true` 和当前视图。
+
+   - **Windows** 的所有连接共保留最近 16 个文本版本（如 `'r12'`）。`changed` 表示视图是否有变化，`diff` 逐行
+     列出变化（`+`、`-`、`~`）。动作在时限内读到前台界面后返回其版本；同一界面内的变化用 `diff` 表示，切换界面则返回 `view`。
+   - **Android** 读取时返回有序的 `nodes` 和单调递增的整数 `revision`。各连接的 `ref` 相互隔离，各自保留最近 16 个版本。
+     指定 `since` 后，通常返回 `changed` 和 `diff` 数组，省略 `nodes`。每项包含 `op`（`add`、`remove` 或 `update`）、
+     `ref` 和可选的 `node`。`add`、`update` 还包含 `index`，表示节点在变更后的 `nodes` 数组中的位置，从 0 开始。
+     比较的来源或场景名不同，或请求 `full: true` 时，返回 `full: true` 和 `nodes`。验证成功的动作返回操作后未经过滤的视图版本，
+     同一界面返回 `diff`，`outcome: 'closed'` 时返回 `full: true` 和 `nodes`。
+
+   Windows 动作、Android 读取或动作的变化超过 40 项时，`diff` 只列前 40 项。同一回复带有 `truncated: true`、
+   `full: true` 和完整、未截断的 `view` 或 `nodes`，直接使用这份完整结果即可。
+
+   `observeMs` 限定输入后的验证时间（默认 150 毫秒，范围 0–5000）。每次读取都受剩余时间限制，检测到变化或到期
+   即停止。Windows 可在期限内再读一次，等待界面稳定；Android 始终读取同一来源。`outcome` 为 `changed`、
+   `unchanged`、`closed` 或 `unverified`（时间设为 0 或无法读取界面）。
 3. **模拟输入**，最后手段：`key`、`text`、`mouse`、`raw`、`release`、`flush`、`focus`、`window`、`screenshot`。
 
 协议：[`spec/bedd.asyncapi.yaml`](spec/bedd.asyncapi.yaml)（AsyncAPI 3.0）和
