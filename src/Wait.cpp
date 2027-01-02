@@ -67,9 +67,11 @@ json parse(json const& req, Until& u) {
     if (!req.contains("until") || !req["until"].is_object() || req["until"].empty())
         return failWith("bad_args", "wait needs \"until\": {screen, inLevel, ui:{find, present}, tick, ticks, ms}");
     json const& j = req["until"];
-    for (auto const& [k, v] : j.items())
+    for (auto const& item : j.items()) {
+        std::string const& k = item.key();
         if (k != "screen" && k != "inLevel" && k != "ui" && k != "tick" && k != "ticks" && k != "ms")
             return failWith("bad_args", "unknown wait condition '" + k + "' (screen, inLevel, ui, tick, ticks, ms)");
+    }
     if (j.contains("screen")) {
         if (!j["screen"].is_string() || j["screen"].get<std::string>().empty()) return failWith("bad_args", "until.screen must be a screen name");
         u.hasScreen = true;
