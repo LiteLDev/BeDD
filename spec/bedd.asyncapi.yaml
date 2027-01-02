@@ -35,7 +35,10 @@ info:
        Screenshots and pixel coordinates cost an agent far more tokens than a `ui` view and break
        when the layout changes: use them only when the other two modes cannot do the job.
 
-    `ping`, `state`, `manager`, `close` and `symbols` belong to no mode (tag `system`).
+    `ping`, `state`, `manager`, `close`, `symbols`, `steps` and `wait` belong to no mode (tag
+    `system`). `steps` runs known requests of any mode in one round trip and reads the result once;
+    `wait` holds its reply until the game is in a state, instead of a caller polling. `ping`
+    `features` names what a game or proxy supports beyond its `modes`.
 
     ## Finding a game
 
@@ -108,6 +111,10 @@ channels:
       managerReply: { $ref: '#/components/messages/managerReply' }
       closeRequest: { $ref: '#/components/messages/closeRequest' }
       closeReply: { $ref: '#/components/messages/closeReply' }
+      stepsRequest: { $ref: '#/components/messages/stepsRequest' }
+      stepsReply: { $ref: '#/components/messages/stepsReply' }
+      waitRequest: { $ref: '#/components/messages/waitRequest' }
+      waitReply: { $ref: '#/components/messages/waitReply' }
       symbolsRequest: { $ref: '#/components/messages/symbolsRequest' }
       symbolsReply: { $ref: '#/components/messages/symbolsReply' }
       worldRequest: { $ref: '#/components/messages/worldRequest' }
@@ -211,6 +218,30 @@ operations:
       channel: { $ref: '#/channels/v1' }
       messages:
         - { $ref: '#/channels/v1/messages/closeReply' }
+        - { $ref: '#/channels/v1/messages/errorReply' }
+  steps:
+    action: send
+    channel: { $ref: '#/channels/v1' }
+    title: steps
+    summary: Runs requests in order in one round trip, stopping at the first that fails, then reads the result once.
+    tags: [{ $ref: '#/components/tags/system' }]
+    messages: [{ $ref: '#/channels/v1/messages/stepsRequest' }]
+    reply:
+      channel: { $ref: '#/channels/v1' }
+      messages:
+        - { $ref: '#/channels/v1/messages/stepsReply' }
+        - { $ref: '#/channels/v1/messages/errorReply' }
+  wait:
+    action: send
+    channel: { $ref: '#/channels/v1' }
+    title: wait
+    summary: Replies once the game is in a state (screen, world, UI text, tick), or on timeout.
+    tags: [{ $ref: '#/components/tags/system' }]
+    messages: [{ $ref: '#/channels/v1/messages/waitRequest' }]
+    reply:
+      channel: { $ref: '#/channels/v1' }
+      messages:
+        - { $ref: '#/channels/v1/messages/waitReply' }
         - { $ref: '#/channels/v1/messages/errorReply' }
   symbols:
     action: send
@@ -651,6 +682,7 @@ components:
         - `input_busy`: Android input queue full. Retry the entire batch after a short delay.
         - `batch_too_large`: split Android `manager input` into ordered batches of at most 512 events.
         - `upstream_unavailable`: the Android hybrid proxy is not currently connected to the in-game native mod WebSocket.
+        - `failed`: a `steps` step failed without a code of its own (its `error` says why).
         - `unknown_op`: returned by the Windows-hosted Android bridge/proxy (`android-bridge-0.2.0`) for retired or unknown operations (such as retired `op:"stream"`, even when connected to a legacy Android mod that still supports it). Direct Android native RPC (`BeddRpc.cpp`) falls back to `unsupported` instead, and the Windows game mod omits `code` for unknown ops.
       enum:
         - disabled
@@ -678,6 +710,7 @@ components:
         - input_busy
         - batch_too_large
         - upstream_unavailable
+        - failed
         - unknown_op
     FeatureKey:
       type: string
@@ -821,6 +854,10 @@ components:
                 allOf: [{ $ref: '#/components/schemas/Mode' }]
                 description: 'Recommended mode for this target (`bedboo` on Windows; `input` on Android).'
               modes: { $ref: '#/components/schemas/Modes' }
+              features:
+                type: array
+                items: { type: string }
+                description: 'What this target supports beyond its modes (absent on older builds): `steps`, `wait`, `uiSince` (`ui` `since`), `uiFind` (`ui` actions by `find`), `worldFields` (`world` `fields`). The Android proxy lists `steps` and `wait`.'
               platform: { type: string, enum: [windows, android], description: 'Target platform (omitted on legacy Windows builds; `android` on Android).' }
               androidMode: { type: string, enum: [vm, device], description: 'Android target mode: `vm` (emulator AVD) or `device` (physical ADB device).' }
               previewMode: { type: string, enum: [thumbnail, frame], description: 'Manager preview: `thumbnail` (DWM window thumbnail on Windows) or `frame` (scrcpy video on Android).' }
@@ -1102,6 +1139,131 @@ components:
       description: Sent before the game (or Android proxy) starts closing; the connection then closes with it.
       tags: [{ $ref: '#/components/tags/system' }]
       payload: { $ref: '#/components/schemas/Reply' }
+    stepsRequest:
+      name: steps
+      title: steps request
+      description: |
+        Runs `steps` (at most 64, 60 s in all) in order, each exactly as a request of its own, then
+        `observe`. Every step is checked first: one that cannot run (not an object, an unknown op, a
+        read such as `world` or a `ui` without `action`, a nested `steps`) runs nothing (`bad_args`
+        with `failedStep`, `executed: 0`). Steps: `key`, `text`, `mouse`, `raw`, `release`, `flush`,
+        `focus`, `ui` (an action), `look`, `input`, `slot`, `action`, `button`, `settings`, `send`,
+        `stack`, `timescale`, `join`, `wait`. The batch stops at the first step that fails; the reply
+        then fails with that step's `code` (`failed` when it has none) and `failedStep`. `observe`
+        runs after the last step that ran, also after a failure. On the Windows mod the batch holds
+        the input lock for its whole run, so no other connection's input lands between its steps.
+      tags: [{ $ref: '#/components/tags/system' }]
+      payload:
+        type: object
+        required: [op, steps]
+        properties:
+          id: { $ref: '#/components/schemas/Id' }
+          op: { const: steps }
+          steps:
+            type: array
+            minItems: 1
+            maxItems: 64
+            items: { type: object, required: [op], additionalProperties: true }
+          delayMs: { type: integer, minimum: 0, maximum: 2000, default: 0, description: 'Pause between steps.' }
+          verbose: { type: boolean, default: false, description: 'Each step''s whole reply in `results` (else `ok` and the fields that tell what happened).' }
+          observe:
+            type: object
+            description: 'Read once after the last step: `world` (a `world` request, e.g. `{fields}`) and/or `ui` (a `ui` read; `{}` is `since: "latest"` on Windows).'
+            properties:
+              world: { type: object }
+              ui: { type: object }
+      examples:
+        - name: type a world name and create it
+          payload:
+            id: 40
+            op: steps
+            steps:
+              - { op: ui, action: setText, find: World name, text: Test, observeMs: 0 }
+              - { op: ui, action: click, find: Create }
+              - { op: wait, until: { inLevel: true }, timeoutMs: 30000 }
+            observe: { world: { fields: [topScreen, player.eye] } }
+    stepsReply:
+      name: steps
+      title: steps reply
+      tags: [{ $ref: '#/components/tags/system' }]
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Reply'
+          - type: object
+            properties:
+              executed: { type: integer, description: 'Steps run (with the one that failed).' }
+              failedStep: { type: integer, description: 'On failure: the index of the step that failed (or could not run).' }
+              results:
+                type: array
+                items: { type: object, additionalProperties: true }
+                description: 'Per step run: `ok`, and `code`, `error`, `outcome`, `screen`, `target`, `ref`, `diff`, `view`, `revision`, `slot`, `yaw`, `pitch`, `waitedMs`, `line`, `candidates` when its reply had them.'
+              ms: { type: integer, description: 'How long the steps took.' }
+              observation:
+                type: object
+                description: 'The replies of the `observe` reads, without `id` and `ok`.'
+                properties:
+                  world: { type: object, additionalProperties: true }
+                  ui: { type: object, additionalProperties: true }
+    waitRequest:
+      name: wait
+      title: wait request
+      description: |
+        Replies once every condition of `until` holds at once, or with `timeout` (and `last`, what was
+        seen) after `timeoutMs`. `screen`: the screen in front, as `world` `topScreen` or as `ui` names
+        it (an Ore UI route). `inLevel`: in a world with a local player, or not (config `gameHooks`).
+        `ui`: `{find, present}`, a visible control or text on the screen in front contains `find`
+        (ignoring case; `present: true`, the default) or none does (config `ui`). `tick`: the client
+        tick count reached it; `ticks`: that many client ticks from now. `ms`: at least that long.
+        World conditions are read about every frame, UI ones about every 50 ms. Windows: read-only,
+        it runs beside other requests. The Android proxy reads `screen`, `ui` and `ms` (others:
+        `unsupported`).
+      tags: [{ $ref: '#/components/tags/system' }]
+      payload:
+        type: object
+        required: [op, until]
+        properties:
+          id: { $ref: '#/components/schemas/Id' }
+          op: { const: wait }
+          until:
+            type: object
+            minProperties: 1
+            properties:
+              screen: { type: string }
+              inLevel: { type: boolean }
+              ui:
+                type: object
+                required: [find]
+                properties:
+                  find: { type: string }
+                  present: { type: boolean, default: true }
+              tick: { type: integer, minimum: 0 }
+              ticks: { type: integer, minimum: 0 }
+              ms: { type: integer, minimum: 0 }
+          timeoutMs:
+            allOf: [{ $ref: '#/components/schemas/TimeoutMs' }]
+            default: 5000
+            maximum: 60000
+      examples:
+        - name: the pause screen is open
+          payload: { id: 41, op: wait, until: { screen: pause_screen }, timeoutMs: 2000 }
+        - name: a toast is gone
+          payload: { id: 42, op: wait, until: { ui: { find: Saving, present: false } } }
+    waitReply:
+      name: wait
+      title: wait reply
+      tags: [{ $ref: '#/components/tags/system' }]
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Reply'
+          - type: object
+            properties:
+              waitedMs: { type: integer }
+              inLevel: { type: boolean }
+              topScreen: { type: string }
+              tick: { type: integer }
+              screen: { type: string, description: 'The screen in front as `ui` names it, when the UI was read.' }
+              line: { type: string, description: 'With `ui` `present`: the line of the first control or text that matched.' }
+              last: { type: object, additionalProperties: true, description: 'On timeout: what was seen last.' }
     symbolsRequest:
       name: symbols
       title: symbols request
@@ -1176,9 +1338,15 @@ components:
         properties:
           id: { $ref: '#/components/schemas/Id' }
           op: { const: world }
+          fields:
+            type: array
+            items: { type: string }
+            description: 'Only these fields of the reply, nested as in it (`topScreen`, `player.eye`, ...); one under a null `player` stays null; an unknown one is `bad_args`.'
       examples:
         - name: world
           payload: { id: 3, op: world }
+        - name: where the player looks from
+          payload: { id: 4, op: world, fields: [inLevel, player.eye, player.rot] }
     worldReply:
       name: world
       title: world reply

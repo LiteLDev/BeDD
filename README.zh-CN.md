@@ -129,6 +129,9 @@ $second = "账号 B 的别名"
    `unchanged`、`closed` 或 `unverified`（时间设为 0 或无法读取界面）。
 3. **模拟输入**，最后手段：`key`、`text`、`mouse`、`raw`、`release`、`flush`、`focus`、`window`、`screenshot`。
 
+已知的动作放进一个请求里一起发送，并让游戏在就绪时回复，而不是轮询：
+`await call('steps', { steps: [{ op: 'ui', action: 'click', find: 'Play' }, { op: 'wait', until: { screen: '/play/all' } }], observe: { ui: {} } })`。
+
 协议：[`spec/bedd.asyncapi.yaml`](spec/bedd.asyncapi.yaml)（AsyncAPI 3.0）和
 [WebSocket 参考](https://levimc.org/zh-Hans/BeDD/reference/websocket)。
 
