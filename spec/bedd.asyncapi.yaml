@@ -881,6 +881,10 @@ components:
                   Windows and connected hybrid proxies also list `worldFields`. Direct Android native
                   RPC reports a map of hook flags instead (e.g. `canWorld`, `levelTick`, `dimension`).
                   The proxy merges enabled flag names or upstream feature lists into its own list.
+                  Windows clients list `worldTarget`, `inputUntil` and `dig` (`gameHooks` required).
+                  Android hybrid lists these only when enabled upstream; `hasHeldItem` indicates the
+                  selected stack can be read. Missing or disabled `inputUntil` or `dig` makes the
+                  proxy reject the corresponding action with `unsupported`, including in `steps`.
               nativeFeatures:
                 type: object
                 additionalProperties: { type: boolean }
@@ -1182,6 +1186,9 @@ components:
         already sent may still take effect. A timeout between steps names the next step and excludes
         it from `executed`. On Windows the batch holds the input lock throughout, including for
         `look` and `input`; independent reads and standalone `wait` requests can still run.
+        `input.until` and `dig` use the shorter of their own timeout and the remaining batch budget.
+        Compact results keep `reached`, `moved`, `broken`, `block`, `target` and `ticks` when present;
+        use `verbose: true` for the full reply including the final movement `position`.
       tags: [{ $ref: '#/components/tags/system' }]
       payload:
         type: object
@@ -1387,6 +1394,8 @@ components:
           payload: { id: 3, op: world }
         - name: where the player looks from
           payload: { id: 4, op: world, fields: [inLevel, player.eye, player.rot] }
+        - name: selected stack and crosshair hit
+          payload: { id: 5, op: world, fields: [player.heldItem, player.target] }
     worldReply:
       name: world
       title: world reply
@@ -1395,6 +1404,8 @@ components:
         Android hybrid: the proxy keeps the native fields and adds `topScreen` from `screen`,
         `inLevel` from `inGame && localPlayer`, `tick` and `player`. It maps `pos` to `player.eye`,
         `rot` to `player.rot` and `slot` to `player.slot`; unavailable player data stays null.
+        The proxy preserves native `heldItem` and `target`, exposing them under `player` as well.
+        A native hit with `type: none` becomes `player.target: null` on the proxy.
         Both `world.fields` and `steps.observe.world.fields` project this combined snapshot.
         Direct native RPC returns the native snapshot only. Optional fields such as `dimension`
         and `levelTick` require a live player and the corresponding hook.
@@ -1425,7 +1436,7 @@ components:
                   slot: { type: [integer, 'null'] }
                   heldItem:
                     type: [object, 'null']
-                    description: 'The stack in the selected hotbar slot; null when it is empty.'
+                    description: 'The selected stack; null when empty or unavailable. Check `hasHeldItem` on Android.'
                     properties:
                       name: { type: string, description: 'The item''s type name, e.g. `minecraft:stone_pickaxe`.' }
                       count: { type: integer }
@@ -1438,8 +1449,14 @@ components:
                       y: { type: integer }
                       z: { type: integer }
                       face: { type: string, enum: [down, up, north, south, west, east, unknown], description: 'block: the face the crosshair is on.' }
-                      runtimeId: { type: integer, description: 'entity' }
-                      entityType: { type: string, description: 'entity: its type name, e.g. `minecraft:cow`.' }
+                      runtimeId: { type: integer, description: 'Windows entity runtime ID, when resolved.' }
+                      entityType: { type: string, description: 'Windows entity type, e.g. `minecraft:cow`.' }
+                      entityId: { type: integer, description: 'Android local entity ID, distinct from a network runtime ID.' }
+                      block: { type: string, description: 'Android block name when available.' }
+                      pos: { type: array, items: { type: integer }, minItems: 3, maxItems: 3, description: 'Android block coordinates.' }
+                      hitPos: { type: array, items: { type: number }, minItems: 3, maxItems: 3, description: 'Android hit coordinates.' }
+              heldItem: { type: [object, 'null'], description: 'Android native stack, as in player.heldItem.' }
+              target: { type: [object, 'null'], description: 'Android native hit result, including type: none for a miss.' }
               tick: { type: integer, description: 'Windows client ticks; Android proxy uses `levelTick`, falling back to `ticks` only when `levelTick` is absent.' }
               dimension: { type: integer, description: 'Android: current dimension ID, when available.' }
               levelTick: { type: integer, minimum: 0, description: 'Android: current level tick, when available.' }
@@ -1503,9 +1520,11 @@ components:
       name: input
       title: input request
       description: |
-        Config key `gameHooks`. Without fields: a probe. A dead-man switch: the override ends `ttlMs`
-        after the request (or after `ttlTicks` client ticks), on `ttlMs:0` and on `release`. It
-        outlives the connection that set it (a one-shot caller may send it and hang up).
+        Config key `gameHooks`. Without fields: a probe. A timed override without `until` can
+        outlive its connection. It ends after `ttlMs` (or `ttlTicks` on Windows), on `ttlMs:0`
+        or on `release`. With `until`, closing the caller's connection cancels the pending move
+        without clearing a replacement. Android hybrid requires `inputUntil`; loss of the native
+        connection returns `upstream_unavailable`.
       tags: [{ $ref: '#/components/tags/bedboo' }]
       payload:
         type: object
@@ -1522,29 +1541,49 @@ components:
           jump: { type: boolean }
           sneak: { type: boolean }
           sprint: { type: boolean }
-          ttlMs: { type: integer, minimum: 0, maximum: 60000, default: 300 }
-          ttlTicks: { type: integer, minimum: 1, maximum: 1200, description: 'Not with ttlMs (bad_args).' }
+          ttlMs: { type: integer, minimum: 0, maximum: 60000, default: 300, description: 'Android defaults to 3000 and clamps positive values to 50–30000.' }
+          ttlTicks: { type: integer, minimum: 1, maximum: 1200, description: 'Windows only. Not with ttlMs (bad_args).' }
           until:
             type: object
             description: |
               The request waits: the override lives until the player has moved `distance` blocks
               (horizontally) from where it started, is within `within` blocks (default 0.5) of
-              `position` {x, z}, or `ticks` client ticks passed, whichever comes first; then it ends
+              `position` {x, z}, or `ticks` ticks passed, whichever comes first; then it ends
               and the reply says where the player got (`reached`, `moved`, `ticks`, `position`). Not
               with ttlMs or ttlTicks. It fails with `timeout` after timeoutMs, `busy` when a `release`
               or another `input` ended or replaced the override first, `not_in_level` when the client
-              left the world.
+              left the world. Windows uses client ticks. Android uses level ticks when available,
+              otherwise native update counts. Android also accepts `tick`, `screen`, `inLevel`
+              and `target` conditions. Leaving the world always fails, even with `inLevel: false`.
+              Android accepts `pos` as an alias for `position` and an optional top-level `within`
+              inside `until`. Supply the position and radius only once. Do not combine with `clear`.
             minProperties: 1
             properties:
               distance: { type: number, exclusiveMinimum: 0 }
               position:
-                type: object
-                required: [x, z]
-                properties:
-                  x: { type: number }
-                  z: { type: number }
-                  within: { type: number, exclusiveMinimum: 0, default: 0.5 }
+                oneOf:
+                  - type: object
+                    required: [x, z]
+                    properties:
+                      x: { type: number }
+                      z: { type: number }
+                      within: { type: number, exclusiveMinimum: 0, default: 0.5 }
+                  - { type: array, minItems: 2, maxItems: 3, items: { type: number }, description: 'Android: [x,z] or [x,y,z].' }
+              pos: { $ref: '#/components/messages/inputRequest/payload/properties/until/properties/position' }
+              within: { type: number, exclusiveMinimum: 0, description: 'Android: horizontal radius for position or pos.' }
               ticks: { type: integer, minimum: 1 }
+              tick: { type: integer, minimum: 0, description: 'Android: absolute tick threshold.' }
+              screen: { type: string, minLength: 1, description: 'Android: exact screen name.' }
+              inLevel: { type: boolean, description: 'Android: true matches a live player.' }
+              target:
+                description: 'Android: match the hit type or all supplied hit fields. Requires target support.'
+                oneOf:
+                  - { type: string, enum: [block, entity] }
+                  - type: object
+                    properties:
+                      type: { type: string, enum: [block, entity] }
+                      block: { type: string }
+                      entityId: { type: integer }
           timeoutMs: { type: integer, minimum: 1, maximum: 60000, default: 10000, description: 'With until: the longest wait.' }
       examples:
         - name: walk forward for a second
@@ -1572,8 +1611,8 @@ components:
               ticksLeft: { type: integer }
               reached: { type: boolean, description: 'With until: the condition held.' }
               moved: { type: number, description: 'With until: horizontal blocks from where it started.' }
-              ticks: { type: integer, description: 'With until: client ticks it took.' }
-              position: { allOf: [{ $ref: '#/components/schemas/Vec3' }], description: 'With until: the eye position at the end.' }
+              ticks: { type: integer, description: 'With until: elapsed ticks.' }
+              position: { allOf: [{ $ref: '#/components/schemas/Vec3' }], description: 'With until: the final sampled position.' }
     slotRequest:
       name: slot
       title: slot request
@@ -1684,12 +1723,16 @@ components:
       name: dig
       title: dig request
       description: |
-        Config key `gameHooks`. With `block`, the player first turns to its centre (as `look`) and the
-        crosshair must then be on it, else `refused` with `target` (something in between, or out of
-        reach); without it, the block the crosshair is on. Attack is then held until that block
-        changes (as `button` `releaseOn:"blockChange"`), and the reply comes once it did: `broken`.
-        `refused` when the crosshair left the block first, `timeout` (the button is let go of) after
-        timeoutMs, `busy` when attack was let go of by another request.
+        Windows: `gameHooks`. Android hybrid: `dig` in `ping.features`. With `block`, aim at its
+        centre first (requires `canLook` on Android); otherwise use the current hit. Immediately before pressing attack, verify that
+        the crosshair hits a non-air block matching the request. A miss or mismatch returns `refused`
+        without pressing, with `target` when known. Hold until the original block changes or disappears
+        (`blockChange`); only then return `broken: true`. Android verifies air or a change of block name.
+        Moving off an unchanged block returns `refused`. The deadline covers aiming and holding.
+        Expiry returns `timeout`, release or replacement `busy`, and world exit `not_in_level`.
+        Closing the caller's socket cancels its pending attack without releasing a replacement.
+        Loss of the Android native connection returns `upstream_unavailable`; inability to verify
+        the original block returns `unavailable`.
       tags: [{ $ref: '#/components/tags/bedboo' }]
       payload:
         type: object
@@ -1719,7 +1762,8 @@ components:
             properties:
               broken: { type: boolean }
               block: { $ref: '#/components/schemas/Vec3' }
-              ticks: { type: integer, description: 'Client ticks from the button going down to the block changing.' }
+              target: { allOf: [{ $ref: '#/components/schemas/Vec3' }], description: 'Actual hit on pre-press refusal, when known.' }
+              ticks: { type: integer, description: 'Ticks spent holding attack (Android: native updates).' }
     settingsRequest:
       name: settings
       title: settings request

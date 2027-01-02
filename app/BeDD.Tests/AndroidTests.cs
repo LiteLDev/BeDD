@@ -1,5 +1,6 @@
 using System.Drawing;
 using System.IO.Compression;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
@@ -2121,7 +2122,7 @@ public sealed class AndroidTests : IDisposable
         Assert.DoesNotContain(uiModes, n => (string?)n == "oreui");
         Assert.Null(modes["oreui"]);
 
-        foreach (string op in new[] { "world", "slot", "look", "timescale", "join" })
+        foreach (string op in new[] { "world", "slot", "look", "timescale", "join", "dig" })
         {
             var resp = await client.CallAsync(new JsonObject { ["op"] = op }, Wait, ct);
             Assert.False(GameClient.IsOk(resp));
@@ -4266,6 +4267,254 @@ public sealed class AndroidTests : IDisposable
         Assert.Null(menu["player"]);
         Assert.False((bool?)menu["inLevel"]);
         Assert.Equal(912, (int?)menu["tick"]);
+    }
+
+    [Theory]
+    [InlineData("block")]
+    [InlineData("entity")]
+    [InlineData("none")]
+    public async Task ProxyWorldProjectsHeldItemAndTargetInReadsAndSteps(string kind)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var native = JsonNode.Parse("""
+            {"ok":true,"inGame":true,"localPlayer":true,"slot":1,"heldItem":{"name":"minecraft:stone","count":3},
+             "target":{"type":"block","x":4,"y":6,"z":8,"face":"east","block":"minecraft:dirt"}}
+            """)!.AsObject();
+        if (kind == "entity")
+        {
+            native["player"] = JsonNode.Parse("""{"target":{"type":"entity","entityId":17,"hitPos":[1,2,3]}}""");
+            native.Remove("target");
+        }
+        if (kind == "none")
+        {
+            native["heldItem"] = null;
+            native["target"] = new JsonObject { ["type"] = "none" };
+            native["player"] = new JsonObject { ["target"] = native["target"]!.DeepClone(), ["heldItem"] = null };
+        }
+        await using var upstream = new FakeGameServer(req => (string?)req["op"] == "world"
+            ? native.DeepClone().AsObject() : new JsonObject { ["ok"] = true });
+        await using var server = JsonUiProxy(upstream, new MockAdbClient());
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        var full = await client.CallAsync("world", Wait, ct);
+        Assert.True(JsonNode.DeepEquals(native["target"], full["target"]));
+        var player = Assert.IsType<JsonObject>(full["player"]);
+        Assert.True(player.ContainsKey("heldItem") && player.ContainsKey("target"));
+        Assert.True(JsonNode.DeepEquals(native["heldItem"], player["heldItem"]));
+        var target = kind == "none" ? null : native["target"] ?? native["player"]?["target"];
+        Assert.True(JsonNode.DeepEquals(target, player["target"]));
+        var read = new JsonObject { ["op"] = "world", ["fields"] = new JsonArray("player.heldItem.name", "player.target") };
+        var projected = await client.CallAsync(read, Wait, ct);
+        var expected = new JsonObject
+        {
+            ["heldItem"] = kind == "none" ? null : new JsonObject { ["name"] = "minecraft:stone" },
+            ["target"] = target?.DeepClone(),
+        };
+        Assert.True(JsonNode.DeepEquals(expected, projected["player"]));
+        var batch = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "steps", ["steps"] = new JsonArray(new JsonObject { ["op"] = "slot" }),
+            ["observe"] = new JsonObject { ["world"] = new JsonObject { ["fields"] = read["fields"]!.DeepClone() } },
+        }, Wait, ct);
+        Assert.True(JsonNode.DeepEquals(expected, batch["observation"]?["world"]?["player"]));
+    }
+
+    [Theory]
+    [InlineData("missing", false)]
+    [InlineData("disabled", false)]
+    [InlineData("flags", true)]
+    [InlineData("names", true)]
+    public async Task ProxyGatesSemanticOpsOnNativeFeatures(string format, bool enabled)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        int actions = 0;
+        await using var upstream = new FakeGameServer(req =>
+        {
+            if ((string?)req["op"] == "ping")
+            {
+                var pong = JsonNode.Parse("""{"ok":true,"ops":["world","dig"],"modes":{"bedboo":true}}""")!.AsObject();
+                if (format != "missing")
+                    pong["features"] = format == "names" ? new JsonArray("dig", "inputUntil", "worldTarget") :
+                        new JsonObject { ["dig"] = enabled, ["inputUntil"] = enabled, ["worldTarget"] = enabled };
+                return pong;
+            }
+            Interlocked.Increment(ref actions);
+            return new JsonObject { ["ok"] = true, ["broken"] = true, ["reached"] = true };
+        });
+        await using var server = JsonUiProxy(upstream, new MockAdbClient());
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        var ping = await client.CallAsync("ping", Wait, ct);
+        foreach (string name in new[] { "dig", "inputUntil", "worldTarget" })
+        {
+            Assert.Equal(enabled, ping["features"]!.AsArray().Any(n => (string?)n == name));
+            if (format is "flags" or "disabled")
+                Assert.Equal(enabled, (bool?)ping["nativeFeatures"]?[name]);
+        }
+        Assert.Equal(enabled, ping["ops"]!.AsArray().Any(n => (string?)n == "dig"));
+        Assert.Equal(enabled, ping["modes"]!["bedboo"]!.AsArray().Any(n => (string?)n == "dig"));
+        foreach (string request in new[] { """{"op":"dig"}""", """{"op":"input","move":{"z":1},"until":{"ticks":3}}""",
+            """{"op":"steps","steps":[{"op":"dig"}]}""" })
+        {
+            var result = await client.CallAsync(JsonNode.Parse(request)!.AsObject(), Wait, ct);
+            Assert.Equal(enabled, GameClient.IsOk(result));
+            if (!enabled)
+                Assert.Equal("unsupported", (string?)result["code"]);
+        }
+        Assert.Equal(enabled ? 3 : 0, actions);
+    }
+
+    [Theory]
+    [InlineData("input", null)]
+    [InlineData("input", "timeout")]
+    [InlineData("input", "busy")]
+    [InlineData("input", "not_in_level")]
+    [InlineData("dig", null)]
+    [InlineData("dig", "refused")]
+    [InlineData("dig", "timeout")]
+    [InlineData("dig", "busy")]
+    [InlineData("dig", "not_in_level")]
+    public async Task ProxyForwardsSemanticActionsAndKeepsNativeResultsInSteps(string op, string? code)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var request = JsonNode.Parse(op == "dig" ? """{"op":"dig","block":{"x":2,"y":65,"z":-4}}""" : """
+            {"op":"input","move":{"z":1},"sprint":true,"until":{"distance":2,"position":{"x":3,"z":4,"within":0.2},"ticks":50}}
+            """)!.AsObject();
+        request["timeoutMs"] = 45000;
+        var reply = JsonNode.Parse(op == "dig" ? """{"broken":true,"block":{"x":2,"y":65,"z":-4},"ticks":5}""" : """
+            {"reached":true,"moved":2.1,"ticks":10,"position":{"x":3,"y":70,"z":4}}
+            """)!.AsObject();
+        if (code == "refused")
+            reply = JsonNode.Parse("""{"target":{"x":1,"y":65,"z":-4}}""")!.AsObject();
+        else if (code != null)
+            reply[op == "dig" ? "broken" : "reached"] = false;
+        reply["ok"] = code == null;
+        if (code != null)
+        {
+            reply["code"] = code;
+            reply["error"] = "native failure";
+        }
+        JsonObject? sent = null;
+        await using var upstream = new FakeGameServer(req =>
+        {
+            if ((string?)req["op"] == "ping")
+                return SemanticPing();
+            sent = req;
+            return reply.DeepClone().AsObject();
+        });
+        await using var server = JsonUiProxy(upstream, new MockAdbClient());
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        var result = await client.CallAsync(request.DeepClone().AsObject(), Wait, ct);
+        result.Remove("id");
+        Assert.True(JsonNode.DeepEquals(reply, result));
+        Assert.NotNull(sent);
+        Assert.InRange((int)sent["timeoutMs"]!, 30000, 45000);
+        sent.Remove("id");
+        sent["timeoutMs"] = 45000;
+        Assert.True(JsonNode.DeepEquals(request, sent));
+        var batch = await client.CallAsync(new JsonObject { ["op"] = "steps", ["steps"] = new JsonArray(request) }, Wait, ct);
+        Assert.Equal(code, (string?)batch["code"]);
+        if (code != null)
+            Assert.Equal(0, (int?)batch["failedStep"]);
+        reply.Remove("position");
+        Assert.True(JsonNode.DeepEquals(reply, batch["results"]?[0]));
+    }
+
+    private static JsonObject SemanticPing() => new()
+    {
+        ["ok"] = true, ["features"] = new JsonObject { ["dig"] = true, ["inputUntil"] = true },
+    };
+
+    [Theory]
+    [InlineData("dig")]
+    [InlineData("input")]
+    public async Task ProxyRejectsLateOrUnconfirmedSemanticSuccess(string op)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var clock = new OffsetClock();
+        int forwarded = 0;
+        await using var upstream = new FakeGameServer(req =>
+        {
+            if ((string?)req["op"] == "ping")
+                return SemanticPing();
+            if ((string?)req["op"] == "flush")
+                clock.Advance(57000);
+            else if ((int?)req["timeoutMs"] <= 3000)
+            {
+                forwarded = (int)req["timeoutMs"]!;
+                clock.Advance(3500);
+                return new JsonObject { ["ok"] = true, ["broken"] = true, ["reached"] = true };
+            }
+            return new JsonObject { ["ok"] = true };
+        });
+        await using var server = JsonUiProxy(upstream, new MockAdbClient(), clock);
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        var request = new JsonObject { ["op"] = op };
+        if (op == "input")
+            request["until"] = new JsonObject { ["ticks"] = 1 };
+        Assert.Equal("unavailable", (string?)(await client.CallAsync(request, Wait, ct))["code"]);
+        var result = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "steps", ["steps"] = new JsonArray(new JsonObject { ["op"] = "flush" }, request),
+        }, Wait, ct);
+        Assert.InRange(forwarded, 1, 3000);
+        Assert.Equal("timeout", (string?)result["code"]);
+        Assert.Equal(1, (int?)result["failedStep"]);
+    }
+
+    [Theory]
+    [InlineData("dig", "caller")]
+    [InlineData("input", "caller")]
+    [InlineData("dig", "upstream")]
+    [InlineData("input", "upstream")]
+    [InlineData("dig", "timeout")]
+    [InlineData("input", "timeout")]
+    public async Task ProxyCancelsOnlyTheHeldActionOnDisconnectOrTimeout(string op, string cause)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var upstream = new FakeGameServer(req =>
+        {
+            if ((string?)req["op"] == "ping")
+                return SemanticPing();
+            started.TrySetResult();
+            return null;
+        });
+        await using var server = JsonUiProxy(upstream, new MockAdbClient());
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        var request = new JsonObject { ["op"] = op };
+        if (op == "input")
+            request["until"] = new JsonObject { ["distance"] = 40 };
+        if (cause == "timeout")
+            request["timeoutMs"] = 1000;
+        var pending = client.CallAsync(request, Wait, ct);
+        await started.Task.WaitAsync(Wait, ct);
+        if (cause == "upstream")
+        {
+            await upstream.CloseAllAsync();
+            var result = await pending;
+            Assert.False(GameClient.IsOk(result));
+            Assert.Equal("upstream_unavailable", (string?)result["code"]);
+            return;
+        }
+        int Connected() => IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpConnections()
+            .Count(c => c.LocalEndPoint.Port == upstream.Port && c.State == TcpState.Established);
+        if (cause == "timeout")
+            Assert.Equal("timeout", (string?)(await pending)["code"]);
+        else
+        {
+            Assert.Equal(2, Connected());
+            await client.CloseAsync();
+            Assert.Equal("closed", (await Assert.ThrowsAsync<GameClientException>(() => pending)).Code);
+        }
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(Wait);
+        while (Connected() != 1)
+            await Task.Delay(10, limit.Token);
+        Assert.True(server.UpstreamConnected);
     }
 
     [Theory]

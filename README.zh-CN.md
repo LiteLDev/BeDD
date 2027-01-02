@@ -154,6 +154,32 @@ Android 混合模式优先使用 `levelTick`，仅在缺少该字段时使用原
 纯 ADB 读取时可能拿不到这两项。
 `world`、`inLevel` 和刻数条件需要混合模式。
 
+### 查看手持物与准星目标、移动和挖掘
+
+在 `ping.features` 中检查 `worldTarget`、`inputUntil` 和 `dig`。Windows 客户端列出这三项（需开启
+`gameHooks`）。Android 混合模式按原生模块实际启用的能力逐项列出，`hasHeldItem` 表示可读取手持物。
+旧版模块未声明 `inputUntil` 或 `dig` 时，代理对相应请求返回 `unsupported`，在 `steps` 中也一样。
+
+```js
+await call('world', { fields: ['player.heldItem', 'player.target'] });
+await call('input', { move: { z: 1 }, until: { distance: 3, ticks: 60 }, timeoutMs: 5000 });
+await call('dig', { block: { x: 10, y: 64, z: -3 } });
+```
+
+- `player.heldItem` 为 `{name, count}` 或 `null`。`player.target` 为方块（`type`、`x`、`y`、`z`、`face`）、
+  实体（`type: "entity"`）或 `null`。Windows 可能返回 `runtimeId` 和 `entityType`；Android 的 `entityId`
+  是本地标识。代理保留原始 `target`，将 `type: "none"` 在 `player.target` 下映射为 `null`。
+  `steps.observe.world.fields` 也可以选择这些字段。
+- `input.until` 满足任一条件即停止：水平距离 `distance`、进入 `position: {x, z, within}` 指定的范围
+  （默认半径 0.5 格）或经过 `ticks` 刻。不要同时指定 `ttlMs` 或 `ttlTicks`。成功时返回 `reached: true`、
+  `moved`、`ticks` 和 `position`。
+- `dig` 先瞄准指定方块，省略 `block` 时使用当前准星目标。按下攻击键前会核对命中结果，目标不符时返回
+  `refused`。只有原方块发生变化才返回 `broken: true`、`block` 和 `ticks`。方块未变而准星移开时返回 `refused`。
+
+两种操作都受 `steps` 剩余时间和 `timeoutMs`（默认 10000，最多 60000）限制。超时返回 `timeout`，
+提前释放或被替换返回 `busy`，离开世界返回 `not_in_level`。调用方断开连接时只取消自己尚未完成的操作，
+不会释放后来替换它的输入。Android 上游连接中断时代理返回 `upstream_unavailable`。
+
 协议：[`spec/bedd.asyncapi.yaml`](spec/bedd.asyncapi.yaml)（AsyncAPI 3.0）和
 [WebSocket 参考](https://levimc.org/zh-Hans/BeDD/reference/websocket)。
 

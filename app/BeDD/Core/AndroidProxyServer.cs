@@ -1452,6 +1452,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 case "join":
                 case "settings":
                 case "input":
+                case "dig":
                 case "action":
                 case "button":
                 case "send":
@@ -1856,6 +1857,9 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             };
         }
 
+        if (op == "dig" || (op == "input" && req.ContainsKey("until")))
+            return await ForwardHeldActionAsync(op, req, cancel).ConfigureAwait(false);
+
         // Always project the complete snapshot locally, including aliases unknown to older mods.
         var upstream = req;
         if (op == "world" && req.ContainsKey("fields"))
@@ -1868,6 +1872,55 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             return Error("upstream_unavailable", "Android upstream BeDD server is not connected");
 
         return op == "world" && GameClient.IsOk(forwarded) ? WorldReply(forwarded, req) : forwarded;
+    }
+
+    private async Task<JsonObject> ForwardHeldActionAsync(string op, JsonObject req, CancellationToken cancel)
+    {
+        bool dig = op == "dig";
+        long ms = 10000;
+        if (req.ContainsKey("timeoutMs") && (req["timeoutMs"] is not JsonValue value || !value.TryGetValue(out ms)))
+            return Error("bad_args", "timeoutMs must be an integer");
+        if (!dig && ms < 1)
+            return Error("bad_args", "timeoutMs must be >= 1");
+        var deadline = new RequestDeadline(_options.Clock, (int)Math.Clamp(ms, dig ? 100 : 1, MaxBudgetMs), cancel);
+        JsonObject Timeout() => Error("timeout", $"{op}: timed out before completion");
+        try
+        {
+            return await deadline.RunAsync(async token =>
+            {
+                var upstream = await TryConnectUpstreamAsync(token).ConfigureAwait(false);
+                if (upstream is null)
+                    return Error("upstream_unavailable", "Android upstream BeDD server is not connected");
+
+                // Native holds belong to a connection. Drop only this socket on cancellation, so
+                // the native waiter releases its own generation without disturbing a later hold.
+                using var owner = await GameClient.ConnectAsync(upstream.Endpoint, TimeSpan.FromSeconds(5), token).ConfigureAwait(false);
+                var ping = await owner.CallAsync("ping", TimeSpan.FromMilliseconds(deadline.Limit(5000)), token).ConfigureAwait(false);
+                if (!GameClient.IsOk(ping))
+                {
+                    ping.Remove("id");
+                    return ping;
+                }
+                string feature = dig ? "dig" : "inputUntil";
+                if (!EnabledFeatures(ping["features"]).Contains(feature))
+                    return Error("unsupported", $"Android native module does not advertise {feature}");
+
+                var request = (JsonObject)req.DeepClone();
+                request["op"] = op;
+                int left = deadline.Limit(MaxBudgetMs);
+                request["timeoutMs"] = left;
+                var reply = await owner.CallAsync(request, TimeSpan.FromMilliseconds(left), token).ConfigureAwait(false);
+                reply.Remove("id");
+                string confirmation = dig ? "broken" : "reached";
+                if (GameClient.IsOk(reply) && !(TryGetBool(reply, confirmation, out bool done) && done))
+                    return Error("unavailable", $"Android native module did not confirm {confirmation}");
+                return reply;
+            }).ConfigureAwait(false) ?? Timeout();
+        }
+        catch (GameClientException e)
+        {
+            return e.Code == "timeout" ? Timeout() : Error("upstream_unavailable", $"{op}: Android native connection lost");
+        }
     }
 
     private static JsonObject WorldReply(JsonObject world, JsonObject req)
@@ -1896,6 +1949,14 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 player["slot"] ??= world["slot"]?.DeepClone();
                 world["player"] = player;
             }
+        }
+        if (world["player"] is JsonObject snapshot)
+        {
+            foreach (string key in new[] { "heldItem", "target" })
+                if (!snapshot.ContainsKey(key) && world.TryGetPropertyValue(key, out var field))
+                    snapshot[key] = field?.DeepClone();
+            if (snapshot["target"] is JsonObject target && (string?)target["type"] == "none")
+                snapshot["target"] = null;
         }
 
         if (!req.ContainsKey("fields"))
@@ -2031,19 +2092,36 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         return arr;
     }
 
+    private static IEnumerable<string> EnabledFeatures(JsonNode? features)
+    {
+        if (features is JsonArray names)
+        {
+            foreach (var name in names.OfType<JsonValue>())
+                if (name.TryGetValue(out string? feature))
+                    yield return feature;
+        }
+        else if (features is JsonObject flags)
+        {
+            foreach (var (key, _) in flags)
+                if (TryGetBool(flags, key, out bool enabled) && enabled)
+                    yield return key;
+        }
+    }
+
     private static List<string> ReadPingOps(JsonArray arr)
     {
         var list = new List<string>();
         foreach (var item in arr)
         {
             if (item is JsonValue v && v.TryGetValue(out string? s) && !string.IsNullOrWhiteSpace(s) &&
-                !s.Trim().Equals("stream", StringComparison.OrdinalIgnoreCase))
+                !s.Trim().Equals("stream", StringComparison.OrdinalIgnoreCase) &&
+                !s.Trim().Equals("dig", StringComparison.OrdinalIgnoreCase))
                 list.Add(s);
         }
         return list;
     }
 
-    private static JsonObject NormalizePingModes(JsonObject? upstreamModes)
+    private static JsonObject NormalizePingModes(JsonObject? upstreamModes, bool dig)
     {
         var bedbooOps = new List<string>();
         if (upstreamModes?["bedboo"] is JsonArray upstreamBedboo)
@@ -2054,6 +2132,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         {
             bedbooOps.AddRange(BedbooModeOps);
         }
+        if (dig)
+            bedbooOps.Add("dig");
 
         var inputOps = new List<string>();
         if (upstreamModes?["input"] is JsonArray upstreamInput)
@@ -2099,25 +2179,20 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             if (forwarded is not null && GameClient.IsOk(forwarded))
             {
                 EnrichBridgeMetadata(forwarded, upstreamConnected: true);
-                if (forwarded["ops"] is JsonArray ops)
-                    forwarded["ops"] = CreateStringArray(ReadPingOps(ops));
-                forwarded["modes"] = NormalizePingModes(forwarded["modes"] as JsonObject);
                 var features = new List<string>(ProxyFeatures) { "worldFields" };
-                if (forwarded["features"] is JsonArray names)
-                {
-                    foreach (var name in names.OfType<JsonValue>())
-                        if (name.TryGetValue(out string? feature))
-                            features.Add(feature);
-                }
-                else if (forwarded["features"] is JsonObject flags)
-                {
-                    // Native anchor flags include explicit false values that a name list cannot express.
+                features.AddRange(EnabledFeatures(forwarded["features"]));
+                if (forwarded["features"] is JsonObject flags)
                     forwarded["nativeFeatures"] ??= flags.DeepClone();
-                    foreach (var (key, _) in flags)
-                        if (TryGetBool(flags, key, out bool enabled) && enabled)
-                            features.Add(key);
-                }
                 forwarded["features"] = CreateStringArray(features);
+                bool dig = features.Contains("dig");
+                if (forwarded["ops"] is JsonArray ops)
+                {
+                    var supported = ReadPingOps(ops);
+                    if (dig)
+                        supported.Add("dig");
+                    forwarded["ops"] = CreateStringArray(supported);
+                }
+                forwarded["modes"] = NormalizePingModes(forwarded["modes"] as JsonObject, dig);
                 EnsureClientSize(forwarded);
                 return forwarded;
             }
@@ -4188,9 +4263,10 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         public static RequestDeadline? Current => Active.Value;
         private readonly long _start = clock.GetTimestamp();
         private readonly RequestDeadline? _parent = Current;
+        private volatile bool _expired;
 
         public long ElapsedMs => (long)clock.GetElapsedTime(_start).TotalMilliseconds;
-        public int RemainingMs => cancel.IsCancellationRequested ? 0 :
+        public int RemainingMs => _expired || cancel.IsCancellationRequested ? 0 :
             (int)Math.Clamp(limitMs - ElapsedMs, 0, _parent?.RemainingMs ?? limitMs);
 
         public void Check()
@@ -4242,6 +4318,13 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
             {
                 return null;
+            }
+            finally
+            {
+                // The timer can fire just before the clock reaches the next millisecond. Once
+                // it fires, no later step or observation may reuse that fraction of the budget.
+                if (stop.IsCancellationRequested)
+                    _expired = true;
             }
         }
     }

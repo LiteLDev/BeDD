@@ -165,6 +165,35 @@ enabled native flags and keeps the original boolean map in `nativeFeatures`. ADB
 `ui` and `ms` waits. `screen` needs a name or URL, which ADB-only dumps can omit. `world`, `inLevel`
 and tick conditions require hybrid mode.
 
+### Inspect, move and dig
+
+Check `ping.features` for `worldTarget`, `inputUntil` and `dig`. Windows clients expose all three
+(`gameHooks` required). Android hybrid lists each enabled native capability separately; `hasHeldItem`
+covers the selected stack. With an older module, the proxy rejects unadvertised `input.until` and `dig`
+with `unsupported`, including in `steps`.
+
+```js
+await call('world', { fields: ['player.heldItem', 'player.target'] });
+await call('input', { move: { z: 1 }, until: { distance: 3, ticks: 60 }, timeoutMs: 5000 });
+await call('dig', { block: { x: 10, y: 64, z: -3 } });
+```
+
+- `player.heldItem` is `{name, count}` or `null`. `player.target` is a block (`type`, `x`, `y`, `z`,
+  `face`), an entity (`type: "entity"`) or `null`. Windows can include `runtimeId` and `entityType`;
+  Android's `entityId` is local. The proxy keeps the raw `target` and maps `type: "none"` to `null`
+  under `player`. The same fields work in `steps.observe.world.fields`.
+- `input.until` stops at the first match: horizontal `distance`, `position: {x, z, within}` (radius
+  defaults to 0.5), or elapsed `ticks`. Omit `ttlMs` and `ttlTicks`. Success returns `reached: true`,
+  `moved`, `ticks` and `position`.
+- `dig` aims at the requested block or uses the current target. It verifies the hit before pressing
+  attack (`refused` on mismatch). Only a change to the original block gives `broken: true`, `block`
+  and `ticks`. Moving off an unchanged block gives `refused`.
+
+Both actions share the remaining `steps` budget and take `timeoutMs` (default 10000, maximum 60000).
+Expiry returns `timeout`, release or replacement returns `busy`, and leaving the world returns
+`not_in_level`. Closing the caller's socket cancels its pending action without releasing a replacement.
+Loss of the Android upstream connection returns `upstream_unavailable`.
+
 Protocol: [`spec/bedd.asyncapi.yaml`](spec/bedd.asyncapi.yaml) (AsyncAPI 3.0) and the
 [WebSocket reference](https://levimc.org/BeDD/reference/websocket).
 
