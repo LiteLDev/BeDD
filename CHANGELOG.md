@@ -7,9 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- Android `screenshot` no longer writes to `path`. Save the decoded `data` on the caller. Both platforms send the image once by default; pass `compact: false` to also get the duplicate `base64` field.
+- `screenshot` accepts only `png` or `jpeg`, integer `quality` (1–100) and integer `maxWidth` (0–1000000000). Android uses the Windows defaults (JPEG, quality 80, at most 960 px wide).
+
 ### Added
 
 - Windows launches from compatible CopperGolemLauncher builds, with per-instance Xbox account selection for multi-account testing.
+- Android `screenshot` takes `format`, `quality`, `maxWidth` and `region` (pixels or fractions), as on Windows, and reports the crop in `region`.
+- Windows and Android `ui` actions report `outcome`: `changed`, `unchanged`, `closed` (the target's screen left) or `unverified` (the UI could not be read again). Android taps and scrolls reread the same source after `observeMs` (default 150 ms).
+
+### Fixed
+
+- Android retries malformed EGL captures via ADB and returns `unavailable` if an explicit screenshot transformation fails.
+- `{op:"ui", format:"json", find}` now returns matches and their ancestors on Windows and Android JSON UI. It searches text, name and string values case-insensitively.
+- A `ui` action whose result could not be read answered `changed: true`; it now answers `changed: false` with `outcome: "unverified"`.
+- The WebSocket spec gave `screenshot` the wrong defaults (`format` is `jpeg`, `quality` 80, `maxWidth` 0 means full size).
 
 ## [0.6.0] - 2026-12-30
 

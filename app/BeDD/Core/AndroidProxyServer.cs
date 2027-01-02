@@ -74,6 +74,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     private readonly Dictionary<string, (int X, int Y)> _uiNodeCenters = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _uiNodeSources = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, JsonObject> _uiNodesByRef = new(StringComparer.OrdinalIgnoreCase);
+    private UiObservation? _uiObservation;
     private readonly object _stateLock = new();
     private readonly HashSet<string> _heldKeys = new(StringComparer.OrdinalIgnoreCase);
     private bool _managerAttached;
@@ -1811,13 +1812,20 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         return focus;
     }
 
-    private void CacheUiNodeCenters(JsonArray nodes, string source = "uiautomator")
+    private void ResetUiCacheLocked(UiObservation? observation)
     {
+        _uiObservation = observation;
+        _uiNodeCenters.Clear();
+        _uiNodeSources.Clear();
+        _uiNodesByRef.Clear();
+    }
+
+    private UiObservation CacheUiNodeCenters(JsonArray nodes, string source = "uiautomator")
+    {
+        var observation = DescribeUi(nodes);
         lock (_uiLock)
         {
-            _uiNodeCenters.Clear();
-            _uiNodeSources.Clear();
-            _uiNodesByRef.Clear();
+            ResetUiCacheLocked(observation);
             foreach (var item in nodes)
             {
                 if (item is not JsonObject obj || (string?)obj["ref"] is not { Length: > 0 } nodeRef)
@@ -1845,6 +1853,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 }
             }
         }
+        return observation;
     }
 
     private async Task<JsonObject> HandleHybridOnlyOpAsync(string op, JsonObject req, CancellationToken cancel)
@@ -2178,11 +2187,10 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         if (GameClient.IsOk(forwarded) && forwarded["nodes"] is JsonArray oreNodes)
         {
             var (scaleX, scaleY, screenW, screenH) = ComputeUiScale(forwarded);
+            var observation = DescribeUi(oreNodes, forwarded, OreUiReadRequest(req));
             lock (_uiLock)
             {
-                _uiNodeCenters.Clear();
-                _uiNodeSources.Clear();
-                _uiNodesByRef.Clear();
+                ResetUiCacheLocked(observation);
                 int nextIndex = 0;
                 CacheOreUiTreeLocked(oreNodes, scaleX, scaleY, screenW, screenH, mutateRawRef: true, ref nextIndex, mapped: null);
             }
@@ -2229,9 +2237,11 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             (int X, int Y) cachedCenter = default;
             string? cachedSource = null;
             JsonObject? cachedNode = null;
+            UiObservation? before;
             bool found;
             lock (_uiLock)
             {
+                before = _uiObservation;
                 found = _uiNodeCenters.TryGetValue(key, out cachedCenter);
                 if (found)
                 {
@@ -2251,30 +2261,13 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                     string.Equals(effectiveSource, source, StringComparison.OrdinalIgnoreCase);
 
                 if (sourceMatches)
-                {
-                    if (isClickAction)
-                    {
-                        if (string.Equals(effectiveSource, "uiautomator", StringComparison.OrdinalIgnoreCase))
-                        {
-                            RunInputChecked($"input tap {cachedCenter.X} {cachedCenter.Y}");
-                            return new JsonObject
-                            {
-                                ["ok"] = true,
-                                ["source"] = "uiautomator",
-                                ["ref"] = key,
-                                ["x"] = cachedCenter.X,
-                                ["y"] = cachedCenter.Y,
-                            };
-                        }
-                        return ExecuteGameUiTap(req, effectiveSource, key, cachedCenter.X, cachedCenter.Y, cachedNode);
-                    }
-                    return ExecuteUiScroll(req, effectiveSource, key, cachedCenter.X, cachedCenter.Y);
-                }
+                    return await ExecuteUiActionAsync(req, effectiveSource, key, cachedCenter.X, cachedCenter.Y,
+                        cachedNode, before, cancel).ConfigureAwait(false);
             }
         }
 
         if (source == "uiautomator")
-            return HandleUiAutomator(req, action);
+            return await HandleUiAutomatorAsync(req, action, cancel).ConfigureAwait(false);
 
         if (source == "jsonui")
             return await HandleJsonUiOnlyAsync(req, isReadAction, isClickAction, cancel).ConfigureAwait(false);
@@ -2289,7 +2282,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             IsMinecraftForeground();
 
         if (!tryHybridGameUi)
-            return HandleUiAutomator(req, action);
+            return await HandleUiAutomatorAsync(req, action, cancel).ConfigureAwait(false);
 
         if (isClickAction)
         {
@@ -2324,7 +2317,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                     return Error("not_found", "matched JSON UI node has no valid screen coordinates");
 
                 string matchedRef = (string?)matched["ref"] ?? "";
-                return ExecuteGameUiTap(req, "jsonui", matchedRef, cx, cy, (JsonObject)matched.DeepClone());
+                return await ExecuteUiActionAsync(req, "jsonui", matchedRef, cx, cy, matched, jsonFetched.Observation, cancel).ConfigureAwait(false);
             }
 
             // Tier 2: OreUI (either native ui reported sceneType=="oreui", or native ui unavailable/empty).
@@ -2344,11 +2337,11 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                     return Error("not_found", "matched OreUI node has no valid screen coordinates");
 
                 string matchedRef = (string?)matched["ref"] ?? "";
-                return ExecuteGameUiTap(req, "oreui", matchedRef, cx, cy, (JsonObject)matched.DeepClone());
+                return await ExecuteUiActionAsync(req, "oreui", matchedRef, cx, cy, matched, oreFetched.Observation, cancel).ConfigureAwait(false);
             }
 
             // Tier 3: Fallback to OS uiautomator.
-            return HandleUiAutomator(req, action);
+            return await HandleUiAutomatorAsync(req, action, cancel).ConfigureAwait(false);
         }
 
         if (isScrollAction)
@@ -2376,7 +2369,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                         ariaLabelFilter ?? descFilter);
                     if (matched is null || !TryReadCenter(matched, out int cx, out int cy))
                         return Error("not_found", "no matching JSON UI node found for scroll");
-                    return ExecuteUiScroll(req, "jsonui", (string?)matched["ref"], cx, cy);
+                    return await ExecuteUiActionAsync(req, "jsonui", (string?)matched["ref"], cx, cy, matched, jsonFetched.Observation, cancel).ConfigureAwait(false);
                 }
 
                 var oreFetched = await FetchAndMapOreUiAsync(req, cancel).ConfigureAwait(false);
@@ -2391,10 +2384,10 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                         ariaLabelFilter ?? nameFilter ?? descFilter);
                     if (matched is null || !TryReadCenter(matched, out int cx, out int cy))
                         return Error("not_found", "no matching OreUI node found for scroll");
-                    return ExecuteUiScroll(req, "oreui", (string?)matched["ref"], cx, cy);
+                    return await ExecuteUiActionAsync(req, "oreui", (string?)matched["ref"], cx, cy, matched, oreFetched.Observation, cancel).ConfigureAwait(false);
                 }
 
-                return HandleUiAutomator(req, action);
+                return await HandleUiAutomatorAsync(req, action, cancel).ConfigureAwait(false);
             }
 
             var (sw, sh) = TryGetScreenSize();
@@ -2405,7 +2398,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             string scrollSource = (probeJson.Ok && !probeJson.IsOreUiScene && probeJson.Nodes.Count > 0)
                 ? "jsonui"
                 : "oreui";
-            return ExecuteUiScroll(req, scrollSource, null, sw / 2, sh / 2);
+            return await ExecuteUiActionAsync(req, scrollSource, null, sw / 2, sh / 2, null,
+                scrollSource == "jsonui" ? probeJson.Observation : null, cancel).ConfigureAwait(false);
         }
 
         // Read actions (auto): view / tree / list / read / find
@@ -2435,7 +2429,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             }
 
             // Tier 3: OS uiautomator fallback.
-            return HandleUiAutomator(req, action);
+            return await HandleUiAutomatorAsync(req, action, cancel).ConfigureAwait(false);
         }
     }
 
@@ -2469,7 +2463,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 return Error("not_found", "matched JSON UI node has no valid screen coordinates");
 
             string matchedRef = (string?)matched["ref"] ?? "";
-            return ExecuteGameUiTap(req, "jsonui", matchedRef, cx, cy, (JsonObject)matched.DeepClone());
+            return await ExecuteUiActionAsync(req, "jsonui", matchedRef, cx, cy, matched, fetched.Observation, cancel).ConfigureAwait(false);
         }
 
         if (!isReadAction)
@@ -2493,13 +2487,13 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 if (matched is null || !TryReadCenter(matched, out int cx, out int cy))
                     return Error("not_found", "no matching JSON UI node found for scroll");
 
-                return ExecuteUiScroll(req, "jsonui", (string?)matched["ref"], cx, cy);
+                return await ExecuteUiActionAsync(req, "jsonui", (string?)matched["ref"], cx, cy, matched, fetched.Observation, cancel).ConfigureAwait(false);
             }
 
             var (sw, sh) = TryGetScreenSize();
             if (sw <= 0 || sh <= 0)
                 return Error("adb_error", "unable to determine screen size for ui scroll");
-            return ExecuteUiScroll(req, "jsonui", null, sw / 2, sh / 2);
+            return await ExecuteUiActionAsync(req, "jsonui", null, sw / 2, sh / 2, null, null, cancel).ConfigureAwait(false);
         }
 
         // Read actions
@@ -2544,7 +2538,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 return Error("not_found", "matched OreUI node has no valid screen coordinates");
 
             string matchedRef = (string?)matched["ref"] ?? "";
-            return ExecuteGameUiTap(req, "oreui", matchedRef, cx, cy, (JsonObject)matched.DeepClone());
+            return await ExecuteUiActionAsync(req, "oreui", matchedRef, cx, cy, matched, fetched.Observation, cancel).ConfigureAwait(false);
         }
 
         if (!isReadAction)
@@ -2566,13 +2560,13 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 if (matched is null || !TryReadCenter(matched, out int cx, out int cy))
                     return Error("not_found", "no matching OreUI node found for scroll");
 
-                return ExecuteUiScroll(req, "oreui", (string?)matched["ref"], cx, cy);
+                return await ExecuteUiActionAsync(req, "oreui", (string?)matched["ref"], cx, cy, matched, fetched.Observation, cancel).ConfigureAwait(false);
             }
 
             var (sw, sh) = TryGetScreenSize();
             if (sw <= 0 || sh <= 0)
                 return Error("adb_error", "unable to determine screen size for ui scroll");
-            return ExecuteUiScroll(req, "oreui", null, sw / 2, sh / 2);
+            return await ExecuteUiActionAsync(req, "oreui", null, sw / 2, sh / 2, null, null, cancel).ConfigureAwait(false);
         }
 
         // Read actions
@@ -2606,7 +2600,15 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         }
     }
 
-    private JsonObject HandleUiAutomator(JsonObject req, string action)
+    private JsonArray? ReadUiAutomator()
+    {
+        var (exit, stdout, _) = _adb.Shell(Serial,
+            "uiautomator dump /sdcard/bedd_ui.xml >/dev/null 2>&1 && cat /sdcard/bedd_ui.xml && rm -f /sdcard/bedd_ui.xml",
+            20000);
+        return exit == 0 ? TryParseUiAutomatorXml(stdout) : null;
+    }
+
+    private async Task<JsonObject> HandleUiAutomatorAsync(JsonObject req, string action, CancellationToken cancel)
     {
         switch (action)
         {
@@ -2616,14 +2618,9 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             case "read":
             case "find":
             {
-                var (exit, stdout, stderr) = _adb.Shell(
-                    Serial,
-                    "uiautomator dump /sdcard/bedd_ui.xml >/dev/null 2>&1 && cat /sdcard/bedd_ui.xml && rm -f /sdcard/bedd_ui.xml",
-                    20000);
-                if (exit != 0)
-                    return Error("ui_unavailable", $"uiautomator dump failed (exit {exit}): {stderr.Trim()}");
-
-                var nodes = ParseUiAutomatorXml(stdout);
+                var nodes = ReadUiAutomator();
+                if (nodes is null)
+                    return Error("ui_unavailable", "uiautomator dump failed");
                 CacheUiNodeCenters(nodes, source: "uiautomator");
                 var filtered = FilterUiAutomatorNodes(nodes, req);
 
@@ -2640,23 +2637,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             {
                 string? nodeRef = GetTrimmedString(req, "ref");
                 if (nodeRef is not null)
-                {
-                    (int X, int Y) center;
-                    lock (_uiLock)
-                    {
-                        if (!_uiNodeCenters.TryGetValue(nodeRef, out center))
-                            return Error("not_found", $"unknown UI node ref '{nodeRef}'; run ui view first");
-                    }
-                    RunInputChecked($"input tap {center.X} {center.Y}");
-                    return new JsonObject
-                    {
-                        ["ok"] = true,
-                        ["source"] = "uiautomator",
-                        ["ref"] = nodeRef,
-                        ["x"] = center.X,
-                        ["y"] = center.Y,
-                    };
-                }
+                    return Error("not_found", $"unknown UI node ref '{nodeRef}'; run ui view first");
 
                 string? textFilter = GetTrimmedString(req, "text");
                 string? idFilter = GetTrimmedString(req, "id") ?? GetTrimmedString(req, "resourceId");
@@ -2664,55 +2645,25 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 if (textFilter is null && idFilter is null && descFilter is null)
                     return Error("invalid_arg", "ui click requires a 'ref' string");
 
-                var (exit, stdout, stderr) = _adb.Shell(
-                    Serial,
-                    "uiautomator dump /sdcard/bedd_ui.xml >/dev/null 2>&1 && cat /sdcard/bedd_ui.xml && rm -f /sdcard/bedd_ui.xml",
-                    20000);
-                if (exit != 0)
-                    return Error("ui_unavailable", $"uiautomator dump failed (exit {exit}): {stderr.Trim()}");
-
-                var nodes = ParseUiAutomatorXml(stdout);
-                CacheUiNodeCenters(nodes, source: "uiautomator");
+                var nodes = ReadUiAutomator();
+                if (nodes is null)
+                    return Error("ui_unavailable", "uiautomator dump failed");
+                var before = CacheUiNodeCenters(nodes);
                 var matched = FindBestUiAutomatorNode(nodes, textFilter, idFilter, descFilter);
                 if (matched is null || !TryReadCenter(matched, out int cx, out int cy))
                     return Error("not_found", "no matching UI node found");
 
-                RunInputChecked($"input tap {cx} {cy}");
-                return new JsonObject
-                {
-                    ["ok"] = true,
-                    ["source"] = "uiautomator",
-                    ["ref"] = (string?)matched["ref"] ?? "",
-                    ["x"] = cx,
-                    ["y"] = cy,
-                    ["clicked"] = matched.DeepClone(),
-                };
+                return await ExecuteUiActionAsync(req, "uiautomator", (string?)matched["ref"], cx, cy, matched, before, cancel).ConfigureAwait(false);
             }
             case "scroll":
             {
                 string? nodeRef = GetTrimmedString(req, "ref");
-                int cx;
-                int cy;
                 if (nodeRef is not null)
-                {
-                    (int X, int Y) center;
-                    lock (_uiLock)
-                    {
-                        if (!_uiNodeCenters.TryGetValue(nodeRef, out center))
-                            return Error("not_found", $"unknown UI node ref '{nodeRef}'; run ui view first");
-                    }
-                    cx = center.X;
-                    cy = center.Y;
-                }
-                else
-                {
-                    var (w, h) = TryGetScreenSize();
-                    if (w <= 0 || h <= 0)
-                        return Error("adb_error", "unable to determine screen size for ui scroll");
-                    cx = w / 2;
-                    cy = h / 2;
-                }
-                return ExecuteUiScroll(req, "uiautomator", nodeRef, cx, cy);
+                    return Error("not_found", $"unknown UI node ref '{nodeRef}'; run ui view first");
+                var (w, h) = TryGetScreenSize();
+                if (w <= 0 || h <= 0)
+                    return Error("adb_error", "unable to determine screen size for ui scroll");
+                return await ExecuteUiActionAsync(req, "uiautomator", null, w / 2, h / 2, null, null, cancel).ConfigureAwait(false);
             }
             default:
                 return Error("invalid_arg", $"unsupported ui action '{action}'");
@@ -2726,7 +2677,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         string Screen,
         string Title,
         List<JsonObject> Nodes,
-        JsonObject? ErrorReply)
+        JsonObject? ErrorReply,
+        UiObservation? Observation = null)
     {
         public bool IsOreUiScene => string.Equals(SceneType, "oreui", StringComparison.OrdinalIgnoreCase);
     }
@@ -2736,9 +2688,10 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         string Url,
         string Title,
         List<JsonObject> Nodes,
-        JsonObject? ErrorReply);
+        JsonObject? ErrorReply,
+        UiObservation? Observation = null);
 
-    private async Task<JsonUiFetchResult> FetchJsonUiAsync(JsonObject req, CancellationToken cancel)
+    private static JsonObject JsonUiReadRequest(JsonObject req)
     {
         var uiReq = new JsonObject
         {
@@ -2748,7 +2701,12 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             uiReq["maxNodes"] = maxNodes;
         if (TryGetCoord(req, "timeoutMs", out int timeoutMs) && timeoutMs > 0)
             uiReq["timeoutMs"] = timeoutMs;
+        return uiReq;
+    }
 
+    private async Task<JsonUiFetchResult> FetchJsonUiAsync(JsonObject req, CancellationToken cancel)
+    {
+        var uiReq = JsonUiReadRequest(req);
         var uiResp = await TryForwardUpstreamAsync(uiReq, cancel).ConfigureAwait(false);
         if (uiResp is null)
         {
@@ -2774,20 +2732,20 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             return new JsonUiFetchResult(true, sceneType, scene, screen, title, [], null);
 
         var mapped = new List<JsonObject>();
+        UiObservation? observation = null;
         if (uiResp["nodes"] is JsonArray rawNodes && rawNodes.Count > 0)
         {
+            observation = DescribeUi(rawNodes, uiResp, uiReq);
             var (scaleX, scaleY, screenW, screenH) = ComputeUiScale(uiResp);
             lock (_uiLock)
             {
-                _uiNodeCenters.Clear();
-                _uiNodeSources.Clear();
-                _uiNodesByRef.Clear();
+                ResetUiCacheLocked(observation);
                 int nextIndex = 0;
                 CacheJsonUiTreeLocked(rawNodes, scaleX, scaleY, screenW, screenH, ref nextIndex, mapped);
             }
         }
 
-        return new JsonUiFetchResult(true, sceneType, scene, screen, title, mapped, null);
+        return new JsonUiFetchResult(true, sceneType, scene, screen, title, mapped, null, observation);
     }
 
     private static JsonObject BuildJsonUiReadReply(JsonUiFetchResult fetched, JsonArray filtered)
@@ -2817,7 +2775,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         int screenW,
         int screenH,
         ref int nextIndex,
-        List<JsonObject> mapped)
+        List<JsonObject> mapped,
+        int nestedDepth = 0)
     {
         foreach (var item in rawNodes)
         {
@@ -2842,6 +2801,11 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 out int cy);
 
             var unified = BuildUnifiedJsonUiNode(rawNode, nodeRef, x1, y1, x2, y2, cx, cy);
+            if (rawNode["value"] is { } value)
+                unified["value"] = value.DeepClone();
+            int depth = TryGetCoord(rawNode, "depth", out int level) ? level : nestedDepth;
+            if (rawNode.ContainsKey("depth") || nestedDepth > 0 || rawNode["children"] is JsonArray)
+                unified["depth"] = depth;
             mapped.Add(unified);
 
             if (hasBounds)
@@ -2853,12 +2817,12 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
             if (rawNode["children"] is JsonArray children && children.Count > 0)
             {
-                CacheJsonUiTreeLocked(children, scaleX, scaleY, screenW, screenH, ref nextIndex, mapped);
+                CacheJsonUiTreeLocked(children, scaleX, scaleY, screenW, screenH, ref nextIndex, mapped, depth + 1);
             }
         }
     }
 
-    private async Task<OreUiFetchResult> FetchAndMapOreUiAsync(JsonObject req, CancellationToken cancel)
+    private static JsonObject OreUiReadRequest(JsonObject req)
     {
         int timeoutMs = TryGetCoord(req, "timeoutMs", out int t) && t > 0 ? t : 2500;
         var oreReq = new JsonObject
@@ -2868,7 +2832,12 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         };
         if (GetTrimmedString(req, "url") is { } urlFilter)
             oreReq["url"] = urlFilter;
+        return oreReq;
+    }
 
+    private async Task<OreUiFetchResult> FetchAndMapOreUiAsync(JsonObject req, CancellationToken cancel)
+    {
+        var oreReq = OreUiReadRequest(req);
         var oreResp = await TryForwardUpstreamAsync(oreReq, cancel).ConfigureAwait(false);
         if (oreResp is null)
         {
@@ -2886,21 +2855,21 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         string url = (string?)oreResp["url"] ?? "";
         string title = (string?)oreResp["title"] ?? "";
         var mapped = new List<JsonObject>();
+        UiObservation? observation = null;
 
         if (oreResp["nodes"] is JsonArray rawNodes && rawNodes.Count > 0)
         {
+            observation = DescribeUi(rawNodes, oreResp, oreReq);
             var (scaleX, scaleY, screenW, screenH) = ComputeUiScale(oreResp);
             lock (_uiLock)
             {
-                _uiNodeCenters.Clear();
-                _uiNodeSources.Clear();
-                _uiNodesByRef.Clear();
+                ResetUiCacheLocked(observation);
                 int nextIndex = 0;
                 CacheOreUiTreeLocked(rawNodes, scaleX, scaleY, screenW, screenH, mutateRawRef: false, ref nextIndex, mapped);
             }
         }
 
-        return new OreUiFetchResult(true, url, title, mapped, null);
+        return new OreUiFetchResult(true, url, title, mapped, null, observation);
     }
 
     private void CacheOreUiTreeLocked(
@@ -3248,16 +3217,143 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         return node;
     }
 
-    private JsonObject ExecuteGameUiTap(JsonObject req, string source, string nodeRef, int cx, int cy, JsonObject? node)
+    // Cache the full read with its refs. A filtered view and an unfiltered reread must compare
+    // the same nodes, with the same maxNodes and URL, without replacing another client's refs.
+    private sealed record UiObservation(JsonObject? ReadRequest, string? Scene, bool Empty, string Digest);
+
+    private static readonly string[] UiDigestFields =
+    [
+        "name", "path", "role", "id", "testId", "resourceId", "text", "desc", "ariaLabel", "aria-label", "value",
+        "visible", "enabled", "disabled", "clickable", "selected", "checked", "bounds", "rect", "center",
+    ];
+
+    private static UiObservation DescribeUi(JsonArray nodes, JsonObject? response = null, JsonObject? readRequest = null)
+    {
+        var buffer = new ArrayBufferWriter<byte>();
+        using var writer = new Utf8JsonWriter(buffer);
+        void WriteFields(JsonObject node)
+        {
+            foreach (string key in UiDigestFields)
+            {
+                if (node[key] is not { } value)
+                    continue;
+                writer.WritePropertyName(key);
+                value.WriteTo(writer);
+            }
+        }
+
+        void WriteNodes(JsonArray items)
+        {
+            writer.WriteStartArray();
+            foreach (var node in items.OfType<JsonObject>())
+            {
+                writer.WriteStartObject();
+                WriteFields(node);
+                if (node["state"] is JsonObject state)
+                {
+                    writer.WritePropertyName("state");
+                    writer.WriteStartObject();
+                    WriteFields(state);
+                    writer.WriteEndObject();
+                }
+                if (node["children"] is JsonArray children)
+                {
+                    writer.WritePropertyName("children");
+                    WriteNodes(children);
+                }
+                writer.WriteEndObject();
+            }
+            writer.WriteEndArray();
+        }
+
+        writer.WriteStartArray();
+        writer.WriteStringValue((string?)response?["url"]);
+        writer.WriteStringValue((string?)response?["title"]);
+        writer.WriteStringValue((string?)response?["route"]);
+        WriteNodes(nodes);
+        writer.WriteEndArray();
+        writer.Flush();
+        string? scene = (string?)response?["scene"] ?? (string?)response?["screen"] ?? (string?)response?["screenName"];
+        return new UiObservation(readRequest, scene, nodes.Count == 0, Convert.ToHexString(SHA256.HashData(buffer.WrittenSpan)));
+    }
+
+    private async Task<UiObservation?> ObserveUiAsync(JsonObject? readRequest, CancellationToken cancel)
+    {
+        try
+        {
+            if (readRequest is null)
+                return ReadUiAutomator() is { } dump ? DescribeUi(dump) : null;
+            var response = await TryForwardUpstreamAsync(readRequest, cancel).ConfigureAwait(false);
+            if (response is null || !GameClient.IsOk(response) || response["nodes"] is not JsonArray nodes ||
+                (string?)response["sceneType"] == "unknown" || nodes.Any(n => n is not JsonObject))
+                return null;
+            return DescribeUi(nodes, response, readRequest);
+        }
+        catch (Exception) when (!cancel.IsCancellationRequested)
+        {
+            // Input may already have landed. A failed observation cannot invalidate dispatch.
+            return null;
+        }
+    }
+
+    private async Task<JsonObject> ExecuteUiActionAsync(JsonObject req, string source, string? nodeRef, int cx, int cy,
+        JsonObject? node, UiObservation? before, CancellationToken cancel)
+    {
+        // A scroll without a target may not have needed a lookup.
+        JsonObject? readRequest = before?.ReadRequest ?? source switch
+        {
+            "jsonui" => JsonUiReadRequest(req),
+            "oreui" => OreUiReadRequest(req),
+            _ => null,
+        };
+        before ??= await ObserveUiAsync(readRequest, cancel).ConfigureAwait(false);
+        var reply = GetTrimmedString(req, "action")?.Equals("scroll", StringComparison.OrdinalIgnoreCase) == true
+            ? ExecuteUiScroll(req, source, nodeRef, cx, cy)
+            : ExecuteUiTap(req, source, nodeRef!, cx, cy, node);
+        if (!GameClient.IsOk(reply))
+            return reply;
+
+        int delay = TryGetCoord(req, "observeMs", out int ms) ? Math.Clamp(ms, 0, 5000) : 150;
+        await Task.Delay(delay, cancel).ConfigureAwait(false);
+        var after = await ObserveUiAsync(readRequest, cancel).ConfigureAwait(false);
+        string outcome;
+        if (before is null || after is null)
+            outcome = "unverified";
+        else if ((!before.Empty && after.Empty) ||
+                 (before.Scene is { Length: > 0 } && after.Scene is { Length: > 0 } && before.Scene != after.Scene))
+            outcome = "closed";
+        else
+            outcome = before.Digest == after.Digest ? "unchanged" : "changed";
+        // A second action on the same cached ref starts from the last observed state.
+        // Never overwrite a newer read or reuse coordinates from a closed scene.
+        if (before is not null && after is not null)
+        {
+            lock (_uiLock)
+            {
+                if (ReferenceEquals(_uiObservation, before))
+                {
+                    if (outcome == "closed")
+                        ResetUiCacheLocked(null);
+                    else
+                        _uiObservation = after;
+                }
+            }
+        }
+        reply["outcome"] = outcome;
+        reply["changed"] = outcome is "changed" or "closed";
+        return reply;
+    }
+
+    private JsonObject ExecuteUiTap(JsonObject req, string source, string nodeRef, int cx, int cy, JsonObject? node)
     {
         int holdMs = TryGetCoord(req, "holdMs", out int h) || TryGetCoord(req, "durationMs", out h)
             ? Math.Max(0, h)
             : DefaultClickHoldMs;
-        RunInputChecked(holdMs == 0
+        RunInputChecked(source == "uiautomator" || holdMs == 0
             ? $"input tap {cx} {cy}"
             : $"input swipe {cx} {cy} {cx} {cy} {holdMs}");
 
-        var clickedNode = node ?? new JsonObject
+        var clickedNode = node?.DeepClone() ?? new JsonObject
         {
             ["ref"] = nodeRef,
             ["center"] = new JsonArray(cx, cy),
@@ -3400,6 +3496,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
     private static JsonArray FilterJsonUiNodes(List<JsonObject> nodes, JsonObject req)
     {
+        string? find = req["find"] is JsonValue f && f.TryGetValue(out string? term) && term is { Length: > 0 } ? term : null;
         string? textFilter = GetTrimmedString(req, "text");
         string? queryFilter = GetTrimmedString(req, "query") ?? GetTrimmedString(req, "q");
         string? idFilter = GetTrimmedString(req, "id");
@@ -3407,8 +3504,22 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         bool clickableOnly = TryGetBool(req, "clickableOnly", out bool co) && co;
 
         var result = new JsonArray();
-        foreach (var node in nodes)
+        // The native JSON UI walk is in preorder. Keep only the current branch so repeated
+        // sibling names (and therefore identical paths) cannot pull in a previous sibling.
+        var branch = new Stack<(int Index, int Depth, string? Path)>();
+        var keep = new bool[nodes.Count];
+        for (int i = 0; i < nodes.Count; i++)
         {
+            var node = nodes[i];
+            if (find is not null)
+            {
+                string? path = (string?)node["path"];
+                int depth = (int?)node["depth"] ?? path?.TrimStart('/').Count(c => c == '/') ?? 0;
+                while (branch.TryPeek(out var parent) && (parent.Depth >= depth ||
+                    (path is not null && parent.Path is not null && !path.StartsWith(parent.Path + "/", StringComparison.Ordinal))))
+                    branch.Pop();
+                branch.Push((i, depth, path));
+            }
             if (clickableOnly && !((bool?)node["clickable"] ?? false))
                 continue;
 
@@ -3436,8 +3547,22 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             if (nameFilter is not null && !name.Contains(nameFilter, StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            result.Add((JsonNode)node.DeepClone());
+            if (find is null)
+                keep[i] = true;
+            else if (text.Contains(find, StringComparison.OrdinalIgnoreCase) || name.Contains(find, StringComparison.OrdinalIgnoreCase) ||
+                     (node["value"] is JsonValue v && v.TryGetValue(out string? value) && value.Contains(find, StringComparison.OrdinalIgnoreCase)))
+            {
+                foreach (var ancestor in branch)
+                {
+                    if (keep[ancestor.Index])
+                        break;
+                    keep[ancestor.Index] = true;
+                }
+            }
         }
+        for (int i = 0; i < nodes.Count; i++)
+            if (keep[i])
+                result.Add(nodes[i].DeepClone());
         return result;
     }
 
@@ -3797,11 +3922,13 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         return false;
     }
 
-    internal static JsonArray ParseUiAutomatorXml(string xml)
+    internal static JsonArray ParseUiAutomatorXml(string xml) => TryParseUiAutomatorXml(xml) ?? new JsonArray();
+
+    private static JsonArray? TryParseUiAutomatorXml(string xml)
     {
         var nodes = new JsonArray();
         if (string.IsNullOrWhiteSpace(xml))
-            return nodes;
+            return null;
 
         string trimmed = xml.Trim();
         int xmlStart = trimmed.IndexOf("<?xml", StringComparison.Ordinal);
@@ -3817,8 +3944,10 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         }
         catch (XmlException)
         {
-            return nodes;
+            return null;
         }
+        if (doc.Root?.Name != "hierarchy")
+            return null;
 
         int index = 0;
         foreach (var el in doc.Descendants("node"))
@@ -3868,6 +3997,9 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 ["resourceId"] = resourceId,
                 ["class"] = className,
                 ["clickable"] = clickable,
+                ["enabled"] = (string?)el.Attribute("enabled") != "false",
+                ["checked"] = (string?)el.Attribute("checked") == "true",
+                ["selected"] = (string?)el.Attribute("selected") == "true",
                 ["bounds"] = new JsonArray(x1, y1, x2, y2),
                 ["center"] = new JsonArray(cx, cy),
             });
@@ -3880,32 +4012,24 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     {
         string sourceReq = ((string?)req["source"] ?? "").Trim().ToLowerInvariant();
         bool preferNative = TryGetBool(req, "preferNative", out bool pn) && pn;
-        bool compact = TryGetBool(req, "compact", out bool cmp) && cmp;
-        bool wantsPath = !string.IsNullOrWhiteSpace((string?)req["path"]);
+        // The base64 goes out once, in "data"; compact:false also repeats it in "base64" (older clients).
+        bool compact = true;
+        if (req.ContainsKey("compact") && !TryGetBool(req, "compact", out compact))
+            return Error("invalid_arg", "compact must be a boolean");
+        if (!TryParseImageRequest(req, out ImageRequest image, out JsonObject? invalid))
+            return invalid!;
 
         if ((sourceReq == "egl" || preferNative) && IsHybrid && UpstreamConnected)
         {
-            var upstreamReq = (JsonObject)req.DeepClone();
-            upstreamReq.Remove("path");
-            var forwarded = await TryForwardUpstreamAsync(upstreamReq, cancel).ConfigureAwait(false);
+            // Request the full frame. The proxy applies the crop and scale exactly once.
+            var capture = new JsonObject { ["op"] = "screenshot", ["timeoutMs"] = req["timeoutMs"]?.DeepClone() };
+            var forwarded = await TryForwardUpstreamAsync(capture, cancel).ConfigureAwait(false);
             if (forwarded is not null && GameClient.IsOk(forwarded))
             {
                 string? b64 = (string?)forwarded["data"] ?? (string?)forwarded["base64"];
                 if (!string.IsNullOrWhiteSpace(b64))
                 {
                     string fmt = (string?)forwarded["format"] is { Length: > 0 } f ? f : "png";
-                    if (!wantsPath)
-                    {
-                        TryGetCoord(forwarded, "width", out int nw);
-                        TryGetCoord(forwarded, "height", out int nh);
-                        if (nw <= 0 || nh <= 0)
-                            TryParsePngSizeFromBase64Prefix(b64, out nw, out nh);
-                        int byteLen = TryGetCoord(forwarded, "bytes", out int bl) && bl > 0
-                            ? bl
-                            : EstimateBase64ByteLength(b64);
-                        return BuildScreenshotReplyFromBase64(byteLen, b64, nw, nh, fmt, source: "egl", compact);
-                    }
-
                     byte[]? decoded = null;
                     try
                     {
@@ -3913,6 +4037,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                     }
                     catch (FormatException)
                     {
+                        // Retry with ADB; the original payload cannot be cropped or re-encoded.
                     }
 
                     if (decoded is { Length: > 0 })
@@ -3922,106 +4047,140 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                             TryGetCoord(forwarded, "width", out nw);
                             TryGetCoord(forwarded, "height", out nh);
                         }
-                        return BuildScreenshotReply(req, decoded, b64, nw, nh, fmt, source: "egl", compact);
+                        return BuildScreenshotReply(decoded, b64, nw, nh, fmt, source: "egl", compact, image);
                     }
                 }
             }
         }
 
-        byte[] png = _adb.ExecOutBytes(Serial, "screencap -p", 30000);
+        byte[] png;
+        try
+        {
+            png = _adb.ExecOutBytes(Serial, "screencap -p", 30000);
+        }
+        catch (Exception e) when (e is InvalidOperationException or IOException or TimeoutException)
+        {
+            return Error("unavailable", e.Message);
+        }
         if (!TryParsePngSize(png, out int width, out int height))
-            (width, height) = TryGetScreenSize();
+            return Error("unavailable", "ADB screencap did not return a PNG");
 
-        return BuildScreenshotReply(req, png, existingBase64: null, width, height, format: "png", source: "adb", compact);
+        return BuildScreenshotReply(png, existingBase64: null, width, height, format: "png", source: "adb", compact, image);
+    }
+
+    internal static bool TryParseImageRequest(JsonObject req, out ImageRequest image, out JsonObject? error)
+    {
+        image = new ImageRequest
+        {
+            RequiresTransform = req.ContainsKey("format") || req.ContainsKey("quality") || req.ContainsKey("maxWidth") || req["region"] is not null,
+        };
+        error = null;
+        if (req.ContainsKey("format"))
+        {
+            if (req["format"] is not JsonValue format || !format.TryGetValue(out string? fmt) || fmt is not ("png" or "jpeg"))
+            {
+                error = Error("invalid_arg", "format must be \"png\" or \"jpeg\"");
+                return false;
+            }
+            image = image with { Png = fmt == "png" };
+        }
+        if (req.ContainsKey("quality"))
+        {
+            if (req["quality"] is not JsonValue quality || !quality.TryGetValue(out int q) || q is < 1 or > 100)
+            {
+                error = Error("invalid_arg", "quality must be 1..100");
+                return false;
+            }
+            image = image with { Quality = q };
+        }
+        if (req.ContainsKey("maxWidth"))
+        {
+            if (req["maxWidth"] is not JsonValue width || !width.TryGetValue(out int mw) || mw is < 0 or > 1_000_000_000)
+            {
+                error = Error("invalid_arg", "maxWidth must be an integer in 0..1000000000 (0 = full size)");
+                return false;
+            }
+            image = image with { MaxWidth = mw };
+        }
+        if (req["region"] is JsonNode regionNode)
+        {
+            if (regionNode is not JsonObject region)
+            {
+                error = Error("invalid_arg", "region must be {x,y,w,h} (pixels) or {rx,ry,rw,rh} (fractions)");
+                return false;
+            }
+            bool px = region.ContainsKey("x") || region.ContainsKey("y") || region.ContainsKey("w") || region.ContainsKey("h");
+            bool fr = region.ContainsKey("rx") || region.ContainsKey("ry") || region.ContainsKey("rw") || region.ContainsKey("rh");
+            string[] keys = fr ? ["rx", "ry", "rw", "rh"] : ["x", "y", "w", "h"];
+            var v = new double[4];
+            bool ok = px != fr;
+            for (int i = 0; ok && i < 4; i++)
+                ok = region[keys[i]]?.GetValueKind() == JsonValueKind.Number && TryGetDouble(region, keys[i], out v[i]) &&
+                    double.IsFinite(v[i]) && (fr || (v[i] == Math.Truncate(v[i]) && v[i] <= 1e9));
+            ok = ok && v[0] >= 0 && v[1] >= 0 && v[2] > 0 && v[3] > 0 && (!fr || (v[0] + v[2] <= 1 + 1e-9 && v[1] + v[3] <= 1 + 1e-9));
+            if (!ok)
+            {
+                error = Error("invalid_arg", "region must be {x,y,w,h} (pixels, w and h > 0) or {rx,ry,rw,rh} (fractions within 0..1)");
+                return false;
+            }
+            image = image with { HasRegion = true, Fractions = fr, X = v[0], Y = v[1], W = v[2], H = v[3] };
+        }
+        return true;
     }
 
     private static JsonObject BuildScreenshotReply(
-        JsonObject req,
         byte[] bytes,
         string? existingBase64,
         int width,
         int height,
         string format,
         string source,
-        bool compact = false)
+        bool compact,
+        ImageRequest image)
     {
-        string? outPath = (string?)req["path"];
-        if (!string.IsNullOrWhiteSpace(outPath))
+        TranscodedImage? shot;
+        try
         {
-            string fullPath = Path.GetFullPath(outPath);
-            string? parent = Path.GetDirectoryName(fullPath);
-            if (!string.IsNullOrEmpty(parent))
-                Directory.CreateDirectory(parent);
-            File.WriteAllBytes(fullPath, bytes);
-            return new JsonObject
-            {
-                ["ok"] = true,
-                ["path"] = fullPath,
-                ["bytes"] = bytes.Length,
-                ["width"] = width,
-                ["height"] = height,
-                ["format"] = format,
-                ["source"] = source,
-            };
+            shot = WicTranscoder.Transcode(bytes, image);
+        }
+        catch (ArgumentException e)
+        {
+            return Error("invalid_arg", e.Message);
+        }
+        if (shot is null && image.RequiresTransform)
+            return Error("unavailable", "the picture could not be transformed as requested");
+        if (shot is not null)
+        {
+            bytes = shot.Bytes;
+            existingBase64 = null;
+            format = shot.Format;
+            width = shot.Width;
+            height = shot.Height;
         }
 
         string b64 = existingBase64 ?? Convert.ToBase64String(bytes);
-        return BuildScreenshotReplyFromBase64(bytes.Length, b64, width, height, format, source, compact);
-    }
-
-    private static JsonObject BuildScreenshotReplyFromBase64(
-        int byteLen,
-        string b64,
-        int width,
-        int height,
-        string format,
-        string source,
-        bool compact)
-    {
         var reply = new JsonObject
         {
             ["ok"] = true,
             ["format"] = format,
-            ["bytes"] = byteLen,
+            ["bytes"] = bytes.Length,
             ["width"] = width,
             ["height"] = height,
             ["data"] = b64,
+            ["source"] = source,
         };
         if (!compact)
             reply["base64"] = b64;
-        reply["source"] = source;
-        return reply;
-    }
-
-    private static bool TryParsePngSizeFromBase64Prefix(string b64, out int width, out int height)
-    {
-        ReadOnlySpan<char> chars = b64.AsSpan().TrimStart();
-        if (chars.Length >= 36)
+        if (shot is not null)
         {
-            Span<byte> header = stackalloc byte[27];
-            if (Convert.TryFromBase64Chars(chars[..36], header, out int written) &&
-                TryParsePngSize(header[..written], out width, out height))
+            if (shot.Width != shot.CropW || shot.Height != shot.CropH)
             {
-                return true;
+                reply["origWidth"] = shot.CropW;
+                reply["origHeight"] = shot.CropH;
             }
+            reply["region"] = new JsonObject { ["x"] = shot.CropX, ["y"] = shot.CropY, ["w"] = shot.CropW, ["h"] = shot.CropH };
         }
-        width = 0;
-        height = 0;
-        return false;
-    }
-
-    private static int EstimateBase64ByteLength(string b64)
-    {
-        ReadOnlySpan<char> chars = b64.AsSpan().Trim();
-        int len = chars.Length;
-        if (len == 0)
-            return 0;
-        int padding = 0;
-        if (chars[^1] == '=')
-            padding++;
-        if (len >= 2 && chars[^2] == '=')
-            padding++;
-        return Math.Max(0, (len / 4) * 3 - padding);
+        return reply;
     }
 
     private bool TryResolveMousePoint(

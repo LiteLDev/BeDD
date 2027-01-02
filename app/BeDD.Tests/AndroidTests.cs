@@ -629,8 +629,44 @@ public sealed class AndroidTests : IDisposable
         Assert.Equal(300, (int?)click["x"]);
         Assert.Equal(340, (int?)click["y"]);
         Assert.Contains("input tap 300 340", adb.ShellCommands);
+        Assert.Equal("unchanged", (string?)click["outcome"]);
+        Assert.False((bool?)click["changed"]);
 
-        var missing = await client.CallAsync(new JsonObject { ["op"] = "ui", ["action"] = "click", ["ref"] = "n99" }, Wait, ct);
+        var byText = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "ui", ["action"] = "tap", ["text"] = "Launch", ["observeMs"] = 0,
+        }, Wait, ct);
+        Assert.Equal("unchanged", (string?)byText["outcome"]);
+
+        adb.UiDumpXml = adb.UiDumpXml.Replace("Launch", "Resume", StringComparison.Ordinal);
+        foreach (string expected in new[] { "changed", "unchanged" })
+        {
+            var repeated = await client.CallAsync(new JsonObject
+            {
+                ["op"] = "ui", ["action"] = "click", ["ref"] = "n0", ["observeMs"] = 0,
+            }, Wait, ct);
+            Assert.Equal(expected, (string?)repeated["outcome"]);
+            Assert.Equal(expected == "changed", (bool?)repeated["changed"]);
+        }
+
+        adb.UiDumpXml = "<hierarchy>";
+        var malformed = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "ui", ["action"] = "scroll", ["ref"] = "n0", ["observeMs"] = 0,
+        }, Wait, ct);
+        Assert.True(GameClient.IsOk(malformed));
+        Assert.Equal("unverified", (string?)malformed["outcome"]);
+        Assert.False((bool?)malformed["changed"]);
+
+        adb.UiDumpXml = "<hierarchy/>";
+        var closed = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "ui", ["action"] = "tap", ["ref"] = "n0", ["observeMs"] = 0,
+        }, Wait, ct);
+        Assert.Equal("closed", (string?)closed["outcome"]);
+        Assert.True((bool?)closed["changed"]);
+
+        var missing = await client.CallAsync(new JsonObject { ["op"] = "ui", ["action"] = "click", ["ref"] = "n0" }, Wait, ct);
         Assert.False(GameClient.IsOk(missing));
         Assert.Equal("not_found", (string?)missing["code"]);
     }
@@ -970,18 +1006,13 @@ public sealed class AndroidTests : IDisposable
         Assert.Equal(2400, (int?)state["height"]);
         Assert.Contains("com.mojang.minecraftpe", (string?)state["focus"]);
 
-        // screenshot to file and in-memory
-        string shotPath = Path.Combine(_dir, "shot.png");
-        var shotFile = await client.CallAsync(new JsonObject { ["op"] = "screenshot", ["path"] = shotPath }, Wait, ct);
-        Assert.True(GameClient.IsOk(shotFile));
-        Assert.True(File.Exists(shotPath));
-        Assert.Equal(1080, (int?)shotFile["width"]);
-        Assert.Equal(2400, (int?)shotFile["height"]);
-
         var shotMem = await client.CallAsync(new JsonObject { ["op"] = "screenshot" }, Wait, ct);
         Assert.True(GameClient.IsOk(shotMem));
+        Assert.Equal(1080, (int?)shotMem["width"]);
+        Assert.Equal(2400, (int?)shotMem["height"]);
         Assert.Equal("png", (string?)shotMem["format"]);
-        Assert.Equal(Convert.ToBase64String(adb.ScreenshotBytes), (string?)shotMem["base64"]);
+        Assert.Equal(Convert.ToBase64String(adb.ScreenshotBytes), (string?)shotMem["data"]);
+        Assert.False(shotMem.ContainsKey("base64"));
 
         // mouse, key, text
         Assert.True(GameClient.IsOk(await client.CallAsync(new JsonObject { ["op"] = "mouse", ["action"] = "click", ["x"] = 100, ["y"] = 200 }, Wait, ct)));
@@ -1650,23 +1681,20 @@ public sealed class AndroidTests : IDisposable
         Assert.True(GameClient.IsOk(symbols));
         Assert.Equal(42, (int?)symbols["count"]);
 
-        // screenshot preferNative:true writes decoded EGL PNG to file and does NOT invoke ADB screencap.
+        // preferNative uses EGL without invoking ADB screencap.
         adb.ShellCommands.Clear();
-        string eglPath = Path.Combine(_dir, "egl_shot.png");
-        var eglShotFile = await client.CallAsync(new JsonObject
+        var eglShot = await client.CallAsync(new JsonObject
         {
             ["op"] = "screenshot",
             ["preferNative"] = true,
-            ["path"] = eglPath,
         }, Wait, ct);
-        Assert.True(GameClient.IsOk(eglShotFile));
-        Assert.Equal("egl", (string?)eglShotFile["source"]);
-        Assert.Equal("png", (string?)eglShotFile["format"]);
-        Assert.Equal(640, (int?)eglShotFile["width"]);
-        Assert.Equal(360, (int?)eglShotFile["height"]);
-        Assert.Equal(eglPng.Length, (int?)eglShotFile["bytes"]);
-        Assert.True(File.Exists(eglPath));
-        Assert.Equal(eglPng, File.ReadAllBytes(eglPath));
+        Assert.True(GameClient.IsOk(eglShot));
+        Assert.Equal("egl", (string?)eglShot["source"]);
+        Assert.Equal("png", (string?)eglShot["format"]);
+        Assert.Equal(640, (int?)eglShot["width"]);
+        Assert.Equal(360, (int?)eglShot["height"]);
+        Assert.Equal(eglPng.Length, (int?)eglShot["bytes"]);
+        Assert.Equal(eglB64, (string?)eglShot["data"]);
         Assert.DoesNotContain("exec-out:screencap -p", adb.ShellCommands);
 
         // screenshot with source:"egl" in-memory keeps data.
@@ -1677,18 +1705,16 @@ public sealed class AndroidTests : IDisposable
 
         // screenshot preferNative:true automatically falls back to ADB when upstream returns ERR_NO_EGL_CONTEXT.
         failEglScreenshot = true;
-        string fallbackPath = Path.Combine(_dir, "fallback_shot.png");
         var fallbackShot = await client.CallAsync(new JsonObject
         {
             ["op"] = "screenshot",
             ["preferNative"] = true,
-            ["path"] = fallbackPath,
         }, Wait, ct);
         Assert.True(GameClient.IsOk(fallbackShot));
         Assert.Equal("adb", (string?)fallbackShot["source"]);
         Assert.Equal(1080, (int?)fallbackShot["width"]);
         Assert.Equal(2400, (int?)fallbackShot["height"]);
-        Assert.Equal(adb.ScreenshotBytes, File.ReadAllBytes(fallbackPath));
+        Assert.Equal(Convert.ToBase64String(adb.ScreenshotBytes), (string?)fallbackShot["data"]);
         Assert.Contains("exec-out:screencap -p", adb.ShellCommands);
 
         // Default screenshot (without preferNative/source) uses ADB directly.
@@ -1933,7 +1959,7 @@ public sealed class AndroidTests : IDisposable
         Assert.True(GameClient.IsOk(clickableOnly));
         Assert.Equal(1, (int?)clickableOnly["count"]);
 
-        // Click by cached ref -> uses 120ms swipe WITHOUT re-querying upstream oreui.
+        // The cached ref avoids a lookup before the swipe. Only the observation reads Ore UI.
         int callsBeforeRefClick = oreUiCalls;
         adb.ShellCommands.Clear();
         var clickRef = await client.CallAsync(new JsonObject
@@ -1945,7 +1971,9 @@ public sealed class AndroidTests : IDisposable
         }, Wait, ct);
         Assert.True(GameClient.IsOk(clickRef));
         Assert.Equal("oreui", (string?)clickRef["source"]);
-        Assert.Equal(callsBeforeRefClick, oreUiCalls);
+        Assert.Equal(callsBeforeRefClick + 1, oreUiCalls);
+        Assert.Equal("unchanged", (string?)clickRef["outcome"]);
+        Assert.False((bool?)clickRef["changed"]);
         Assert.Contains("input swipe 260 110 260 110 120", adb.ShellCommands);
         Assert.Equal("ore-0", (string?)clickRef["clicked"]?["ref"]);
 
@@ -2549,6 +2577,100 @@ public sealed class AndroidTests : IDisposable
     }
 
     [Fact]
+    public async Task JsonUiFindKeepsOnlyMatchingBranchesInTreeOrder()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var upstream = new FakeGameServer(req => (string?)req["op"] == "ui" ? JsonNode.Parse("""
+            {"ok":true,"sceneType":"json_ui","nodes":[
+              {"path":"/root","depth":0,"name":"root"},
+              {"path":"/root/group","depth":1,"name":"group"},
+              {"path":"/root/group/skip","depth":2,"ariaLabel":"Needle","value":42},
+              {"path":"/root/group","depth":1,"name":"group"},
+              {"path":"/root/group/a","depth":2,"text":"the NEEDLE"},
+              {"path":"/root/group/b","depth":2,"value":"Needle in a haystack"},
+              {"path":"/root/c","depth":1,"name":"needle_button"},
+              {"path":"/other","depth":0,"id":"needle"}
+            ]}
+            """)!.AsObject() : new JsonObject { ["ok"] = true });
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554", RemotePort = 19135, RemoteToken = upstream.Token, RunDir = _dir,
+            Adb = new MockAdbClient { ForwardReturnPort = upstream.Port },
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        async Task<JsonArray> Find(string term)
+        {
+            var reply = await client.CallAsync(new JsonObject
+            {
+                ["op"] = "ui", ["format"] = "json", ["source"] = "jsonui", ["find"] = term,
+            }, Wait, ct);
+            Assert.True(GameClient.IsOk(reply));
+            return reply["nodes"]!.AsArray();
+        }
+
+        var found = await Find("nEeDlE");
+        Assert.Equal(new[] { "json-0", "json-3", "json-4", "json-5", "json-6" }, found.Select(n => (string?)n!["ref"]));
+        Assert.Equal(2, (int?)found[3]!["depth"]);
+        Assert.Equal("Needle in a haystack", (string?)found[3]!["value"]);
+        Assert.Empty(await Find("42"));
+        Assert.Equal(8, (await Find("")).Count);
+    }
+
+    [Theory]
+    [InlineData("value", "changed", true)]
+    [InlineData("move", "changed", true)]
+    [InlineData("hover", "unchanged", false)]
+    [InlineData("empty", "closed", true)]
+    [InlineData("scene", "closed", true)]
+    [InlineData("failure", "unverified", false)]
+    [InlineData("missing", "unverified", false)]
+    [InlineData("unknown", "unverified", false)]
+    public async Task JsonUiObservesTheOriginalSceneAfterInput(string change, string outcome, bool changed)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        int reads = 0;
+        await using var upstream = new FakeGameServer(req =>
+        {
+            if ((string?)req["op"] != "ui")
+                return new JsonObject { ["ok"] = true };
+            bool after = ++reads > 1;
+            if (after && change is "failure" or "missing")
+                return new JsonObject { ["ok"] = change == "missing" };
+            var node = new JsonObject
+            {
+                ["name"] = "play_button", ["text"] = "Play", ["hover"] = after,
+                ["value"] = after && change == "value" ? "on" : "off",
+                ["bounds"] = new JsonArray(10, after && change == "move" ? 20 : 10, 60, 40),
+            };
+            return new JsonObject
+            {
+                ["ok"] = true, ["scene"] = after && change == "scene" ? "settings" : "start",
+                ["sceneType"] = after && change == "unknown" ? "unknown" : "json_ui",
+                ["nodes"] = after && change is "empty" or "unknown" ? new JsonArray() : new JsonArray(node),
+            };
+        });
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554", RemotePort = 19135, RemoteToken = upstream.Token, RunDir = _dir,
+            Adb = new MockAdbClient { ForwardReturnPort = upstream.Port },
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        var action = new JsonObject
+        {
+            ["op"] = "ui", ["source"] = "jsonui", ["action"] = change == "move" ? "scroll" : "tap", ["observeMs"] = 0,
+        };
+        if (change != "move")
+            action["name"] = "play_button";
+        var reply = await client.CallAsync(action, Wait, ct);
+        Assert.True(GameClient.IsOk(reply));
+        Assert.Equal(2, reads);
+        Assert.Equal(outcome, (string?)reply["outcome"]);
+        Assert.Equal(changed, (bool?)reply["changed"]);
+    }
+
+    [Fact]
     public async Task ProxyServerUiAutoJsonUiScalesViewportAndClicksByTextNameRefWith120msSwipe()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -2671,7 +2793,7 @@ public sealed class AndroidTests : IDisposable
         Assert.Equal(1, (int?)filtered["count"]);
         Assert.Equal("json-1", (string?)filtered["nodes"]![0]!["ref"]);
 
-        // Click by cached ref -> dispatches immediately WITHOUT re-querying native ui, using 120ms swipe.
+        // Click by cached ref dispatches immediately and rereads once after the swipe.
         int callsBeforeRefClick = nativeUiCalls;
         adb.ShellCommands.Clear();
         var clickRef = await client.CallAsync(new JsonObject
@@ -2683,7 +2805,9 @@ public sealed class AndroidTests : IDisposable
         }, Wait, ct);
         Assert.True(GameClient.IsOk(clickRef));
         Assert.Equal("jsonui", (string?)clickRef["source"]);
-        Assert.Equal(callsBeforeRefClick, nativeUiCalls);
+        Assert.Equal(callsBeforeRefClick + 1, nativeUiCalls);
+        Assert.Equal("unchanged", (string?)clickRef["outcome"]);
+        Assert.False((bool?)clickRef["changed"]);
         Assert.Equal(450, (int?)clickRef["x"]);
         Assert.Equal(270, (int?)clickRef["y"]);
         Assert.Contains("input swipe 450 270 450 270 120", adb.ShellCommands);
@@ -2716,7 +2840,7 @@ public sealed class AndroidTests : IDisposable
         Assert.Equal("json-0", (string?)clickText["ref"]);
         Assert.Contains("input swipe 450 270 450 270 120", adb.ShellCommands);
 
-        // Scroll on cached jsonui ref without re-querying.
+        // Scroll on the cached JSON UI ref, then observe the result.
         int callsBeforeScroll = nativeUiCalls;
         adb.ShellCommands.Clear();
         var scrollRef = await client.CallAsync(new JsonObject
@@ -2729,7 +2853,8 @@ public sealed class AndroidTests : IDisposable
         }, Wait, ct);
         Assert.True(GameClient.IsOk(scrollRef));
         Assert.Equal("jsonui", (string?)scrollRef["source"]);
-        Assert.Equal(callsBeforeScroll, nativeUiCalls);
+        Assert.Equal(callsBeforeScroll + 1, nativeUiCalls);
+        Assert.Equal("unchanged", (string?)scrollRef["outcome"]);
         Assert.Contains("input swipe 790 520 790 320 200", adb.ShellCommands);
     }
 
@@ -3527,7 +3652,7 @@ public sealed class AndroidTests : IDisposable
     }
 
     [Fact]
-    public async Task ProxyServerScreenshotCompactOmitsBase64WhileDefaultKeepsBoth()
+    public async Task ProxyServerScreenshotSendsBase64OnceUnlessCompactFalse()
     {
         var ct = TestContext.Current.CancellationToken;
         byte[] eglPng = FakePngBytes(640, 360);
@@ -3572,33 +3697,74 @@ public sealed class AndroidTests : IDisposable
         await server.StartAsync(ct);
         await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
 
-        // Default ADB screenshot keeps both "data" and "base64".
+        // Default ADB screenshot sends the base64 once, in "data" (the fake PNG cannot be decoded, so it passes through).
         var adbDefault = await client.CallAsync(new JsonObject { ["op"] = "screenshot" }, Wait, ct);
         Assert.True(GameClient.IsOk(adbDefault));
         Assert.Equal("adb", (string?)adbDefault["source"]);
         Assert.Equal(adbB64, (string?)adbDefault["data"]);
-        Assert.Equal(adbB64, (string?)adbDefault["base64"]);
+        Assert.False(adbDefault.ContainsKey("base64"));
+        var compact = await client.CallAsync(new JsonObject { ["op"] = "screenshot", ["compact"] = true }, Wait, ct);
+        Assert.Equal(adbB64, (string?)compact["data"]);
+        Assert.False(compact.ContainsKey("base64"));
 
-        // Compact ADB screenshot keeps "data" and omits "base64".
-        var adbCompact = await client.CallAsync(new JsonObject { ["op"] = "screenshot", ["compact"] = true }, Wait, ct);
-        Assert.True(GameClient.IsOk(adbCompact));
-        Assert.Equal("adb", (string?)adbCompact["source"]);
-        Assert.Equal(adbB64, (string?)adbCompact["data"]);
-        Assert.False(adbCompact.ContainsKey("base64"));
+        // compact:false also repeats it in "base64".
+        var adbFull = await client.CallAsync(new JsonObject { ["op"] = "screenshot", ["compact"] = false }, Wait, ct);
+        Assert.True(GameClient.IsOk(adbFull));
+        Assert.Equal(adbB64, (string?)adbFull["data"]);
+        Assert.Equal(adbB64, (string?)adbFull["base64"]);
 
-        // Default EGL screenshot keeps both "data" and "base64".
+        // The same for EGL.
         var eglDefault = await client.CallAsync(new JsonObject { ["op"] = "screenshot", ["source"] = "egl" }, Wait, ct);
         Assert.True(GameClient.IsOk(eglDefault));
         Assert.Equal("egl", (string?)eglDefault["source"]);
         Assert.Equal(eglB64, (string?)eglDefault["data"]);
-        Assert.Equal(eglB64, (string?)eglDefault["base64"]);
+        Assert.False(eglDefault.ContainsKey("base64"));
 
-        // Compact EGL screenshot keeps "data" and omits "base64".
-        var eglCompact = await client.CallAsync(new JsonObject { ["op"] = "screenshot", ["source"] = "egl", ["compact"] = true }, Wait, ct);
-        Assert.True(GameClient.IsOk(eglCompact));
-        Assert.Equal("egl", (string?)eglCompact["source"]);
-        Assert.Equal(eglB64, (string?)eglCompact["data"]);
-        Assert.False(eglCompact.ContainsKey("base64"));
+        var eglFull = await client.CallAsync(new JsonObject { ["op"] = "screenshot", ["source"] = "egl", ["compact"] = false }, Wait, ct);
+        Assert.True(GameClient.IsOk(eglFull));
+        Assert.Equal(eglB64, (string?)eglFull["data"]);
+        Assert.Equal(eglB64, (string?)eglFull["base64"]);
+
+        // A region on a picture that cannot be decoded is refused rather than ignored.
+        var regionShot = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "screenshot",
+            ["region"] = new JsonObject { ["rx"] = 0, ["ry"] = 0, ["rw"] = 0.5, ["rh"] = 0.5 },
+        }, Wait, ct);
+        Assert.False(GameClient.IsOk(regionShot));
+        Assert.Equal("unavailable", (string?)regionShot["code"]);
+
+        var badRegion = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "screenshot",
+            ["region"] = new JsonObject { ["x"] = 0, ["ry"] = 0, ["w"] = 5, ["h"] = 5 },
+        }, Wait, ct);
+        Assert.Equal("invalid_arg", (string?)badRegion["code"]);
+
+        foreach (var (key, value) in new (string, JsonNode)[] { ("format", "png"), ("quality", 80), ("maxWidth", 0) })
+        {
+            var failed = await client.CallAsync(new JsonObject { ["op"] = "screenshot", [key] = value }, Wait, ct);
+            Assert.Equal("unavailable", (string?)failed["code"]);
+            Assert.False(failed.ContainsKey("data"));
+        }
+
+        eglB64 = "!invalid!";
+        adb.ScreenshotBytes = WicTranscoderTests.Png(64, 32);
+        var cropped = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "screenshot", ["source"] = "egl", ["format"] = "jpeg", ["maxWidth"] = 8,
+            ["region"] = new JsonObject { ["x"] = 8, ["y"] = 0, ["w"] = 32, ["h"] = 16 },
+        }, Wait, ct);
+        Assert.Equal("adb", (string?)cropped["source"]);
+        Assert.Equal(8, (int?)cropped["width"]);
+        Assert.Equal(4, (int?)cropped["height"]);
+        Assert.Equal(8, (int?)cropped["region"]?["x"]);
+        Assert.Equal(new byte[] { 0xff, 0xd8 }, Convert.FromBase64String((string)cropped["data"]!)[..2]);
+
+        adb.ScreenshotBytes = [];
+        var missing = await client.CallAsync(new JsonObject { ["op"] = "screenshot", ["source"] = "egl", ["quality"] = 90 }, Wait, ct);
+        Assert.Equal("unavailable", (string?)missing["code"]);
+        Assert.False(missing.ContainsKey("data"));
     }
 
     [Fact]

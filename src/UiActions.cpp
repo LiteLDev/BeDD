@@ -218,11 +218,18 @@ json after(json const& req, Target const& tg, json r) {
     r["ref"]   = tg.stored.ref;
     r["point"] = {{"x", tg.point.x}, {"y", tg.point.y}};
     Tree const& was = *tg.tree;
-    if (!now || now->nodes.empty()) { // its screen is gone
+    if (!now) { // the UI could not be read again: nothing is known about the result
+        r["changed"] = false;
+        r["outcome"] = "unverified";
+        r["target"]  = nullptr;
+    } else if (now->nodes.empty()) { // its screen is gone
         r["changed"] = true;
+        r["outcome"] = "closed";
         r["target"]  = nullptr;
     } else {
-        r["changed"] = digest(*now) != digest(was);
+        bool changed = digest(*now) != digest(was);
+        r["changed"] = changed;
+        r["outcome"] = changed ? "changed" : "unchanged";
         int i        = findLive(*now, tg.stored);
         bool same    = i >= 0 && sameControl(now->nodes[static_cast<size_t>(i)], tg.stored);
         r["target"]  = same ? json(nodeLine(now->nodes[static_cast<size_t>(i)], now->client, true)) : json(nullptr);

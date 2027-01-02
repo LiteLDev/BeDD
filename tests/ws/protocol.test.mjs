@@ -208,6 +208,22 @@ describe('BeDD WebSocket protocol', { skip }, () => {
     }
   });
 
+  it('screenshot: compact defaults to a single copy of the image', { skip: !isClient }, async () => {
+    const c = await Client.open();
+    try {
+      for (const compact of [undefined, true, false]) {
+        const r = await c.request({ op: 'screenshot', maxWidth: 64, compact });
+        assert.equal(r.ok, true, r.error);
+        assert.ok(r.data.length > 0);
+        assert.equal(Buffer.from(r.data, 'base64').length, r.bytes);
+        if (compact === false) assert.equal(r.base64, r.data);
+        else assert.ok(!('base64' in r));
+      }
+    } finally {
+      await c.close();
+    }
+  });
+
   it('errors keep the envelope', async () => {
     const c = await Client.open();
     try {
@@ -356,6 +372,26 @@ describe('BeDD WebSocket protocol', { skip }, () => {
       assert.equal(typeof json.nodes, 'object');
     } finally {
       await b.close();
+    }
+  });
+  it('ui: format json honours find, keeping the ancestors of each match', { skip: !isClient }, async () => {
+    const c = await Client.open();
+    try {
+      const none = await c.request({ op: 'ui', format: 'json', find: 'no control is called this 9f1c' });
+      assert.equal(none.ok, true, JSON.stringify(none));
+      assert.deepEqual(none.roots, []);
+      assert.equal(Object.keys(none.nodes).length, 0);
+      const all = await c.request({ op: 'ui', format: 'json' });
+      const named = Object.values(all.nodes).find((n) => n.text && n.text.length > 2);
+      if (!named) return;
+      const found = await c.request({ op: 'ui', format: 'json', find: named.text });
+      assert.equal(found.ok, true, JSON.stringify(found));
+      const nodes = Object.values(found.nodes);
+      assert.ok(nodes.length <= Object.keys(all.nodes).length);
+      assert.ok(nodes.some((n) => n.text === named.text));
+      for (const n of nodes) if (n.parent) assert.ok(found.nodes[n.parent], `parent ${n.parent} of ${n.ref} kept`);
+    } finally {
+      await c.close();
     }
   });
 });

@@ -483,6 +483,21 @@ json jsonView(Tree const& t, json const& req) {
     int               maxNodes = std::max(1, req.value("maxNodes", options().uiMaxNodes));
     std::vector<char> keep     = reported(t, req.value("compact", true), req.value("includeInvisible", false), req.value("depth", -1));
     size_t            n        = t.nodes.size();
+    if (std::string find = lower(req.value("find", std::string())); !find.empty()) {
+        // The matching nodes and the kept nodes above them, so parent and children stay a tree.
+        std::vector<char> hit(n, 0);
+        for (size_t k = 0; k < n; ++k) {
+            if (!keep[k]) continue;
+            Node const& nd    = t.nodes[k];
+            std::string value = nd.value.is_string() ? nd.value.get<std::string>() : std::string();
+            if (lower(nd.text).find(find) == std::string::npos && lower(nd.name).find(find) == std::string::npos
+                && lower(value).find(find) == std::string::npos)
+                continue;
+            for (int p = static_cast<int>(k); p >= 0 && !hit[static_cast<size_t>(p)]; p = t.nodes[static_cast<size_t>(p)].parent)
+                hit[static_cast<size_t>(p)] = 1;
+        }
+        for (size_t k = 0; k < n; ++k) keep[k] = keep[k] && hit[k];
+    }
     std::vector<std::string> refs(n);
     size_t                   count     = 0;
     bool                     truncated = t.truncated;
