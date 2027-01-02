@@ -641,6 +641,8 @@ components:
         - `server_led`: that server runs BeDD and leads the game speed: change it there.
         - `bad_request`: the op cannot act on the request (an unknown `action`, a `ui` action without `ref`, `setText` without `text`, a binary message, `tap subscribe` / `manager attach` off a connection, `manager audio` / `manager input` from a connection that is not the attached manager).
         - `internal`: a `ui` action's input step answered unreadably (a bug: report it).
+        - `ambiguous`: a `ui` action's `find` matches several controls; `candidates` lists them with their refs.
+        - `not_found`: a `ui` action's `find` matches no control on the screen in front.
         - `stale_ref`: no such ref (its screen closed), or its control is gone or is another control now; `candidates` lists look-alike controls with their refs.
         - `occluded`: the control is hidden, outside the window, or covered at the point an action would hit (`occludedBy`).
         - `not_ready`: no UI to read yet (the game is loading, no scene), or the Ore UI page did not answer in time.
@@ -666,6 +668,8 @@ components:
         - server_led
         - bad_request
         - internal
+        - ambiguous
+        - not_found
         - stale_ref
         - occluded
         - not_ready
@@ -1715,8 +1719,8 @@ components:
       name: ui
       title: ui request
       description: |
-        Config key `ui`. Without `action`, a read; with `action` and `ref`, an action through the same
-        virtual mouse and keyboard as the input ops.
+        Config key `ui`. Without `action`, a read; with `action` and `ref` (or `find`), an action
+        through the same virtual mouse and keyboard as the input ops.
 
         Android proxy: `source` selects JSON UI, Ore UI or UIAutomator. Reads return an ordered
         `nodes` array. On JSON UI, `find` matches text, name or a string value (case-insensitive
@@ -1739,8 +1743,22 @@ components:
         - `{op:"ui", format:"json"}`: the tree as objects, for programs (`nodes` by ref, `roots`,
           `screens`, `active`). With `find`, only the matching nodes and the nodes above them.
 
+        Every text read answers `revision` (`r<n>`): the whole view (before the `maxNodes` cap) is kept
+        under it, the last 16 of all connections. `{op:"ui", since:"r<n>"}` (or `since:"latest"`, the
+        last revision this connection read or an action of it answered) answers only what changed since
+        then: `changed`, and `diff` with one line per change, `+ <line>` (new), `- <line>` (gone),
+        `~ <line>` (the control of that ref reads differently now). A revision no longer kept gives
+        the whole `view` with `full: true`.
+
         A Windows ref names one control (scene + path) for as long as its screen is on the stack, across reads
         and connections; it is never moved to another control.
+
+        Action forms: `ref`, or `find` (with `role` to narrow it): the one control on the screen in front
+        that takes an action and whose text, name or value is `find` (ignoring case), or contains it
+        when none is; `ambiguous` (with `candidates`) when several do, `not_found` when none does.
+        The reply comes once the UI changed (read again about every frame, then once more) or after
+        `observeMs`: `outcome`, the target's line, `screen`, `revision` and either `view` (another
+        screen came to the front) or `diff` (what changed on the same screen).
       tags: [{ $ref: '#/components/tags/ui' }]
       payload:
         type: object
@@ -1752,8 +1770,10 @@ components:
           query: { type: string, description: 'Android only: filter by text, label or identifier; JSON UI also checks the name.' }
           q: { type: string, description: 'Android only: alias used when query is absent.' }
           scope: { type: string, default: active, description: '`active` (the screen in front), `all`, a screen name, or a screen id (`scene-...`).' }
-          find: { type: string }
+          find: { type: string, description: 'Read: only the lines containing it. Action: the control to act on, by its text.' }
+          role: { type: string, description: 'Action with `find`: only controls of this role (button, toggle, text_input, ...).' }
           ref: { type: string }
+          since: { type: string, description: 'Read: a revision (`r<n>` or `latest`): answer only what changed since it.' }
           detail: { type: boolean, default: false }
           format: { type: string, enum: [text, json], default: text }
           maxNodes: { type: integer, minimum: 1, description: 'text: lines (default 80); json: nodes (default config `uiMaxNodes`).' }
@@ -1774,7 +1794,7 @@ components:
           submit: { type: boolean, default: false, description: 'setText: ENTER after.' }
           delayMs: { type: integer, minimum: 0, description: 'setText: between characters.' }
           notches: { type: integer, default: 1, description: 'scroll: wheel notches (positive scrolls down).' }
-          observeMs: { type: integer, minimum: 0, maximum: 5000, default: 150, description: 'How long to wait before reading the result.' }
+          observeMs: { type: integer, minimum: 0, maximum: 5000, default: 150, description: 'The longest wait for the UI to change before the reply (it comes as soon as it changes).' }
       examples:
         - name: read
           payload: { id: 20, op: ui }
@@ -1796,11 +1816,14 @@ components:
               view: { type: string, description: 'Read (text) and `ref`: the lines. Action: present only when another screen (or Ore UI route) came to the front: its view.' }
               screen: { type: string, description: 'Read and action: the screen in front.' }
               truncated: { type: boolean, description: 'maxNodes cut lines (text) or nodes (json).' }
+              revision: { type: string, description: 'Text read and action: the revision the view (the screen in front, for an action) is kept under.' }
+              full: { type: boolean, description: 'Read with `since`: false, only `diff`; true, that revision is no longer kept and `view` is whole.' }
+              diff: { type: string, description: 'Read with `since`, and an action on the same screen: one line per change (`+`, `-`, `~`).' }
               node: { $ref: '#/components/schemas/UiNode' }
               action: { type: string, description: 'Action: the action done.' }
               ref: { type: string, description: 'Action: the target.' }
               point: { $ref: '#/components/schemas/Point' }
-              changed: { type: boolean, description: 'Action: whether any text, state, place or the screen in front changed (false when the UI could not be read again: see `outcome`).' }
+              changed: { type: boolean, description: 'Action: whether any text, state, place or the screen in front changed (false when the UI could not be read again: see `outcome`). Read with `since`: whether the view changed.' }
               outcome:
                 type: string
                 enum: [changed, unchanged, closed, unverified]
@@ -1959,7 +1982,8 @@ components:
         Moves the virtual cursor (if a point or a node is given), then presses buttons or scrolls on the
         virtual GameInput mouse. A point is `x`,`y` (client pixels), `rx`,`ry` (fractions of the client
         area) or `ref` (a point of a `ui` control: `anchor`, `offsetX`/`offsetY`; `stale_ref`, `occluded`;
-        the reply adds `changed`, `target`, `screen` and `view` as a `ui` action does).
+        the reply adds `outcome`, `changed`, `target`, `screen`, `revision` and `view` or `diff` as a
+        `ui` action does), or `find` (with `role`) for the control a `ui` action's `find` would pick.
       tags: [{ $ref: '#/components/tags/input' }]
       payload:
         type: object
@@ -1973,6 +1997,8 @@ components:
           rx: { type: number, minimum: 0, maximum: 1 }
           ry: { type: number, minimum: 0, maximum: 1 }
           ref: { type: string }
+          find: { type: string, description: 'The control with this text (as a `ui` action''s `find`).' }
+          role: { type: string }
           anchor: { type: string, default: center }
           offsetX: { type: integer, default: 0 }
           offsetY: { type: integer, default: 0 }

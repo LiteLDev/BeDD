@@ -394,4 +394,42 @@ describe('BeDD WebSocket protocol', { skip }, () => {
       await c.close();
     }
   });
+  it('ui: revisions and since answer only what changed', { skip: !isClient }, async () => {
+    const c = await Client.open();
+    try {
+      const first = await c.request({ op: 'ui' });
+      assert.equal(first.ok, true, JSON.stringify(first));
+      assert.match(first.revision, /^r\d+$/);
+      const same = await c.request({ op: 'ui', since: first.revision });
+      assert.equal(same.ok, true, JSON.stringify(same));
+      assert.equal(same.full, false);
+      assert.match(same.revision, /^r\d+$/);
+      assert.notEqual(same.revision, first.revision);
+      if (same.changed) assert.match(same.diff, /^[+~-] /m);
+      else assert.equal(same.diff, undefined);
+      const latest = await c.request({ op: 'ui', since: 'latest' });
+      assert.equal(latest.full, false, JSON.stringify(latest));
+      const gone = await c.request({ op: 'ui', since: 'r0' });
+      assert.equal(gone.full, true);
+      assert.equal(typeof gone.view, 'string');
+      const bad = await c.request({ op: 'ui', since: 12 });
+      assert.equal(bad.code, 'bad_args');
+    } finally {
+      await c.close();
+    }
+  });
+  it('ui: an action by find names its target, or refuses', { skip: !isClient }, async () => {
+    const c = await Client.open();
+    try {
+      const none = await c.request({ op: 'ui', action: 'click', find: 'no control is called this 9f1c' });
+      assert.equal(none.ok, false);
+      assert.equal(none.code, 'not_found');
+      const empty = await c.request({ op: 'ui', action: 'scroll', find: '' });
+      assert.equal(empty.code, 'bad_args');
+      const neither = await c.request({ op: 'ui', action: 'click' });
+      assert.equal(neither.code, 'bad_request');
+    } finally {
+      await c.close();
+    }
+  });
 });

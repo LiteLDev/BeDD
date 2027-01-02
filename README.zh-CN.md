@@ -105,7 +105,8 @@ $second = "账号 B 的别名"
    under: toast_screen, debug_screen, cubemap_background_screen
    ```
 
-   `await call('ui', { action: 'click', ref: 'e1' })` 点击 Play（还有 `setText`、`scroll`）。
+   `await call('ui', { action: 'click', ref: 'e1' })` 点击 Play（还有 `setText`、`scroll`）；用 `find: 'Play'` 代替 `ref`
+   可按文本选择控件。每次读取都会返回 `revision`：`await call('ui', { since: 'latest' })` 只返回此后变化的行。
 3. **模拟输入**，最后手段：`key`、`text`、`mouse`、`raw`、`release`、`flush`、`focus`、`window`、`screenshot`。
 
 协议：[`spec/bedd.asyncapi.yaml`](spec/bedd.asyncapi.yaml)（AsyncAPI 3.0）和

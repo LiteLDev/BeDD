@@ -110,7 +110,9 @@ larger, and pixel coordinates can change when the layout shifts.
    under: toast_screen, debug_screen, cubemap_background_screen
    ```
 
-   `await call('ui', { action: 'click', ref: 'e1' })` clicks Play (also `setText`, `scroll`).
+   `await call('ui', { action: 'click', ref: 'e1' })` clicks Play (also `setText`, `scroll`); `find: 'Play'` instead of
+   `ref` picks the control by its text. Each read answers a `revision`: `await call('ui', { since: 'latest' })` answers
+   only the lines that changed since then.
 3. **Simulated input**, last resort: `key`, `text`, `mouse`, `raw`, `release`, `flush`, `focus`, `window`,
    `screenshot`.
 

@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Windows launches from compatible CopperGolemLauncher builds, with per-instance Xbox account selection for multi-account testing.
 - Android `screenshot` takes `format`, `quality`, `maxWidth` and `region` (pixels or fractions), as on Windows, and reports the crop in `region`.
 - Windows and Android `ui` actions report `outcome`: `changed`, `unchanged`, `closed` (the target's screen left) or `unverified` (the UI could not be read again). Android taps and scrolls reread the same source after `observeMs` (default 150 ms).
+- `ui` text reads answer a `revision`; `{op:"ui", since:"r12"}` (or `since:"latest"`) answers only the lines that changed since then (`+`, `-`, `~`), so an agent does not read a whole screen again.
+- `ui` actions and `mouse` take `find` (and `role`) instead of `ref`: the one control on the screen in front with that text; `ambiguous` with `candidates` when several match, `not_found` when none does.
+- A `ui` action on the same screen answers `diff`, what changed on it, and the `revision` of the screen in front.
+
+### Changed
+
+- A `ui` action replies as soon as the UI changes (read again about every frame, plus one frame to settle) instead of always waiting `observeMs`, which is now the longest wait. It reads the UI once after the input instead of twice, unless the screen in front is an Ore UI page the target's read did not take.
 
 ### Fixed
 
