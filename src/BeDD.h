@@ -330,6 +330,7 @@ struct WorldPose {
     bool     inLevel = false; // and the local player exists
     float    yaw{}, pitch{};  // degrees, as in player_auth_input
     uint64_t tick{};
+    float    x{}, y{}, z{}; // the eye position
 };
 /// The last client-tick snapshot (any thread).
 [[nodiscard]] WorldPose worldPose();
@@ -381,6 +382,19 @@ void releaseGameButtons();
 void releaseGameButtonsOf(uint64_t client);
 /// Reply of a `slot`, `action` or `button` request.
 [[nodiscard]] nlohmann::json gameActionOp(std::string const& op, nlohmann::json const& req);
+/// A `button`: whether it is held, how many of its holds have ended, and why the last one did
+/// ("blockChanged", "targetMoved", "ticks", "noPlayer", "released").
+struct ButtonState {
+    bool        down     = false;
+    uint64_t    releases = 0;
+    std::string lastRelease;
+};
+[[nodiscard]] ButtonState buttonState(std::string const& button);
+
+// ---------------------------------------------------------------------------------------------
+// Dig (Dig.cpp): the `dig` op (config gameHooks): aim at a block, hold attack until it breaks.
+// ---------------------------------------------------------------------------------------------
+[[nodiscard]] nlohmann::json digOp(nlohmann::json const& req);
 
 // ---------------------------------------------------------------------------------------------
 // Move input (MoveInput.cpp): the "input" op, ClientInputUpdateSystem hooks with a dead-man TTL.
