@@ -15,6 +15,7 @@
 #include "UiTree.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <string>
 #include <thread>
@@ -22,6 +23,8 @@
 #include <nlohmann/json.hpp>
 
 namespace bedd {
+
+std::chrono::steady_clock::time_point stepDeadline();
 
 namespace {
 
@@ -121,6 +124,33 @@ void readWorld(Seen& s) {
     s.tick      = w.value("tick", uint64_t{0});
 }
 
+// The public frontMatch timeout has a 100 ms floor and starts afresh for the page.
+// Use the same visible-node match with one observation window for both reads.
+bool readUi(Seen& s, Until const& u, clock::time_point deadline, json& error) {
+    ui::ObservationBudget const budget{std::min(deadline, clock::now() + 1s)};
+    int const ms = budget.remainingMs(1000);
+    if (!ms) return false;
+    auto tree = ui::readTree({}, ms, true, error, budget);
+    if (!tree || clock::now() >= deadline) return false;
+    s.uiScreen = tree->active < 0 ? std::string{} : ui::screenName(tree->screens[static_cast<size_t>(tree->active)]);
+    s.uiLine.clear();
+    if (!u.hasUi) return true;
+    auto contains = [&](std::string const& text) {
+        return std::search(text.begin(), text.end(), u.uiFind.begin(), u.uiFind.end(), [](unsigned char a, unsigned char b) {
+            return std::tolower(a) == std::tolower(b);
+        }) != text.end();
+    };
+    for (auto const& n : tree->nodes) {
+        if (clock::now() >= deadline) return false;
+        if (!n.visible || n.kind == "oreui") continue;
+        if (contains(n.text) || contains(n.name) || (n.value.is_string() && contains(n.value.get_ref<std::string const&>()))) {
+            s.uiLine = ui::nodeLine(n, tree->client, true);
+            break;
+        }
+    }
+    return true;
+}
+
 json seenJson(Seen const& s) {
     json r = json::object();
     if (s.world) {
@@ -138,6 +168,7 @@ json seenJson(Seen const& s) {
 } // namespace
 
 json waitOp(json const& req) {
+    auto const start = clock::now();
     Until u;
     if (json e = parse(req, u); !e.is_null()) return e;
     int timeoutMs = kDefaultTimeoutMs;
@@ -145,17 +176,17 @@ json waitOp(json const& req) {
         if (!req["timeoutMs"].is_number_integer()) return failWith("bad_args", "timeoutMs must be an integer");
         timeoutMs = std::clamp(req["timeoutMs"].get<int>(), 0, kMaxTimeoutMs);
     }
-    auto const start    = clock::now();
-    auto const deadline = start + std::chrono::milliseconds(timeoutMs);
+    auto const deadline = std::min(stepDeadline(), start + std::chrono::milliseconds(timeoutMs));
     bool const needUi   = u.hasUi || (u.hasScreen && options().ui);
     Seen       seen;
     auto       nextUi = start;
     std::string uiError;
     // As of the last UI read (which is not taken every pass).
     bool uiScreenOk = false, uiOk = !u.hasUi;
-    for (;;) {
-        auto now = clock::now();
+    while (clock::now() < deadline) {
         readWorld(seen);
+        auto now = clock::now();
+        if (now >= deadline) break;
         // The UI is read only while the world conditions hold (or there are none), at its own pace.
         bool worldOk = (!u.hasInLevel || (seen.world && seen.inLevel == u.inLevel)) && (!u.hasTick || clientTicks() >= u.tick)
                     && now >= u.notBefore;
@@ -163,29 +194,34 @@ json waitOp(json const& req) {
         if (needUi && worldOk && (!worldScreenOk || u.hasUi) && now >= nextUi) {
             nextUi = now + kUiEvery;
             json err;
-            seen.ui = ui::frontMatch(u.hasUi ? u.uiFind : std::string(), 1000, seen.uiScreen, seen.uiLine, err);
+            seen.ui = readUi(seen, u, deadline, err);
+            if (clock::now() >= deadline) break;
             if (seen.ui) {
                 uiScreenOk = u.hasScreen && seen.uiScreen == u.screen;
                 if (u.hasUi) uiOk = u.uiPresent == !seen.uiLine.empty();
             } else {
-                uiError = err.value("error", std::string());
+                uiScreenOk = false;
+                uiOk = !u.hasUi;
+                if (err.is_object()) uiError = err.value("error", std::string());
             }
         }
         bool screenOk = worldScreenOk || uiScreenOk;
         if (worldOk && screenOk && uiOk) {
             json r       = seenJson(seen);
+            now = clock::now();
+            if (now >= deadline) break;
             r["ok"]      = true;
-            r["waitedMs"] = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - start).count();
-            return r;
-        }
-        if (now >= deadline) {
-            json r        = failWith("timeout", "the game did not reach the state within timeoutMs" + (uiError.empty() ? std::string() : " (ui: " + uiError + ")"));
-            r["last"]     = seenJson(seen);
             r["waitedMs"] = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
             return r;
         }
-        std::this_thread::sleep_for(std::min<clock::duration>(kWorldEvery, deadline - now));
+        auto wake = std::min(deadline, clock::now() + kWorldEvery);
+        if (now < u.notBefore) wake = std::min(wake, u.notBefore);
+        std::this_thread::sleep_until(wake);
     }
+    json r        = failWith("timeout", "the game did not reach the state within timeoutMs" + (uiError.empty() ? std::string() : " (ui: " + uiError + ")"));
+    r["last"]     = seenJson(seen);
+    r["waitedMs"] = std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - start).count();
+    return r;
 }
 
 } // namespace bedd
