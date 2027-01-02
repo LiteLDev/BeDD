@@ -658,6 +658,7 @@ components:
         `unknown_op` for retired or unknown ops, while direct Android native RPC (`BeddRpc.cpp`
         in `libbedd_android.so` `0.2.0`) falls back to `unsupported`.
         - `disabled`: the op's config key is `false` (the reply names it in `key`), or BeDD is unloading.
+        - `ERR_HYBRID_REQUIRED`: an Android ADB-only proxy received a request that needs the native mod, such as `world` or a world-dependent `wait`.
         - `not_in_level`: the client is not in a world (no client tick within 20 tick intervals, at least 1 s); on the server build, the server has not started.
         - `refused`: the game refused the request (a packet id outside `sendAllow`, no block targeted for `releaseOn:"blockChange"`, ...).
         - `timeout`: the game did not get there within `timeoutMs` (it may still).
@@ -855,9 +856,21 @@ components:
                 description: 'Recommended mode for this target (`bedboo` on Windows; `input` on Android).'
               modes: { $ref: '#/components/schemas/Modes' }
               features:
-                type: array
-                items: { type: string }
-                description: 'What this target supports beyond its modes (absent on older builds): `steps`, `wait`, `uiSince` (`ui` `since`), `uiFind` (`ui` actions by `find`), `worldFields` (`world` `fields`). The Android proxy lists `steps` and `wait`.'
+                oneOf:
+                  - type: array
+                    items: { type: string }
+                    uniqueItems: true
+                  - type: object
+                    additionalProperties: { type: boolean }
+                description: |
+                  Windows clients and Android proxies list `steps`, `wait`, `uiSince` and `uiFind`.
+                  Windows and connected hybrid proxies also list `worldFields`. Direct Android native
+                  RPC reports a map of hook flags instead (e.g. `canWorld`, `levelTick`, `dimension`).
+                  The proxy merges enabled flag names or upstream feature lists into its own list.
+              nativeFeatures:
+                type: object
+                additionalProperties: { type: boolean }
+                description: 'Android proxy: original native `features` map, including disabled flags, when supplied.'
               platform: { type: string, enum: [windows, android], description: 'Target platform (omitted on legacy Windows builds; `android` on Android).' }
               androidMode: { type: string, enum: [vm, device], description: 'Android target mode: `vm` (emulator AVD) or `device` (physical ADB device).' }
               previewMode: { type: string, enum: [thumbnail, frame], description: 'Manager preview: `thumbnail` (DWM window thumbnail on Windows) or `frame` (scrcpy video on Android).' }
@@ -1150,8 +1163,11 @@ components:
         `focus`, `ui` (an action), `look`, `input`, `slot`, `action`, `button`, `settings`, `send`,
         `stack`, `timescale`, `join`, `wait`. The batch stops at the first step that fails; the reply
         then fails with that step's `code` (`failed` when it has none) and `failedStep`. `observe`
-        runs after the last step that ran, also after a failure. On the Windows mod the batch holds
-        the input lock for its whole run, so no other connection's input lands between its steps.
+        runs even after a step failure if time remains. Delays, operations, waits and observations share
+        one monotonic 60 s deadline. Expiry returns `timeout` unless a step already failed; input
+        already sent may still take effect. A timeout between steps names the next step and excludes
+        it from `executed`. On Windows the batch holds the input lock throughout, including for
+        `look` and `input`; independent reads and standalone `wait` requests can still run.
       tags: [{ $ref: '#/components/tags/system' }]
       payload:
         type: object
@@ -1170,7 +1186,10 @@ components:
             type: object
             description: 'Read once after the last step: `world` (a `world` request, e.g. `{fields}`) and/or `ui` (a `ui` read; `{}` is `since: "latest"` on Windows).'
             properties:
-              world: { type: object }
+              world:
+                type: object
+                properties:
+                  fields: { type: array, items: { type: string }, description: 'Same projection as `world.fields`.' }
               ui: { type: object }
       examples:
         - name: type a world name and create it
@@ -1212,11 +1231,17 @@ components:
         seen) after `timeoutMs`. `screen`: the screen in front, as `world` `topScreen` or as `ui` names
         it (an Ore UI route). `inLevel`: in a world with a local player, or not (config `gameHooks`).
         `ui`: `{find, present}`, a visible control or text on the screen in front contains `find`
-        (ignoring case; `present: true`, the default) or none does (config `ui`). `tick`: the client
-        tick count reached it; `ticks`: that many client ticks from now. `ms`: at least that long.
-        World conditions are read about every frame, UI ones about every 50 ms. Windows: read-only,
-        it runs beside other requests. The Android proxy reads `screen`, `ui` and `ms` (others:
-        `unsupported`).
+        (ignoring case; `present: true`, the default) or none does (config `ui`). `tick` is an absolute
+        threshold; `ticks` is an increment from the initial counter. Choose at most one. `ms` is a
+        minimum duration. Reads and sleeps share the timeout; a condition first seen at or after the
+        deadline cannot succeed. A zero timeout expires immediately.
+
+        Windows uses client ticks, checks world conditions about every frame and reads UI about every
+        50 ms. On Android, `screen`, `ui` and `ms` work through the proxy; a screen match requires a
+        reported name or URL, which ADB-only dumps can omit. `inLevel`, `tick` and `ticks` require
+        hybrid mode. The proxy polls at roughly 50 ms intervals and uses `world.tick`:
+        `levelTick` when present (including zero), otherwise the native update count `ticks`.
+        Relative waits start with the first sample and restart their baseline if the counter source changes.
       tags: [{ $ref: '#/components/tags/system' }]
       payload:
         type: object
@@ -1227,6 +1252,7 @@ components:
           until:
             type: object
             minProperties: 1
+            not: { required: [tick, ticks] }
             properties:
               screen: { type: string }
               inLevel: { type: boolean }
@@ -1236,8 +1262,8 @@ components:
                 properties:
                   find: { type: string }
                   present: { type: boolean, default: true }
-              tick: { type: integer, minimum: 0 }
-              ticks: { type: integer, minimum: 0 }
+              tick: { type: integer, minimum: 0, description: 'Counter must reach at least this value.' }
+              ticks: { type: integer, minimum: 0, description: 'Counter must advance by at least this many ticks.' }
               ms: { type: integer, minimum: 0 }
           timeoutMs:
             allOf: [{ $ref: '#/components/schemas/TimeoutMs' }]
@@ -1350,7 +1376,14 @@ components:
     worldReply:
       name: world
       title: world reply
-      description: Config key `gameHooks`. A snapshot the client thread takes (screen every frame, player every tick).
+      description: |
+        Windows: config key `gameHooks`; screen updated every frame and player every tick.
+        Android hybrid: the proxy keeps the native fields and adds `topScreen` from `screen`,
+        `inLevel` from `inGame && localPlayer`, `tick` and `player`. It maps `pos` to `player.eye`,
+        `rot` to `player.rot` and `slot` to `player.slot`; unavailable player data stays null.
+        Both `world.fields` and `steps.observe.world.fields` project this combined snapshot.
+        Direct native RPC returns the native snapshot only. Optional fields such as `dimension`
+        and `levelTick` require a live player and the corresponding hook.
       tags: [{ $ref: '#/components/tags/bedboo' }]
       payload:
         allOf:
@@ -1368,14 +1401,24 @@ components:
                 description: Null outside a world.
                 properties:
                   runtimeId: { type: integer }
-                  eye: { $ref: '#/components/schemas/Vec3' }
+                  eye:
+                    oneOf: [{ $ref: '#/components/schemas/Vec3' }, { type: 'null' }]
                   rot:
-                    type: object
+                    type: [object, 'null']
                     properties:
                       yaw: { type: number }
                       pitch: { type: number }
-                  slot: { type: integer }
-              tick: { type: integer, description: 'Client ticks seen.' }
+                  slot: { type: [integer, 'null'] }
+              tick: { type: integer, description: 'Windows client ticks; Android proxy uses `levelTick`, falling back to `ticks` only when `levelTick` is absent.' }
+              dimension: { type: integer, description: 'Android: current dimension ID, when available.' }
+              levelTick: { type: integer, minimum: 0, description: 'Android: current level tick, when available.' }
+              ticks: { type: integer, minimum: 0, description: 'Android: native update count, independent of the level clock.' }
+              inGame: { type: boolean }
+              localPlayer: { type: boolean }
+              screen: { type: string }
+              pos: { type: [array, 'null'], items: { type: number }, minItems: 3, maxItems: 3, description: 'Android: [x, y, z].' }
+              rot: { type: [array, 'null'], items: { type: number }, minItems: 2, maxItems: 2, description: 'Android: [pitch, yaw].' }
+              slot: { type: [integer, 'null'] }
       examples:
         - name: in a world
           payload:

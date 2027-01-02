@@ -141,6 +141,30 @@ larger, and pixel coordinates can change when the layout shifts.
 Send the actions you already know in one request, and let the game tell you when it is ready instead of polling:
 `await call('steps', { steps: [{ op: 'ui', action: 'click', find: 'Play' }, { op: 'wait', until: { screen: '/play/all' } }], observe: { ui: {} } })`.
 
+`steps` checks up to 64 steps before starting and stops on the first failure. Delays, actions, waits and
+the final `observe` share 60 seconds. On Windows, the input lock covers the whole batch, including `look`
+and `input`; reads and standalone waits can still run. A `wait` succeeds only if all conditions hold before
+its deadline (`timeoutMs`: default 5000, maximum 60000). On timeout, `last` shows the most recent readings.
+
+```js
+await call('steps', {
+  steps: [{ op: 'wait', until: { inLevel: true, ticks: 2 }, timeoutMs: 10000 }],
+  observe: { world: { fields: ['topScreen', 'tick', 'player.eye.x', 'player.rot'] } }
+});
+```
+
+`world.fields` and `observe.world.fields` keep the requested nesting. A missing player stays `null`;
+unknown fields return `bad_args`. `until.tick` is an absolute threshold and `until.ticks` is relative;
+choose one. Windows uses client ticks. Android hybrid uses `levelTick` when present, otherwise native
+update count `ticks`. A relative wait starts at the first sample and resets its baseline if the source changes.
+The proxy keeps native fields, including `dimension` when available, and maps `screen` to `topScreen`,
+`inGame && localPlayer` to `inLevel`, and `pos`, `rot` and `slot` to `player.eye`, `player.rot` and `player.slot`.
+
+Check `ping.features` for `steps`, `wait`, `uiSince`, `uiFind` and `worldFields`. The Android proxy adds
+enabled native flags and keeps the original boolean map in `nativeFeatures`. ADB-only targets support
+`ui` and `ms` waits. `screen` needs a name or URL, which ADB-only dumps can omit. `world`, `inLevel`
+and tick conditions require hybrid mode.
+
 Protocol: [`spec/bedd.asyncapi.yaml`](spec/bedd.asyncapi.yaml) (AsyncAPI 3.0) and the
 [WebSocket reference](https://levimc.org/BeDD/reference/websocket).
 

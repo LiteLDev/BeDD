@@ -2697,12 +2697,13 @@ public sealed class AndroidTests : IDisposable
         Assert.Empty(UiDiff(await ReadUiAsync(b, otherRevision), false));
     }
 
-    private AndroidProxyServer JsonUiProxy(FakeGameServer upstream, MockAdbClient adb)
+    private AndroidProxyServer JsonUiProxy(FakeGameServer upstream, MockAdbClient adb, TimeProvider? clock = null)
     {
         adb.ForwardReturnPort = upstream.Port;
         return new AndroidProxyServer(new AndroidProxyOptions
         {
             Serial = "emulator-5554", RemotePort = 19135, RemoteToken = upstream.Token, RunDir = _dir, Adb = adb,
+            Clock = clock ?? TimeProvider.System,
         });
     }
 
@@ -4202,8 +4203,297 @@ public sealed class AndroidTests : IDisposable
         var waited = await client.CallAsync(new JsonObject { ["op"] = "wait", ["until"] = new JsonObject { ["ms"] = 50 } }, Wait, ct);
         Assert.True(GameClient.IsOk(waited));
         Assert.True((long?)waited["waitedMs"] >= 50);
-        var notHere = await client.CallAsync(new JsonObject { ["op"] = "wait", ["until"] = new JsonObject { ["inLevel"] = true } }, Wait, ct);
-        Assert.Equal("unsupported", (string?)notHere["code"]);
+        var inLevel = await client.CallAsync(new JsonObject { ["op"] = "wait", ["until"] = new JsonObject { ["inLevel"] = true } }, Wait, ct);
+        Assert.True(GameClient.IsOk(inLevel));
+        Assert.Equal(7, (int?)inLevel["tick"]);
+    }
+
+    [Fact]
+    public async Task ProxyWorldPreservesNativeFieldsAndProjectsNestedAliasesInSteps()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        bool live = true;
+        await using var upstream = new FakeGameServer(req =>
+        {
+            if ((string?)req["op"] != "world")
+                return new JsonObject { ["ok"] = true };
+            if (req.ContainsKey("fields"))
+                return new JsonObject { ["ok"] = false, ["code"] = "unknown_argument" };
+            return JsonNode.Parse(live ? """
+                {"ok":true,"screen":"hud_screen","inGame":true,"localPlayer":true,"ticks":900,"levelTick":0,
+                 "dimension":-1,"pos":[1.5,64,-2],"rot":[-20,90],"slot":3}
+                """ : """
+                {"ok":true,"screen":"loading","inGame":true,"localPlayer":false,"ticks":912,"pos":null,"rot":null,"slot":null}
+                """)!.AsObject();
+        });
+        await using var server = JsonUiProxy(upstream, new MockAdbClient());
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        var full = await client.CallAsync("world", Wait, ct);
+        Assert.True((bool?)full["inLevel"]);
+        Assert.Equal("hud_screen", (string?)full["topScreen"]);
+        Assert.Equal(0, (int?)full["tick"]);
+        Assert.Equal(900, (int?)full["ticks"]);
+        Assert.Equal(-20, (int?)full["rot"]?[0]);
+        Assert.Equal(64, (int?)full["pos"]?[1]);
+        Assert.Equal(3, (int?)full["slot"]);
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""
+            {"eye":{"x":1.5,"y":64,"z":-2},"rot":{"pitch":-20,"yaw":90},"slot":3}
+            """), full["player"]));
+
+        var fields = new JsonArray("player.eye.z", "player.eye.x", "player.rot.yaw", "dimension", "screen", "levelTick");
+        var projected = await client.CallAsync(new JsonObject { ["op"] = "world", ["fields"] = fields }, Wait, ct);
+        Assert.True(GameClient.IsOk(projected));
+        projected.Remove("ok");
+        projected.Remove("id");
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse("""
+            {"player":{"eye":{"z":-2,"x":1.5},"rot":{"yaw":90}},"dimension":-1,"screen":"hud_screen","levelTick":0}
+            """), projected));
+        var batch = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "steps", ["steps"] = new JsonArray(new JsonObject { ["op"] = "slot" }),
+            ["observe"] = new JsonObject { ["world"] = new JsonObject { ["fields"] = fields.DeepClone() } },
+        }, Wait, ct);
+        Assert.True(JsonNode.DeepEquals(projected, batch["observation"]?["world"]));
+        foreach (string invalid in new[] { "null", "1", "[false]", "[\"player.eye.w\"]", "[\"slot\",\"slot.x\"]", "[\"pos.0\"]" })
+        {
+            var bad = await client.CallAsync(new JsonObject { ["op"] = "world", ["fields"] = JsonNode.Parse(invalid) }, Wait, ct);
+            Assert.Equal("bad_args", (string?)bad["code"]);
+        }
+        live = false;
+        var menu = await client.CallAsync(new JsonObject { ["op"] = "world", ["fields"] = new JsonArray("player.eye.x", "inLevel", "tick") }, Wait, ct);
+        Assert.True(menu.ContainsKey("player"));
+        Assert.Null(menu["player"]);
+        Assert.False((bool?)menu["inLevel"]);
+        Assert.Equal(912, (int?)menu["tick"]);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ProxyWaitUsesOneWorldClockForAbsoluteAndRelativeTicks(bool levelTick)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        int reads = 0;
+        const ulong start = 4_294_967_296;
+        await using var upstream = new FakeGameServer(req =>
+        {
+            if ((string?)req["op"] != "world")
+                return new JsonObject { ["ok"] = true };
+            int i = Interlocked.Increment(ref reads);
+            var world = new JsonObject
+            {
+                ["ok"] = true, ["screen"] = "hud_screen", ["inGame"] = true, ["localPlayer"] = i > 1,
+                ["ticks"] = levelTick ? 9999999999UL : start + (ulong)i,
+            };
+            if (levelTick)
+                world["levelTick"] = start + (ulong)i;
+            return world;
+        });
+        await using var server = JsonUiProxy(upstream, new MockAdbClient());
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        Task<JsonObject> Until(JsonObject until) => client.CallAsync(new JsonObject { ["op"] = "wait", ["until"] = until }, Wait, ct);
+        var loading = await Until(new JsonObject { ["inLevel"] = false });
+        Assert.False((bool?)loading["inLevel"]);
+        var absolute = await Until(new JsonObject { ["tick"] = start + 3, ["inLevel"] = true, ["screen"] = "hud_screen" });
+        Assert.True(GameClient.IsOk(absolute));
+        Assert.Equal(start + 3, (ulong?)absolute["tick"]);
+        Assert.Equal("hud_screen", (string?)absolute["topScreen"]);
+        Assert.True((bool?)absolute["inLevel"]);
+        var relative = await Until(new JsonObject { ["ticks"] = 2 });
+        Assert.True(GameClient.IsOk(relative));
+        Assert.Equal(start + 6, (ulong?)relative["tick"]);
+        Assert.Equal(6, reads);
+        foreach (string invalid in new[] { "{\"tick\":1,\"ticks\":2}", "{\"ticks\":-1}", "{\"tick\":1.5}", "{\"inLevel\":1}" })
+            Assert.Equal("bad_args", (string?)(await Until(JsonNode.Parse(invalid)!.AsObject()))["code"]);
+    }
+
+    [Fact]
+    public async Task ProxyRelativeTicksRestartWhenTheNativeCounterChanges()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        int reads = 0;
+        await using var upstream = new FakeGameServer(req =>
+        {
+            if ((string?)req["op"] != "world")
+                return new JsonObject { ["ok"] = true };
+            int i = Interlocked.Increment(ref reads);
+            var world = new JsonObject { ["ok"] = true, ["ticks"] = 1000 + i };
+            if (i == 1)
+                world["levelTick"] = 0;
+            if (i == 2)
+                world["levelTick"] = null;
+            return world;
+        });
+        await using var server = JsonUiProxy(upstream, new MockAdbClient());
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        var result = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "wait", ["until"] = new JsonObject { ["ticks"] = 1 },
+        }, Wait, ct);
+        Assert.True(GameClient.IsOk(result));
+        Assert.Equal(1004, (int?)result["tick"]);
+        Assert.Equal(4, reads);
+    }
+
+    [Fact]
+    public async Task ProxyPingCombinesNativeFlagsAndProxyFeatures()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        bool useArray = false;
+        await using var upstream = new FakeGameServer(_ => new JsonObject
+        {
+            ["ok"] = true,
+            ["features"] = useArray ? new JsonArray("canWorld", "levelTick", "steps", "extras") :
+                new JsonObject { ["canWorld"] = true, ["levelTick"] = true, ["dimension"] = false },
+        });
+        await using var server = JsonUiProxy(upstream, new MockAdbClient());
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        foreach (bool asArray in new[] { false, true })
+        {
+            useArray = asArray;
+            var result = await client.CallAsync("ping", Wait, ct);
+            var features = Assert.IsType<JsonArray>(result["features"]).Select(n => (string?)n).ToArray();
+            foreach (var name in new[] { "canWorld", "levelTick", "steps", "wait", "uiSince", "uiFind", "worldFields" })
+                Assert.Single(features, f => f == name);
+            Assert.DoesNotContain("dimension", features);
+            if (asArray)
+                Assert.Contains("extras", features);
+            else
+                Assert.False((bool?)result["nativeFeatures"]?["dimension"]);
+        }
+    }
+
+    [Fact]
+    public async Task ProxyWaitRejectsLateSuccessAndBoundsBlockingUiReads()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var release = new ManualResetEventSlim();
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var adb = new MockAdbClient
+        {
+            CustomShell = cmd =>
+            {
+                if (!cmd.StartsWith("uiautomator dump", StringComparison.Ordinal))
+                    return null;
+                release.Wait(Wait, ct);
+                finished.TrySetResult();
+                return (0, "<hierarchy/>", "");
+            },
+        };
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions { Serial = "emulator-5554", RunDir = _dir, Adb = adb });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        Task<JsonObject> Until(JsonObject until, int timeout) => client.CallAsync(new JsonObject
+        {
+            ["op"] = "wait", ["until"] = until, ["timeoutMs"] = timeout,
+        }, TimeSpan.FromSeconds(2), ct);
+        var adbFeatures = Assert.IsType<JsonArray>((await client.CallAsync("ping", Wait, ct))["features"]);
+        Assert.DoesNotContain(adbFeatures, name => (string?)name == "worldFields");
+        Assert.Contains(adbFeatures, name => (string?)name == "uiSince");
+        Assert.Equal("ERR_HYBRID_REQUIRED", (string?)(await Until(new JsonObject { ["tick"] = 1 }, 500))["code"]);
+        Assert.Equal("timeout", (string?)(await Until(new JsonObject { ["ms"] = 0 }, 0))["code"]);
+        Assert.Equal("timeout", (string?)(await Until(new JsonObject { ["ms"] = 35 }, 25))["code"]);
+        try
+        {
+            var late = await Until(new JsonObject { ["ui"] = new JsonObject { ["find"] = "gone", ["present"] = false } }, 200);
+            Assert.Equal("timeout", (string?)late["code"]);
+            Assert.IsType<JsonObject>(late["last"]);
+            Assert.False(finished.Task.IsCompleted);
+        }
+        finally { release.Set(); }
+        await finished.Task.WaitAsync(Wait, ct);
+    }
+
+    private sealed class OffsetClock : TimeProvider
+    {
+        private long _offset;
+        public override long GetTimestamp() => base.GetTimestamp() + Interlocked.Read(ref _offset);
+        public void Advance(int ms) => Interlocked.Add(ref _offset, ms * TimestampFrequency / 1000);
+    }
+
+    [Fact]
+    public async Task ProxyWaitDiscardsLateWorldReadAndKeepsLastTimelyTick()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var clock = new OffsetClock();
+        int reads = 0, remainingMs = -1;
+        await using var upstream = new FakeGameServer(req =>
+        {
+            if ((string?)req["op"] != "world")
+                return new JsonObject { ["ok"] = true };
+            int tick = Interlocked.Increment(ref reads);
+            if (tick == 2)
+            {
+                remainingMs = (int?)req["timeoutMs"] ?? -1;
+                clock.Advance(1000);
+            }
+            return new JsonObject { ["ok"] = true, ["levelTick"] = tick, ["ticks"] = 1000 };
+        });
+        await using var server = JsonUiProxy(upstream, new MockAdbClient(), clock);
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        var result = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "wait", ["until"] = new JsonObject { ["tick"] = 2 }, ["timeoutMs"] = 1000,
+        }, Wait, ct);
+        Assert.Equal("timeout", (string?)result["code"]);
+        Assert.Equal(1, (int?)result["last"]?["tick"]);
+        Assert.InRange(remainingMs, 1, 950);
+        Assert.Equal(2, reads);
+    }
+
+    [Theory]
+    [InlineData("delay")]
+    [InlineData("wait")]
+    [InlineData("slot")]
+    [InlineData("observe")]
+    public async Task ProxyStepsSharesSixtySecondsAcrossAllWork(string phase)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var clock = new OffsetClock();
+        int operations = 0, forwardedMs = -1;
+        await using var upstream = new FakeGameServer(req =>
+        {
+            string? op = (string?)req["op"];
+            if (op == "flush")
+                clock.Advance(59600);
+            if (op is "slot" or "world")
+            {
+                Interlocked.Increment(ref operations);
+                forwardedMs = (int?)req["timeoutMs"] ?? -1;
+                if (op == "slot")
+                    return null;
+                clock.Advance(500);
+            }
+            return new JsonObject { ["ok"] = true };
+        });
+        await using var server = JsonUiProxy(upstream, new MockAdbClient(), clock);
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        var steps = new JsonArray(new JsonObject { ["op"] = "flush" });
+        if (phase != "observe")
+            steps.Add(phase == "wait"
+                ? new JsonObject { ["op"] = "wait", ["until"] = new JsonObject { ["ms"] = 5000 }, ["timeoutMs"] = 60000 }
+                : new JsonObject { ["op"] = "slot", ["slot"] = 4, ["timeoutMs"] = 60000 });
+        var result = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "steps", ["steps"] = steps, ["delayMs"] = phase == "delay" ? 2000 : 0,
+            ["observe"] = new JsonObject { ["world"] = new JsonObject() },
+        }, TimeSpan.FromSeconds(2), ct);
+        Assert.Equal("timeout", (string?)result["code"]);
+        Assert.Equal(phase is "delay" or "observe" ? 1 : 2, (int?)result["executed"]);
+        Assert.InRange((long)result["ms"]!, 59990, 61500);
+        if (phase != "observe")
+            Assert.Equal(1, (int?)result["failedStep"]);
+        Assert.Equal(phase is "slot" or "observe" ? 1 : 0, operations);
+        if (operations != 0)
+            Assert.InRange(forwardedMs, 1, 400);
+        if (phase == "observe")
+            Assert.Equal("timeout", (string?)result["observation"]?["world"]?["code"]);
     }
 
     [Fact]

@@ -26,6 +26,7 @@ public sealed record AndroidProxyOptions
     public bool HideFromManager { get; init; } = false;
     internal bool ReplaceExisting { get; init; }
     internal TimeSpan? IdleTimeout { get; init; }
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
     public string? RunDir { get; init; }
     public string? Token { get; init; }
     public IAdbClient? Adb { get; init; }
@@ -107,8 +108,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     private static readonly string[] InputModeOps =
         ["key", "text", "mouse", "raw", "release", "flush", "focus", "window", "screenshot"];
     private static readonly string[] UiModeBaseOps = ["ui"];
-    // What the proxy itself does beyond the ops in modes (the Windows mod lists more: uiSince, uiFind, ...).
-    private static readonly string[] ProxyFeatures = ["steps", "wait"];
+    private static readonly string[] ProxyFeatures = ["steps", "wait", "uiSince", "uiFind"];
 
     private enum ManagerInputKind
     {
@@ -1460,7 +1460,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 case "tap":
                     return (await HandleTapAsync(req, callerWs, cancel).ConfigureAwait(false), false, false);
                 case "steps":
-                    return (await HandleStepsAsync(req, callerWs, cancel).ConfigureAwait(false), false, false);
+                    return (await HandleStepsAsync(req, callerWs, ui, cancel).ConfigureAwait(false), false, false);
                 case "wait":
                     return (await HandleWaitAsync(req, cancel).ConfigureAwait(false), false, false);
                 case "stream":
@@ -1488,12 +1488,27 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
     private async Task<JsonObject?> TryForwardUpstreamAsync(JsonObject req, CancellationToken cancel)
     {
+        cancel.ThrowIfCancellationRequested();
+        RequestDeadline.Current?.Check();
         var up = await TryConnectUpstreamAsync(cancel).ConfigureAwait(false);
         if (up is null)
             return null;
 
         var copy = (JsonObject)req.DeepClone();
         copy.Remove("id");
+        if (RequestDeadline.Current is { } deadline)
+        {
+            int left = deadline.Limit(60000);
+            // Keep the native default when it is shorter than the remaining budget.
+            int defaultMs = (string?)copy["op"] switch
+            {
+                "world" => 2000,
+                "send" or "stack" => 3000,
+                _ => 2500,
+            };
+            if (copy.ContainsKey("timeoutMs") ? TryGetCoord(copy, "timeoutMs", out int ms) && ms > left : defaultMs > left)
+                copy["timeoutMs"] = left;
+        }
         try
         {
             var resp = await up.CallAsync(copy, TimeSpan.FromSeconds(15), cancel).ConfigureAwait(false);
@@ -1800,7 +1815,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         fallbackHeight = 0;
         string focus = "";
 
-        var (winExit, winOut, _) = _adb.Shell(Serial, "dumpsys window displays", 10000);
+        var (winExit, winOut, _) = _adb.Shell(Serial, "dumpsys window displays", RequestDeadline.LimitCurrent(10000));
         if (winExit == 0)
         {
             focus = ParseFocusFromDumpsys(winOut);
@@ -1809,7 +1824,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
         if (focus.Length == 0)
         {
-            var (actExit, actOut, _) = _adb.Shell(Serial, "dumpsys activity activities", 10000);
+            var (actExit, actOut, _) = _adb.Shell(Serial, "dumpsys activity activities", RequestDeadline.LimitCurrent(10000));
             if (actExit == 0)
                 focus = ParseFocusFromDumpsys(actOut);
         }
@@ -1841,11 +1856,80 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             };
         }
 
-        var forwarded = await TryForwardUpstreamAsync(req, cancel).ConfigureAwait(false);
+        // Always project the complete snapshot locally, including aliases unknown to older mods.
+        var upstream = req;
+        if (op == "world" && req.ContainsKey("fields"))
+        {
+            upstream = (JsonObject)req.DeepClone();
+            upstream.Remove("fields");
+        }
+        var forwarded = await TryForwardUpstreamAsync(upstream, cancel).ConfigureAwait(false);
         if (forwarded is null)
             return Error("upstream_unavailable", "Android upstream BeDD server is not connected");
 
-        return forwarded;
+        return op == "world" && GameClient.IsOk(forwarded) ? WorldReply(forwarded, req) : forwarded;
+    }
+
+    private static JsonObject WorldReply(JsonObject world, JsonObject req)
+    {
+        if (world.ContainsKey("screen"))
+            world["topScreen"] ??= world["screen"]?.DeepClone();
+        if (world.ContainsKey("levelTick") || world.ContainsKey("ticks"))
+            world["tick"] = world[world.ContainsKey("levelTick") ? "levelTick" : "ticks"]?.DeepClone();
+        if (TryGetBool(world, "inGame", out bool inGame))
+        {
+            bool live = inGame && TryGetBool(world, "localPlayer", out bool local) && local;
+            world["inLevel"] = live;
+            if (!live)
+                world["player"] = null;
+            else
+            {
+                var player = world["player"] as JsonObject ?? new JsonObject();
+                player["eye"] ??= world["pos"] is JsonArray { Count: >= 3 } pos ? new JsonObject
+                {
+                    ["x"] = pos[0]?.DeepClone(), ["y"] = pos[1]?.DeepClone(), ["z"] = pos[2]?.DeepClone(),
+                } : null;
+                player["rot"] ??= world["rot"] is JsonArray { Count: >= 2 } rot ? new JsonObject
+                {
+                    ["pitch"] = rot[0]?.DeepClone(), ["yaw"] = rot[1]?.DeepClone(),
+                } : null;
+                player["slot"] ??= world["slot"]?.DeepClone();
+                world["player"] = player;
+            }
+        }
+
+        if (!req.ContainsKey("fields"))
+            return world;
+        if (req["fields"] is not JsonArray fields)
+            return Error("bad_args", "fields must be an array of names");
+        var result = new JsonObject { ["ok"] = true };
+        foreach (var field in fields)
+        {
+            if (field is not JsonValue name || !name.TryGetValue(out string? path))
+                return Error("bad_args", "fields must be an array of names");
+            JsonNode source = world;
+            JsonObject target = result;
+            int at = 0;
+            while (true)
+            {
+                int dot = path.IndexOf('.', at);
+                string key = dot < 0 ? path[at..] : path[at..dot];
+                if (source is not JsonObject obj || !obj.TryGetPropertyValue(key, out var next))
+                    return Error("bad_args", $"world has no field '{path}'");
+                if (dot < 0 || next is null)
+                {
+                    target[key] = next?.DeepClone();
+                    break;
+                }
+                if (next is not JsonObject)
+                    return Error("bad_args", $"world has no field '{path}'");
+                source = next;
+                target[key] ??= new JsonObject();
+                target = target[key]!.AsObject();
+                at = dot + 1;
+            }
+        }
+        return result;
     }
 
     private async Task<JsonObject> HandleTapAsync(JsonObject req, WebSocket? callerWs, CancellationToken cancel)
@@ -2018,7 +2102,22 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 if (forwarded["ops"] is JsonArray ops)
                     forwarded["ops"] = CreateStringArray(ReadPingOps(ops));
                 forwarded["modes"] = NormalizePingModes(forwarded["modes"] as JsonObject);
-                forwarded["features"] = CreateStringArray(ProxyFeatures);
+                var features = new List<string>(ProxyFeatures) { "worldFields" };
+                if (forwarded["features"] is JsonArray names)
+                {
+                    foreach (var name in names.OfType<JsonValue>())
+                        if (name.TryGetValue(out string? feature))
+                            features.Add(feature);
+                }
+                else if (forwarded["features"] is JsonObject flags)
+                {
+                    // Native anchor flags include explicit false values that a name list cannot express.
+                    forwarded["nativeFeatures"] ??= flags.DeepClone();
+                    foreach (var (key, _) in flags)
+                        if (TryGetBool(flags, key, out bool enabled) && enabled)
+                            features.Add(key);
+                }
+                forwarded["features"] = CreateStringArray(features);
                 EnsureClientSize(forwarded);
                 return forwarded;
             }
@@ -2647,7 +2746,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         string path = $"/sdcard/bedd_ui_{Guid.NewGuid():N}.xml";
         var (exit, stdout, _) = _adb.Shell(Serial,
             $"uiautomator dump {path} >/dev/null 2>&1 && cat {path} && rm -f {path}",
-            timeoutMs);
+            RequestDeadline.LimitCurrent(timeoutMs));
+        RequestDeadline.Current?.Check();
         return exit == 0 ? TryParseUiAutomatorXml(stdout) : null;
     }
 
@@ -3388,6 +3488,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             _ => null,
         };
         before ??= await ObserveUiAsync(readRequest, cancel).ConfigureAwait(false);
+        cancel.ThrowIfCancellationRequested();
         var reply = GetTrimmedString(req, "action")?.Equals("scroll", StringComparison.OrdinalIgnoreCase) == true
             ? ExecuteUiScroll(req, source, nodeRef, cx, cy)
             : ExecuteUiTap(req, source, nodeRef!, cx, cy, node);
@@ -3396,6 +3497,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
         int budget = TryGetCoord(req, "observeMs", out int ms) ? Math.Clamp(ms, 0, 5000) : 150;
         var after = before is null || budget == 0 ? null : await ObserveUntilAsync(before, budget, cancel).ConfigureAwait(false);
+        cancel.ThrowIfCancellationRequested();
         string outcome;
         if (before is null || after is null)
             outcome = "unverified";
@@ -4077,7 +4179,73 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     // first that fails, then `observe` (world and/or ui). The same shape as the Windows mod's op.
     internal const int MaxSteps = 64;
     private const int MaxStepDelayMs = 2000;
-    private static readonly TimeSpan StepsBudget = TimeSpan.FromSeconds(60);
+    private const int MaxBudgetMs = 60000;
+
+    // Propagate the deadline into nested reads and synchronous ADB calls without exposing it on the wire.
+    private sealed class RequestDeadline(TimeProvider clock, int limitMs, CancellationToken cancel)
+    {
+        private static readonly AsyncLocal<RequestDeadline?> Active = new();
+        public static RequestDeadline? Current => Active.Value;
+        private readonly long _start = clock.GetTimestamp();
+        private readonly RequestDeadline? _parent = Current;
+
+        public long ElapsedMs => (long)clock.GetElapsedTime(_start).TotalMilliseconds;
+        public int RemainingMs => cancel.IsCancellationRequested ? 0 :
+            (int)Math.Clamp(limitMs - ElapsedMs, 0, _parent?.RemainingMs ?? limitMs);
+
+        public void Check()
+        {
+            if (RemainingMs == 0)
+                throw new OperationCanceledException(cancel);
+        }
+
+        public int Limit(int ms)
+        {
+            int left = RemainingMs;
+            return left > 0 ? Math.Min(left, ms) : throw new OperationCanceledException(cancel);
+        }
+
+        public static int LimitCurrent(int ms) => Current?.Limit(ms) ?? ms;
+
+        public async Task PauseAsync(int ms)
+        {
+            long wake = ElapsedMs + ms;
+            while (true)
+            {
+                long pause = Math.Min(wake - ElapsedMs, RemainingMs);
+                if (pause <= 0)
+                    return;
+                await Task.Delay((int)pause, cancel).ConfigureAwait(false);
+            }
+        }
+
+        public async Task<JsonObject?> RunAsync(Func<CancellationToken, Task<JsonObject>> run)
+        {
+            int left = RemainingMs;
+            if (left == 0)
+                return null;
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            stop.CancelAfter(left);
+            var token = stop.Token;
+            try
+            {
+                // Some ADB methods block even before the first await. Stop waiting for them at the deadline.
+                var task = Task.Run(() =>
+                {
+                    Active.Value = this;
+                    Check();
+                    return run(token);
+                }, token);
+                var reply = await task.WaitAsync(token).ConfigureAwait(false);
+                return RemainingMs > 0 && !token.IsCancellationRequested ? reply : null;
+            }
+            catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+            {
+                return null;
+            }
+        }
+    }
+
     private static readonly HashSet<string> StepOps =
     [
         "key", "text", "mouse", "raw", "release", "flush", "focus", "ui", "look", "input", "slot", "action", "button", "settings",
@@ -4093,7 +4261,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
     {
         if (node is not JsonObject step)
             return "a step is an object {op, ...}";
-        string op = ((string?)step["op"] ?? "").Trim().ToLowerInvariant();
+        string op = GetTrimmedString(step, "op")?.ToLowerInvariant() ?? "";
         if (op.Length == 0)
             return "a step needs \"op\"";
         if (op == "steps")
@@ -4102,21 +4270,22 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             return $"'{op}' is not a step (reads go in \"observe\")";
         if (op == "ui")
         {
-            string action = ((string?)step["action"] ?? "").Trim().ToLowerInvariant();
+            string action = GetTrimmedString(step, "action")?.ToLowerInvariant() ?? "";
             if (action is "" or "view" or "tree" or "list" or "read" or "find")
                 return "a ui step acts: it needs \"action\" (reads go in \"observe\")";
         }
         return null;
     }
 
-    private async Task<JsonObject> HandleStepsAsync(JsonObject req, WebSocket? callerWs, CancellationToken cancel)
+    private async Task<JsonObject> HandleStepsAsync(JsonObject req, WebSocket? callerWs, UiSession ui, CancellationToken cancel)
     {
+        var deadline = new RequestDeadline(_options.Clock, MaxBudgetMs, cancel);
         if (req["steps"] is not JsonArray steps || steps.Count == 0)
             return Error("bad_args", "steps needs \"steps\": [{op, ...}, ...]");
         if (steps.Count > MaxSteps)
             return Error("bad_args", $"at most {MaxSteps} steps in one batch");
         int delayMs = 0;
-        if (req.ContainsKey("delayMs") && (!TryGetCoord(req, "delayMs", out delayMs) || delayMs < 0 || delayMs > MaxStepDelayMs))
+        if (req.ContainsKey("delayMs") && (req["delayMs"] is not JsonValue delay || !delay.TryGetValue(out delayMs) || delayMs < 0 || delayMs > MaxStepDelayMs))
             return Error("bad_args", $"delayMs must be 0..{MaxStepDelayMs}");
         if (req.ContainsKey("observe") && req["observe"] is not JsonObject)
             return Error("bad_args", "observe must be {world?: {fields}, ui?: {...}}");
@@ -4131,24 +4300,31 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             }
         }
 
+        static JsonObject BatchTimeout() => Error("timeout", "the batch ran out of its 60 s");
+        async Task<JsonObject> RunAsync(JsonObject request)
+        {
+            request.Remove("id");
+            return await deadline.RunAsync(async token =>
+                (await DispatchOpAsync(request, callerWs, ui, token).ConfigureAwait(false)).Reply
+            ).ConfigureAwait(false) ?? BatchTimeout();
+        }
+
         bool verbose = TryGetBool(req, "verbose", out bool v) && v;
-        var started = System.Diagnostics.Stopwatch.StartNew();
         var results = new JsonArray();
         JsonObject? failed = null;
         int executed = 0;
         for (; executed < steps.Count; executed++)
         {
-            if (started.Elapsed > StepsBudget)
+            if (executed > 0 && delayMs > 0)
+                await deadline.PauseAsync(delayMs).ConfigureAwait(false);
+            if (deadline.RemainingMs == 0)
             {
                 failed = Error("timeout", $"the batch ran out of its 60 s before step {executed}");
                 failed["failedStep"] = executed;
                 break;
             }
-            if (executed > 0 && delayMs > 0)
-                await Task.Delay(delayMs, cancel).ConfigureAwait(false);
             var step = (JsonObject)steps[executed]!.DeepClone();
-            step.Remove("id");
-            var (r, _, _) = await DispatchOpAsync(step, callerWs, cancel).ConfigureAwait(false);
+            var r = await RunAsync(step).ConfigureAwait(false);
             bool ok = GameClient.IsOk(r);
             JsonObject kept;
             if (verbose)
@@ -4176,50 +4352,56 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             }
         }
 
-        var reply = failed ?? new JsonObject { ["ok"] = true };
+        JsonObject? observation = null;
+        if (req["observe"] is JsonObject spec && deadline.RemainingMs > 0)
+        {
+            observation = new JsonObject();
+            foreach (string op in new[] { "world", "ui" })
+            {
+                if (!spec.ContainsKey(op))
+                    continue;
+                var read = spec[op] is JsonObject options ? (JsonObject)options.DeepClone() : new JsonObject();
+                read.Remove("action");
+                read["op"] = op;
+                var observed = await RunAsync(read).ConfigureAwait(false);
+                observed.Remove("id");
+                observed.Remove("ok");
+                observation[op] = observed;
+            }
+        }
+        var reply = failed ?? (deadline.RemainingMs == 0 ? BatchTimeout() : new JsonObject { ["ok"] = true });
         reply["executed"] = executed;
         reply["results"] = results;
-        reply["ms"] = started.ElapsedMilliseconds;
-        if (req["observe"] is JsonObject spec)
-        {
-            var observation = new JsonObject();
-            if (spec.ContainsKey("world"))
-            {
-                var w = spec["world"] is JsonObject wo ? (JsonObject)wo.DeepClone() : new JsonObject();
-                w["op"] = "world";
-                var (wr, _, _) = await DispatchOpAsync(w, callerWs, cancel).ConfigureAwait(false);
-                wr.Remove("id");
-                wr.Remove("ok");
-                observation["world"] = wr;
-            }
-            if (spec.ContainsKey("ui"))
-            {
-                var u = spec["ui"] is JsonObject uo ? (JsonObject)uo.DeepClone() : new JsonObject();
-                u.Remove("action");
-                u["op"] = "ui";
-                var (ur, _, _) = await DispatchOpAsync(u, callerWs, cancel).ConfigureAwait(false);
-                ur.Remove("id");
-                ur.Remove("ok");
-                observation["ui"] = ur;
-            }
+        reply["ms"] = deadline.ElapsedMs;
+        if (observation is not null)
             reply["observation"] = observation;
-        }
         return reply;
     }
 
-    // `wait`: the conditions the proxy can read on its own: `screen` and `ui` {find, present} from the
-    // UI (JSON UI, Ore UI or uiautomator), and `ms`. The world and tick conditions need the Windows mod.
+    // Internal UI reads must not replace the caller's current refs or publish a revision.
     private async Task<JsonObject> HandleWaitAsync(JsonObject req, CancellationToken cancel)
     {
+        int timeoutMs = 5000;
+        if (req.ContainsKey("timeoutMs") && (req["timeoutMs"] is not JsonValue timeout || !timeout.TryGetValue(out timeoutMs) || timeoutMs < 0))
+            return Error("bad_args", "timeoutMs must be >= 0");
+        var deadline = new RequestDeadline(_options.Clock, Math.Min(timeoutMs, MaxBudgetMs), cancel);
         if (req["until"] is not JsonObject until || until.Count == 0)
-            return Error("bad_args", "wait needs \"until\": {screen, ui:{find, present}, ms}");
+            return Error("bad_args", "wait needs \"until\": {screen, inLevel, ui:{find, present}, tick, ticks, ms}");
         foreach (var (k, _) in until)
         {
-            if (k is "inLevel" or "tick" or "ticks")
-                return Error("unsupported", $"until.{k} is not read on Android (screen, ui and ms are)");
-            if (k is not ("screen" or "ui" or "ms"))
-                return Error("bad_args", $"unknown wait condition '{k}' (screen, ui, ms)");
+            if (k is not ("screen" or "inLevel" or "ui" or "tick" or "ticks" or "ms"))
+                return Error("bad_args", $"unknown wait condition '{k}' (screen, inLevel, ui, tick, ticks, ms)");
         }
+        bool checkLevel = until.ContainsKey("inLevel"), inLevel = false;
+        if (checkLevel && !TryGetBool(until, "inLevel", out inLevel))
+            return Error("bad_args", "until.inLevel must be true or false");
+        bool relative = until.ContainsKey("ticks");
+        if (relative && until.ContainsKey("tick"))
+            return Error("bad_args", "until.tick and until.ticks are exclusive");
+        bool checkTick = relative || until.ContainsKey("tick");
+        ulong target = 0;
+        if (checkTick && (until[relative ? "ticks" : "tick"] is not JsonValue count || !count.TryGetValue(out target)))
+            return Error("bad_args", "until.tick and until.ticks must be non-negative integers");
         string? screen = null;
         if (until.ContainsKey("screen"))
         {
@@ -4238,56 +4420,94 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 return Error("bad_args", "until.ui.present must be true or false");
         }
         int minMs = 0;
-        if (until.ContainsKey("ms") && (!TryGetCoord(until, "ms", out minMs) || minMs < 0))
+        if (until.ContainsKey("ms") && (until["ms"] is not JsonValue ms || !ms.TryGetValue(out minMs) || minMs < 0))
             return Error("bad_args", "until.ms must be >= 0");
-        int timeoutMs = 5000;
-        if (req.ContainsKey("timeoutMs") && (!TryGetCoord(req, "timeoutMs", out timeoutMs) || timeoutMs < 0))
-            return Error("bad_args", "timeoutMs must be >= 0");
-        timeoutMs = Math.Min(timeoutMs, 60000);
-
-        var started = System.Diagnostics.Stopwatch.StartNew();
-        string lastScreen = "";
-        string? lastLine = null;
-        for (;;)
+        bool needWorld = checkLevel || checkTick;
+        var last = new JsonObject();
+        ulong? baseline = null;
+        bool levelClock = false;
+        while (deadline.RemainingMs > 0)
         {
-            bool timeOk = started.ElapsedMilliseconds >= Math.Min(minMs, 60000);
+            bool worldOk = !needWorld;
             bool screenOk = screen is null, uiOk = find is null;
-            if (timeOk && (screen is not null || find is not null))
+            if (needWorld || (screen is not null && IsHybrid))
+            {
+                var world = await deadline.RunAsync(token => HandleHybridOnlyOpAsync("world",
+                    new JsonObject { ["op"] = "world" }, token)).ConfigureAwait(false);
+                if (world is null)
+                    break;
+                if (GameClient.IsOk(world))
+                {
+                    bool hasLevel = TryGetBool(world, "inLevel", out bool live);
+                    if (hasLevel)
+                    {
+                        live &= !world.ContainsKey("player") || world["player"] is not null;
+                        last["inLevel"] = live;
+                    }
+                    worldOk = !checkLevel || (hasLevel && live == inLevel);
+                    if (world["topScreen"] is { } top)
+                    {
+                        last["topScreen"] = top.DeepClone();
+                        screenOk |= string.Equals((string?)top, screen, StringComparison.OrdinalIgnoreCase);
+                    }
+                    if (world["tick"] is JsonValue value && value.TryGetValue(out ulong tick))
+                    {
+                        last["tick"] = tick;
+                        // Level and update counters have different origins. Never subtract one from the other.
+                        bool useLevel = world.ContainsKey("levelTick");
+                        if (baseline is null || levelClock != useLevel)
+                        {
+                            levelClock = useLevel;
+                            baseline = tick;
+                        }
+                        worldOk &= relative ? tick >= baseline.Value && tick - baseline.Value >= target : tick >= target;
+                    }
+                    else if (checkTick)
+                        worldOk = false;
+                }
+                else if (needWorld && (string?)world["code"] != "timeout")
+                    return world;
+            }
+            bool timeOk = deadline.ElapsedMs >= minMs;
+            if (timeOk && worldOk && (!screenOk || find is not null))
             {
                 var read = new JsonObject { ["op"] = "ui" };
                 if (find is not null)
                     read["query"] = find;
-                var r = await HandleUiAsync(read, cancel).ConfigureAwait(false);
+                var r = await deadline.RunAsync(token => HandleUiAsync(new UiSession(), read, token)).ConfigureAwait(false);
+                if (r is null)
+                    break;
                 if (GameClient.IsOk(r))
                 {
-                    lastScreen = (string?)r["screen"] ?? (string?)r["url"] ?? (string?)r["title"] ?? lastScreen;
-                    screenOk = screen is null || string.Equals(lastScreen, screen, StringComparison.OrdinalIgnoreCase);
-                    if (find is not null)
+                    string? current = (string?)r["screen"] ?? (string?)r["url"] ?? (string?)r["scene"] ?? (string?)r["title"];
+                    if (current is not null)
                     {
-                        var nodes = r["nodes"] as JsonArray;
-                        lastLine = nodes is { Count: > 0 } ? ((string?)nodes[0]?["text"] ?? (string?)nodes[0]?["name"]) : null;
-                        uiOk = present == nodes is { Count: > 0 };
+                        last["screen"] = current;
+                        screenOk |= string.Equals(current, screen, StringComparison.OrdinalIgnoreCase);
+                    }
+                    if (find is not null && r["nodes"] is JsonArray nodes)
+                    {
+                        last.Remove("line");
+                        if (nodes.Count > 0 && (nodes[0]?["text"] ?? nodes[0]?["name"]) is { } line)
+                            last["line"] = line.DeepClone();
+                        uiOk = present == (nodes.Count > 0);
                     }
                 }
             }
-            if (timeOk && screenOk && uiOk)
+            long elapsed = deadline.ElapsedMs;
+            if (timeOk && worldOk && screenOk && uiOk && deadline.RemainingMs > 0)
             {
-                var done = new JsonObject { ["ok"] = true, ["waitedMs"] = started.ElapsedMilliseconds };
-                if (lastScreen.Length > 0)
-                    done["screen"] = lastScreen;
-                if (lastLine is not null)
-                    done["line"] = lastLine;
-                return done;
+                last["ok"] = true;
+                last["waitedMs"] = elapsed;
+                return last;
             }
-            if (started.ElapsedMilliseconds >= timeoutMs)
-            {
-                var e = Error("timeout", "the game did not reach the state within timeoutMs");
-                e["waitedMs"] = started.ElapsedMilliseconds;
-                e["last"] = new JsonObject { ["screen"] = lastScreen };
-                return e;
-            }
-            await Task.Delay(100, cancel).ConfigureAwait(false);
+            int pause = timeOk ? 50 : (int)Math.Max(0, minMs - elapsed);
+            await deadline.PauseAsync(needWorld ? Math.Min(50, pause) : pause).ConfigureAwait(false);
         }
+        var error = Error("timeout", "the game did not reach the state within timeoutMs");
+        error["waitedMs"] = deadline.ElapsedMs;
+        error["last"] = last;
+        return error;
     }
 
     private async Task<JsonObject> HandleScreenshotAsync(JsonObject req, CancellationToken cancel)
@@ -4888,6 +5108,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         bool restored = false;
         if (shouldRestore && !string.IsNullOrEmpty(targetPkg))
         {
+            RequestDeadline.Current?.Check();
             _adb.StartApp(Serial, targetPkg);
             restored = true;
             focus = QueryCurrentFocus(out _, out _, forceRefresh: true);
@@ -6154,7 +6375,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
 
     private void RunInputChecked(string shellCmd)
     {
-        var (exit, _, stderr) = _adb.Shell(Serial, shellCmd, 15000);
+        var (exit, _, stderr) = _adb.Shell(Serial, shellCmd, RequestDeadline.LimitCurrent(15000));
         if (exit != 0)
             throw new InvalidOperationException($"adb shell '{shellCmd}' failed (exit {exit}): {stderr.Trim()}");
         Interlocked.Increment(ref _syntheticCount);

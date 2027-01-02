@@ -21,10 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Android `ui` reads use increasing integer revisions and return `changed` with a `diff` of `add`, `remove` and `update` operations on node refs. `add` and `update` include the zero-based `index` in the resulting `nodes`. Each connection has its own refs and keeps 16 revisions. A missing revision, source change or explicit `full: true` returns the full ordered `nodes`.
 - `ui` actions and `mouse` accept `find` with an optional `role`. Both platforms try case-insensitive exact matches before substrings. `ambiguous` lists `candidates` as Windows lines or Android objects with `ref`, `role` and `text`; no match gives `not_found`.
 - When the front screen can be read in time, `ui` actions return its `revision` and a `diff` for same-screen changes. Android uses the unfiltered view and returns `full: true` with `nodes` on `closed`. Over 40 changes, Windows actions and Android reads and actions include the first 40 changes, `truncated: true`, `full: true` and the complete uncapped `view` or `nodes`.
-- `steps` op (Windows mod and Android proxy): up to 64 requests in order in one round trip, each checked before any runs, stopping at the first that fails, with an optional `observe` (`world` and/or `ui`) at the end.
-- `wait` op: replies once the game is in a state (`screen`, `inLevel`, `ui` text present or absent, a client `tick` or `ticks`, at least `ms`), instead of a caller polling; the Android proxy reads `screen`, `ui` and `ms`.
-- `world` takes `fields` (`["topScreen", "player.eye"]`) and answers only those.
-- `ping` lists `features` (`steps`, `wait`, `uiSince`, `uiFind`, `worldFields`) so a client can adapt to what a game supports.
+- Windows and Android proxy `steps` checks up to 64 steps before executing them in order and stops on the first failure. Delays, actions, waits and final `observe` reads share a 60-second deadline. Windows holds the input lock throughout, including for `look` and `input`, while independent reads and waits can proceed.
+- `wait` checks `screen`, `ui` text presence or absence, minimum `ms`, `inLevel`, and either absolute `tick` or relative `ticks`. Reads and sleeps share the timeout; late matches cannot succeed. Android world and tick checks require hybrid mode. Windows uses client ticks; Android uses `levelTick` when present and native update count `ticks` otherwise.
+- `world.fields` and `steps.observe.world.fields` select nested fields such as `player.eye.x`. Android hybrid adds `topScreen`, `inLevel`, `tick` and `player` aliases while preserving the native snapshot, including `dimension` and `levelTick` when available.
+- `ping.features` lists `steps`, `wait`, `uiSince`, `uiFind` and, on Windows clients and connected Android hybrid proxies, `worldFields`. The proxy merges enabled native flags and preserves the native boolean map in `nativeFeatures`.
 
 ### Changed
 

@@ -132,6 +132,28 @@ $second = "账号 B 的别名"
 已知的动作放进一个请求里一起发送，并让游戏在就绪时回复，而不是轮询：
 `await call('steps', { steps: [{ op: 'ui', action: 'click', find: 'Play' }, { op: 'wait', until: { screen: '/play/all' } }], observe: { ui: {} } })`。
 
+`steps` 执行前先检查所有步骤（最多 64 步），遇到失败即停止。步骤间延迟、动作、等待和最后的 `observe`
+共用 60 秒。Windows 在整个批次内持有输入锁，`look` 和 `input` 也受此锁约束；读取和单独的 `wait` 仍可并行。
+`wait` 要求所有条件在截止前同时成立（`timeoutMs` 默认 5000，最大 60000），超时后可在 `last` 查看最近读到的状态。
+
+```js
+await call('steps', {
+  steps: [{ op: 'wait', until: { inLevel: true, ticks: 2 }, timeoutMs: 10000 }],
+  observe: { world: { fields: ['topScreen', 'tick', 'player.eye.x', 'player.rot'] } }
+});
+```
+
+`world.fields` 与 `observe.world.fields` 保留所选字段的嵌套结构。没有玩家时 `player` 保持为 `null`，
+未知字段返回 `bad_args`。`until.tick` 指定绝对数值，`until.ticks` 指定增量，二者互斥。Windows 使用客户端刻数。
+Android 混合模式优先使用 `levelTick`，仅在缺少该字段时使用原生更新计数 `ticks`。相对等待以第一次采样为基准，
+计数来源变化时重新取基准。代理保留原生字段（包括可用时的 `dimension`），将 `screen` 映射为 `topScreen`，
+将 `inGame && localPlayer` 映射为 `inLevel`，将 `pos`、`rot`、`slot` 分别映射为 `player.eye`、`player.rot`、`player.slot`。
+
+可通过 `ping.features` 检查 `steps`、`wait`、`uiSince`、`uiFind` 和 `worldFields`。Android 代理还会加入已启用的
+原生能力名，并在 `nativeFeatures` 中保留原始布尔值表。纯 ADB 模式支持 `ui` 和 `ms`；`screen` 需要界面名或 URL，
+纯 ADB 读取时可能拿不到这两项。
+`world`、`inLevel` 和刻数条件需要混合模式。
+
 协议：[`spec/bedd.asyncapi.yaml`](spec/bedd.asyncapi.yaml)（AsyncAPI 3.0）和
 [WebSocket 参考](https://levimc.org/zh-Hans/BeDD/reference/websocket)。
 
