@@ -406,12 +406,12 @@ json handle(json const& j) {
         r["kind"]        = "client";
         r["defaultMode"] = "bedboo";
         r["modes"]       = {
-            {"bedboo", {"world", "look", "input", "slot", "action", "button", "settings", "send", "stack", "timescale", "join", "tap"}},
+            {"bedboo", {"world", "look", "input", "slot", "action", "button", "settings", "send", "stack", "timescale", "join", "tap", "dig"}},
             {"input",  {"key", "text", "mouse", "raw", "release", "flush", "focus", "window", "screenshot"}              },
             {"ui",     {"ui", "oreui"}                                                                             },
         };
         // What this mod can do beyond the ops in modes, for clients that adapt (BeDD.exe agent mcp).
-        r["features"] = {"steps", "wait", "uiSince", "uiFind", "worldFields"};
+        r["features"] = {"steps", "wait", "uiSince", "uiFind", "worldFields", "worldTarget", "inputUntil", "dig"};
         r.update(windowInfo());
     } else if (op == "state") {
         auto& s = stats();
@@ -577,6 +577,8 @@ json handle(json const& j) {
         r = screenshotOp(j);
     } else if (op == "ui") {
         r = uiOp(j);
+    } else if (op == "dig") {
+        return digOp(j);
     } else if (op == "steps") {
         return stepsOp(j);
     } else if (op == "wait") {

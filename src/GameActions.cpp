@@ -125,6 +125,8 @@ std::vector<std::shared_ptr<Command>> gWaiting; // slot commands waiting for the
 std::vector<int>                      gKeysUp;  // keys to release on the next tick, in this order
 int64_t                               gKeyDownTick = 0;
 std::array<Held, kButtons.size()>     gHeld{};
+std::array<uint64_t, kButtons.size()> gReleases{};    // holds ended, per button
+std::array<char const*, kButtons.size()> gLastRelease{}; // why the last one ended
 int64_t                               gTick = 0;
 int                                   gSlot = -1;
 json                                  gRenderDistance; // renderDistance(), refreshed every 20 ticks (the probe)
@@ -144,8 +146,12 @@ void setButton(size_t b, bool down) {
     gameInputMouse(0, 0, 0, kButtons[b].gi, down);
 }
 
-void releaseHeld(size_t b) {
-    if (gHeld[b].down) setButton(b, false);
+void releaseHeld(size_t b, char const* why = "released") {
+    if (gHeld[b].down) {
+        setButton(b, false);
+        ++gReleases[b];
+        gLastRelease[b] = why;
+    }
     gHeld[b] = {};
 }
 
@@ -185,17 +191,18 @@ void pressKeys(std::initializer_list<int> keys) {
 
 bool inLevel() { return gTick > 0 && !clientTickStale(); }
 
-// True when the client's hit result no longer points at the block `h` was pressed on, or that block changed.
-bool targetChanged(Held const& h, LocalPlayer& player) {
+// Why a releaseOn:blockChange hold ends now: "targetMoved" (the client's hit result no longer points
+// at the block `h` was pressed on), "blockChanged" (that block changed or is gone), else nullptr.
+char const* holdEnd(Held const& h, LocalPlayer& player) {
     HitResult const& hit = player.getLevel().getHitResult();
     if (hit.mType != HitResultType::Tile || hit.mBlock.x != h.pos.x || hit.mBlock.y != h.pos.y || hit.mBlock.z != h.pos.z)
-        return true;
+        return "targetMoved";
 #if BEDD_MC_AT_LEAST(26, 40)
     Block const& now = player.getDimensionBlockSourceConst().getBlock(h.pos);
 #else
     Block const& now = player.getDimensionBlockSource().getBlock(h.pos);
 #endif
-    return &now != h.block || now.isAir();
+    return &now != h.block || now.isAir() ? "blockChanged" : nullptr;
 }
 
 // Client thread, under gMutex. A null reply = the command waits (gWaiting).
@@ -334,12 +341,16 @@ void onTick() {
         if (!h.down) continue;
         if (!vstate::keyDown(kButtons[b].vk)) { // released by the `release` op
             h = {};
+            ++gReleases[b];
+            gLastRelease[b] = "released";
             continue;
         }
-        bool expired = h.releaseTick >= 0 && gTick >= h.releaseTick;
-        if (expired || (h.onBlockChange && (!player || targetChanged(h, *player)))) {
-            if (options().trace) log().info("button {} released at tick {}", kButtons[b].name, gTick);
-            releaseHeld(b);
+        bool        expired = h.releaseTick >= 0 && gTick >= h.releaseTick;
+        char const* why     = expired ? "ticks" : nullptr;
+        if (!why && h.onBlockChange) why = player ? holdEnd(h, *player) : "noPlayer";
+        if (why) {
+            if (options().trace) log().info("button {} released at tick {} ({})", kButtons[b].name, gTick, why);
+            releaseHeld(b, why);
         }
     }
 }
@@ -405,6 +416,13 @@ void releaseGameButtons() {
     std::lock_guard lock(gMutex);
     for (size_t b = 0; b < kButtons.size(); ++b) releaseHeld(b);
     releaseKeys();
+}
+
+ButtonState buttonState(std::string const& button) {
+    std::lock_guard lock(gMutex);
+    size_t          b = buttonIndex(button);
+    if (b == kButtons.size()) return {};
+    return {gHeld[b].down, gReleases[b], gLastRelease[b] ? gLastRelease[b] : ""};
 }
 
 nlohmann::json gameActionOp(std::string const& op, nlohmann::json const& req) {
