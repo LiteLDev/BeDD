@@ -20,6 +20,7 @@
 // the client sends request_chunk_radius itself.
 #include "BeDD.h"
 #include "VersionCompat.h"
+#include "WsServer.h"
 
 #include <algorithm>
 #include <array>
@@ -97,6 +98,17 @@ json renderDistance(ClientInstance& client) {
 #endif
 }
 
+// A completion belongs to one dig, even if several holds end before its waiter wakes.
+struct DigHold {
+    uint64_t                              generation{};
+    std::chrono::steady_clock::time_point deadline;
+    std::shared_ptr<ws::Connection>       connection;
+    char const*                           reason = nullptr;
+    uint64_t                              startTick{};
+
+    bool disconnected() const { return connection && connection->closed(); }
+};
+
 struct Held {
     bool        down        = false;
     int64_t     releaseTick = -1; // -1 = no tick limit
@@ -104,6 +116,7 @@ struct Held {
     BlockPos    pos{};
     Block const* block = nullptr;
     uint64_t    owner = 0; // the client that pressed it (currentClient(); 0 = none)
+    std::shared_ptr<DigHold> dig;
 };
 
 // One queued op, applied by the tick listener.
@@ -116,6 +129,7 @@ struct Command {
     int         waitSlot  = -1; // slot: replied once the player holds it (hotbar key fallback)
     int64_t     waitUntil = 0;
     uint64_t    owner     = 0; // currentClient() of the request
+    std::shared_ptr<DigHold> dig;
 };
 
 std::mutex                            gMutex; // everything below
@@ -125,8 +139,7 @@ std::vector<std::shared_ptr<Command>> gWaiting; // slot commands waiting for the
 std::vector<int>                      gKeysUp;  // keys to release on the next tick, in this order
 int64_t                               gKeyDownTick = 0;
 std::array<Held, kButtons.size()>     gHeld{};
-std::array<uint64_t, kButtons.size()> gReleases{};    // holds ended, per button
-std::array<char const*, kButtons.size()> gLastRelease{}; // why the last one ended
+uint64_t                              gDigGeneration = 0;
 int64_t                               gTick = 0;
 int                                   gSlot = -1;
 json                                  gRenderDistance; // renderDistance(), refreshed every 20 ticks (the probe)
@@ -146,13 +159,17 @@ void setButton(size_t b, bool down) {
     gameInputMouse(0, 0, 0, kButtons[b].gi, down);
 }
 
-void releaseHeld(size_t b, char const* why = "released") {
-    if (gHeld[b].down) {
-        setButton(b, false);
-        ++gReleases[b];
-        gLastRelease[b] = why;
+void finishHeld(Held& h, char const* why) {
+    if (h.dig) {
+        h.dig->reason = why;
+        gApplied.notify_all();
     }
-    gHeld[b] = {};
+    h = {};
+}
+
+void releaseHeld(size_t b, char const* why = "released") {
+    if (gHeld[b].down) setButton(b, false);
+    finishHeld(gHeld[b], why);
 }
 
 json heldNames() {
@@ -194,15 +211,17 @@ bool inLevel() { return gTick > 0 && !clientTickStale(); }
 // Why a releaseOn:blockChange hold ends now: "targetMoved" (the client's hit result no longer points
 // at the block `h` was pressed on), "blockChanged" (that block changed or is gone), else nullptr.
 char const* holdEnd(Held const& h, LocalPlayer& player) {
-    HitResult const& hit = player.getLevel().getHitResult();
-    if (hit.mType != HitResultType::Tile || hit.mBlock.x != h.pos.x || hit.mBlock.y != h.pos.y || hit.mBlock.z != h.pos.z)
-        return "targetMoved";
 #if BEDD_MC_AT_LEAST(26, 40)
     Block const& now = player.getDimensionBlockSourceConst().getBlock(h.pos);
 #else
     Block const& now = player.getDimensionBlockSource().getBlock(h.pos);
 #endif
-    return &now != h.block || now.isAir() ? "blockChanged" : nullptr;
+    // A successful break can advance the hit result to the block behind it on the same tick.
+    if (&now != h.block || now.isAir()) return "blockChanged";
+    HitResult const& hit = player.getLevel().getHitResult();
+    if (hit.mType != HitResultType::Tile || hit.mBlock.x != h.pos.x || hit.mBlock.y != h.pos.y || hit.mBlock.z != h.pos.z)
+        return "targetMoved";
+    return nullptr;
 }
 
 // Client thread, under gMutex. A null reply = the command waits (gWaiting).
@@ -291,10 +310,25 @@ json apply(Command& c, ClientInstance& client, LocalPlayer& player) {
                 {"y", hit.mBlock.y},
                 {"z", hit.mBlock.z}
             };
+            if (c.dig) {
+                auto const& target = c.req.at("block");
+                bool const matches = target.is_null() || (target.at("x") == hit.mBlock.x && target.at("y") == hit.mBlock.y
+                                                          && target.at("z") == hit.mBlock.z);
+                if (!matches || next.block->isAir()) {
+                    json e = fail("refused", "dig: the requested block is obstructed or out of reach");
+                    e["target"] = r["block"];
+                    return e;
+                }
+                if (c.dig->disconnected()) return fail("busy", "dig: client disconnected");
+                if (std::chrono::steady_clock::now() >= c.dig->deadline) return fail("timeout", "dig: timed out before attack");
+                next.dig = c.dig;
+                next.dig->startTick = clientTicks();
+            }
         }
         // (the `release` op may have let go of it since the last tick)
         if (!h.down || !vstate::keyDown(kButtons[b].vk)) setButton(b, true);
-        h = next;
+        finishHeld(h, "replaced");
+        h = std::move(next);
         r["button"] = kButtons[b].name;
         r["held"]   = heldNames();
     }
@@ -340,13 +374,13 @@ void onTick() {
         Held& h = gHeld[b];
         if (!h.down) continue;
         if (!vstate::keyDown(kButtons[b].vk)) { // released by the `release` op
-            h = {};
-            ++gReleases[b];
-            gLastRelease[b] = "released";
+            finishHeld(h, "released");
             continue;
         }
         bool        expired = h.releaseTick >= 0 && gTick >= h.releaseTick;
         char const* why     = expired ? "ticks" : nullptr;
+        if (h.dig && h.dig->disconnected()) why = "disconnected";
+        else if (h.dig && std::chrono::steady_clock::now() >= h.dig->deadline) why = "timeout";
         if (!why && h.onBlockChange) why = player ? holdEnd(h, *player) : "noPlayer";
         if (why) {
             if (options().trace) log().info("button {} released at tick {} ({})", kButtons[b].name, gTick, why);
@@ -398,9 +432,18 @@ constexpr int64_t kOrphanTicks = 1200;
 
 void releaseGameButtonsOf(uint64_t client) {
     std::lock_guard lock(gMutex);
+    for (auto& c : gQueue) {
+        if (!c->dig || c->owner != client) continue;
+        c->cancelled = true;
+        gApplied.notify_all();
+    }
     for (size_t b = 0; b < kButtons.size(); ++b) {
         Held& h = gHeld[b];
         if (!h.down || h.owner != client) continue;
+        if (h.dig) {
+            releaseHeld(b, "disconnected");
+            continue;
+        }
         h.owner = 0;
         if (h.releaseTick >= 0) continue;
         if (h.onBlockChange) {
@@ -414,15 +457,52 @@ void releaseGameButtonsOf(uint64_t client) {
 
 void releaseGameButtons() {
     std::lock_guard lock(gMutex);
+    for (auto& c : gQueue)
+        if (c->dig) c->cancelled = true;
+    gApplied.notify_all();
     for (size_t b = 0; b < kButtons.size(); ++b) releaseHeld(b);
     releaseKeys();
 }
 
-ButtonState buttonState(std::string const& button) {
-    std::lock_guard lock(gMutex);
-    size_t          b = buttonIndex(button);
-    if (b == kButtons.size()) return {};
-    return {gHeld[b].down, gReleases[b], gLastRelease[b] ? gLastRelease[b] : ""};
+json digAttack(json const& block, std::chrono::steady_clock::time_point deadline) {
+    using Clock = std::chrono::steady_clock;
+    if (!options().gameHooks || !gTickListener) return disabled("dig");
+    auto c             = std::make_shared<Command>();
+    c->op              = "button";
+    c->req             = {{"button", "attack"}, {"action", "down"}, {"releaseOn", "blockChange"}, {"block", block}};
+    c->owner           = currentClient();
+    c->dig             = std::make_shared<DigHold>();
+    c->dig->connection = currentConnection();
+    c->dig->deadline   = deadline;
+
+    std::unique_lock lock(gMutex);
+    if (!inLevel()) return fail("not_in_level", "dig: not in a world");
+    if (Clock::now() >= deadline) return fail("timeout", "dig: timed out before attack");
+    c->dig->generation = ++gDigGeneration;
+    // The lock covers both the ownership check and release, including on exceptions.
+    struct Cleanup {
+        std::shared_ptr<Command> const& command;
+        ~Cleanup() {
+            if (!command->done) std::erase(gQueue, command);
+            size_t const b = buttonIndex("attack");
+            auto const&  h = gHeld[b];
+            if (h.owner == command->owner && h.dig && h.dig->generation == command->dig->generation) releaseHeld(b);
+        }
+    } cleanup{c};
+    gQueue.push_back(c);
+    while (!c->cancelled && !c->dig->disconnected() && Clock::now() < deadline) {
+        if (c->done && (!c->reply.value("ok", false) || c->dig->reason)) break;
+        gApplied.wait_until(lock, std::min(deadline, Clock::now() + 10ms));
+    }
+    if (!c->done) {
+        if (c->cancelled || c->dig->disconnected()) return fail("busy", "dig: cancelled before attack");
+        return fail("timeout", "dig: timed out before attack");
+    }
+    if (!c->reply.value("ok", false)) return std::move(c->reply);
+    auto const& d = *c->dig;
+    c->reply["reason"] = d.reason ? d.reason : (d.disconnected() ? "disconnected" : "timeout");
+    c->reply["ticks"] = clientTicks() - d.startTick;
+    return std::move(c->reply);
 }
 
 nlohmann::json gameActionOp(std::string const& op, nlohmann::json const& req) {

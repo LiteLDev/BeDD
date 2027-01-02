@@ -382,14 +382,8 @@ void releaseGameButtons();
 void releaseGameButtonsOf(uint64_t client);
 /// Reply of a `slot`, `action` or `button` request.
 [[nodiscard]] nlohmann::json gameActionOp(std::string const& op, nlohmann::json const& req);
-/// A `button`: whether it is held, how many of its holds have ended, and why the last one did
-/// ("blockChanged", "targetMoved", "ticks", "noPlayer", "released").
-struct ButtonState {
-    bool        down     = false;
-    uint64_t    releases = 0;
-    std::string lastRelease;
-};
-[[nodiscard]] ButtonState buttonState(std::string const& button);
+/// Press attack only on the requested block (null for any block), then wait for this hold to end.
+[[nodiscard]] nlohmann::json digAttack(nlohmann::json const& block, std::chrono::steady_clock::time_point deadline);
 
 // ---------------------------------------------------------------------------------------------
 // Dig (Dig.cpp): the `dig` op (config gameHooks): aim at a block, hold attack until it breaks.

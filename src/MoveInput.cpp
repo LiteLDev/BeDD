@@ -31,6 +31,7 @@
 // Everything here is off unless config.json has "gameHooks": true.
 #include "BeDD.h"
 #include "VersionCompat.h"
+#include "WsServer.h"
 
 #include <algorithm>
 #include <array>
@@ -53,6 +54,8 @@
 #include "mc/client/game/ClientInstance.h"
 
 namespace bedd {
+
+std::chrono::steady_clock::time_point stepDeadline();
 
 namespace {
 
@@ -348,24 +351,49 @@ json parseUntil(json const& j, Until& u) {
     return nullptr;
 }
 
-// An "until" request, once its override is set: wait until the player got there (or the override
-// was released or replaced, or timeoutMs), then end the override if it is still this request's.
-json waitUntil(Until const& u, uint64_t gen, json r) {
-    WorldPose const start     = worldPose();
-    uint64_t const  startTick = clientTicks();
-    auto const      deadline  = Clock::now() + std::chrono::milliseconds(u.timeoutMs);
+bool ownsOverride(Override const& o) {
+    return gOverride.owner == o.owner && gOverride.gen == o.gen;
+}
+
+void releaseOverride(Override const* expected) {
+    // Take these in the same order as a key refresh. No replacement can install its keys
+    // between the ownership check and the key-up messages.
+    std::lock_guard keys(gKeyMutex);
+    {
+        std::lock_guard lock(gMutex);
+        if (expected && !ownsOverride(*expected)) return;
+        gOverride = {};
+    }
+    applyKeysLocked(nullptr);
+}
+
+json waitUntil(Until const& u, Override const& o, WorldPose const& start, uint64_t startTick, json r) {
+    auto const      connection = currentConnection();
     std::string     outcome;
     WorldPose       at = start;
     for (;;) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::this_thread::sleep_until(std::min(o.deadline, Clock::now() + std::chrono::milliseconds(10)));
+        at = worldPose();
         {
             std::lock_guard lock(gMutex);
-            if (!gOverride.active || gOverride.gen != gen) {
-                outcome = gOverride.gen != gen ? "replaced" : "released";
+            if (!ownsOverride(o)) {
+                outcome = gOverride.gen ? "replaced" : "released";
                 break;
             }
         }
-        at             = worldPose();
+        if (!at.inLevel) {
+            outcome = "left";
+            break;
+        }
+        // live() may have retired this same generation at its deadline already.
+        if (Clock::now() >= o.deadline) {
+            outcome = "timeout";
+            break;
+        }
+        if (connection && connection->closed()) {
+            outcome = "cancelled";
+            break;
+        }
         double moved   = std::hypot(at.x - start.x, at.z - start.z);
         bool   reached = (u.distance > 0 && moved >= u.distance) || (u.hasPoint && std::hypot(at.x - u.px, at.z - u.pz) <= u.within)
                     || (u.ticks > 0 && clientTicks() - startTick >= static_cast<uint64_t>(u.ticks));
@@ -373,26 +401,6 @@ json waitUntil(Until const& u, uint64_t gen, json r) {
             outcome = "reached";
             break;
         }
-        if (!at.inLevel) {
-            outcome = "left";
-            break;
-        }
-        if (Clock::now() >= deadline) {
-            outcome = "timeout";
-            break;
-        }
-    }
-    bool mine = false;
-    {
-        std::lock_guard lock(gMutex);
-        if (gOverride.gen == gen) {
-            mine             = gOverride.active;
-            gOverride.active = false;
-        }
-    }
-    if (mine && !viaHooks()) {
-        std::lock_guard keys(gKeyMutex);
-        applyKeysLocked(nullptr);
     }
     r["reached"]  = outcome == "reached";
     r["moved"]    = std::round(std::hypot(at.x - start.x, at.z - start.z) * 100) / 100;
@@ -460,16 +468,7 @@ void uninstallMoveInputHooks() {
 #endif
 }
 
-void clearMoveInput() {
-    {
-        std::lock_guard lock(gMutex);
-        gOverride.active = false;
-    }
-    if (gInstalled && !viaHooks()) {
-        std::lock_guard lock(gKeyMutex);
-        applyKeysLocked(nullptr);
-    }
-}
+void clearMoveInput() { releaseOverride(nullptr); }
 
 json moveInputOp(json const& j) {
     if (!options().gameHooks || !gInstalled) return disabled();
@@ -480,9 +479,13 @@ json moveInputOp(json const& j) {
     bool action = j.contains("move") || j.contains("jump") || j.contains("sneak") || j.contains("sprint") || j.contains("ttlMs")
         || j.contains("ttlTicks") || j.contains("until");
     Until until;
+    WorldPose start;
+    uint64_t startTick = 0;
     if (j.contains("until")) {
         if (json e = parseUntil(j, until); !e.is_null()) return e;
-        if (!worldPose().inLevel)
+        start = worldPose();
+        startTick = clientTicks();
+        if (!start.inLevel)
             return {
                 {"ok",    false                                },
                 {"code",  "not_in_level"                       },
@@ -514,7 +517,7 @@ json moveInputOp(json const& j) {
         o.sprint = j.value("sprint", false);
         if (until.any) {
             o.active   = true;
-            o.deadline = Clock::now() + std::chrono::milliseconds(until.timeoutMs);
+            o.deadline = std::min(stepDeadline(), Clock::now() + std::chrono::milliseconds(until.timeoutMs));
         } else if (j.contains("ttlTicks")) {
             if (j.contains("ttlMs")) return badArgs("ttlMs and ttlTicks are exclusive");
             auto ticks = j.at("ttlTicks").get<int64_t>();
@@ -540,24 +543,30 @@ json moveInputOp(json const& j) {
     } catch (json::exception const& e) {
         return badArgs(e.what());
     }
-    uint64_t gen = 0;
-    if (viaHooks()) {
-        std::lock_guard lock(gMutex);
-        o.gen = gen = ++gGen;
-        gOverride   = o;
-    } else {
+    struct Cleanup {
+        Override const& request;
+        bool wait;
+        ~Cleanup() {
+            if (wait && request.gen) releaseOverride(&request);
+        }
+    } cleanup{o, until.any};
+    {
         std::lock_guard keys(gKeyMutex);
         {
             std::lock_guard lock(gMutex);
-            o.gen = gen = ++gGen;
-            gOverride   = o;
+            if (until.any && Clock::now() >= o.deadline)
+                return {{"ok", false}, {"code", "timeout"}, {"error", "input until: timed out before moving"}};
+            o.gen = ++gGen;
+            gOverride = o;
         }
-        auto n = normalized(o);
-        applyKeysLocked(o.active ? &n : nullptr);
+        if (!viaHooks()) {
+            auto n = normalized(o);
+            applyKeysLocked(o.active ? &n : nullptr);
+        }
     }
     r["tick"] = gTicks.load();
     if (!until.any) return r;
-    return waitUntil(until, gen, std::move(r));
+    return waitUntil(until, o, start, startTick, std::move(r));
 }
 
 } // namespace bedd
