@@ -981,7 +981,8 @@ public sealed class AndroidTests : IDisposable
         var shotMem = await client.CallAsync(new JsonObject { ["op"] = "screenshot" }, Wait, ct);
         Assert.True(GameClient.IsOk(shotMem));
         Assert.Equal("png", (string?)shotMem["format"]);
-        Assert.Equal(Convert.ToBase64String(adb.ScreenshotBytes), (string?)shotMem["base64"]);
+        Assert.Equal(Convert.ToBase64String(adb.ScreenshotBytes), (string?)shotMem["data"]);
+        Assert.False(shotMem.ContainsKey("base64"));
 
         // mouse, key, text
         Assert.True(GameClient.IsOk(await client.CallAsync(new JsonObject { ["op"] = "mouse", ["action"] = "click", ["x"] = 100, ["y"] = 200 }, Wait, ct)));
@@ -3527,7 +3528,7 @@ public sealed class AndroidTests : IDisposable
     }
 
     [Fact]
-    public async Task ProxyServerScreenshotCompactOmitsBase64WhileDefaultKeepsBoth()
+    public async Task ProxyServerScreenshotSendsBase64OnceUnlessCompactFalse()
     {
         var ct = TestContext.Current.CancellationToken;
         byte[] eglPng = FakePngBytes(640, 360);
@@ -3572,33 +3573,46 @@ public sealed class AndroidTests : IDisposable
         await server.StartAsync(ct);
         await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
 
-        // Default ADB screenshot keeps both "data" and "base64".
+        // Default ADB screenshot sends the base64 once, in "data" (the fake PNG cannot be decoded, so it passes through).
         var adbDefault = await client.CallAsync(new JsonObject { ["op"] = "screenshot" }, Wait, ct);
         Assert.True(GameClient.IsOk(adbDefault));
         Assert.Equal("adb", (string?)adbDefault["source"]);
         Assert.Equal(adbB64, (string?)adbDefault["data"]);
-        Assert.Equal(adbB64, (string?)adbDefault["base64"]);
+        Assert.False(adbDefault.ContainsKey("base64"));
 
-        // Compact ADB screenshot keeps "data" and omits "base64".
-        var adbCompact = await client.CallAsync(new JsonObject { ["op"] = "screenshot", ["compact"] = true }, Wait, ct);
-        Assert.True(GameClient.IsOk(adbCompact));
-        Assert.Equal("adb", (string?)adbCompact["source"]);
-        Assert.Equal(adbB64, (string?)adbCompact["data"]);
-        Assert.False(adbCompact.ContainsKey("base64"));
+        // compact:false also repeats it in "base64".
+        var adbFull = await client.CallAsync(new JsonObject { ["op"] = "screenshot", ["compact"] = false }, Wait, ct);
+        Assert.True(GameClient.IsOk(adbFull));
+        Assert.Equal(adbB64, (string?)adbFull["data"]);
+        Assert.Equal(adbB64, (string?)adbFull["base64"]);
 
-        // Default EGL screenshot keeps both "data" and "base64".
+        // The same for EGL.
         var eglDefault = await client.CallAsync(new JsonObject { ["op"] = "screenshot", ["source"] = "egl" }, Wait, ct);
         Assert.True(GameClient.IsOk(eglDefault));
         Assert.Equal("egl", (string?)eglDefault["source"]);
         Assert.Equal(eglB64, (string?)eglDefault["data"]);
-        Assert.Equal(eglB64, (string?)eglDefault["base64"]);
+        Assert.False(eglDefault.ContainsKey("base64"));
 
-        // Compact EGL screenshot keeps "data" and omits "base64".
-        var eglCompact = await client.CallAsync(new JsonObject { ["op"] = "screenshot", ["source"] = "egl", ["compact"] = true }, Wait, ct);
-        Assert.True(GameClient.IsOk(eglCompact));
-        Assert.Equal("egl", (string?)eglCompact["source"]);
-        Assert.Equal(eglB64, (string?)eglCompact["data"]);
-        Assert.False(eglCompact.ContainsKey("base64"));
+        var eglFull = await client.CallAsync(new JsonObject { ["op"] = "screenshot", ["source"] = "egl", ["compact"] = false }, Wait, ct);
+        Assert.True(GameClient.IsOk(eglFull));
+        Assert.Equal(eglB64, (string?)eglFull["data"]);
+        Assert.Equal(eglB64, (string?)eglFull["base64"]);
+
+        // A region on a picture that cannot be decoded is refused rather than ignored.
+        var regionShot = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "screenshot",
+            ["region"] = new JsonObject { ["rx"] = 0, ["ry"] = 0, ["rw"] = 0.5, ["rh"] = 0.5 },
+        }, Wait, ct);
+        Assert.False(GameClient.IsOk(regionShot));
+        Assert.Equal("unavailable", (string?)regionShot["code"]);
+
+        var badRegion = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "screenshot",
+            ["region"] = new JsonObject { ["x"] = 0, ["ry"] = 0, ["w"] = 5, ["h"] = 5 },
+        }, Wait, ct);
+        Assert.Equal("invalid_arg", (string?)badRegion["code"]);
     }
 
     [Fact]
