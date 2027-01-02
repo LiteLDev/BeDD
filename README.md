@@ -88,7 +88,7 @@ larger, and pixel coordinates can change when the layout shifts.
    ```
 
    Without bedboo, send its ops yourself: `world`, `look`, `input`, `slot`, `action`, `button`, `settings`, `send`, `stack`,
-   `timescale`, `join`, `tap`. A request `{id, op, ...}` gets `{id, ok:true, ...}` or `{id, ok:false, error, code}`
+   `timescale`, `join`, `tap`, `dig`. A request `{id, op, ...}` gets `{id, ok:true, ...}` or `{id, ok:false, error, code}`
    once the game has handled it (Node 22+):
 
    ```js

@@ -24,7 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `steps` op (Windows mod and Android proxy): up to 64 requests in order in one round trip, each checked before any runs, stopping at the first that fails, with an optional `observe` (`world` and/or `ui`) at the end.
 - `wait` op: replies once the game is in a state (`screen`, `inLevel`, `ui` text present or absent, a client `tick` or `ticks`, at least `ms`), instead of a caller polling; the Android proxy reads `screen`, `ui` and `ms`.
 - `world` takes `fields` (`["topScreen", "player.eye"]`) and answers only those.
-- `ping` lists `features` (`steps`, `wait`, `uiSince`, `uiFind`, `worldFields`) so a client can adapt to what a game supports.
+- `ping` lists `features` (`steps`, `wait`, `uiSince`, `uiFind`, `worldFields`, `worldTarget`, `inputUntil`, `dig`) so a client can adapt to what a game supports.
+- `world` `player` carries `heldItem` (the stack in the selected slot) and `target` (the block, with its face, or the entity the crosshair is on).
+- `input` takes `until` (`distance`, `position` with `within`, or `ticks`): the request waits until the player got there, ends the move itself and answers `reached`, `moved`, `ticks` and `position`, so a caller no longer refreshes the override every 100 ms.
+- `dig` op (bedboo mode): turns to a block, holds attack and replies once the block is broken (`broken`, `ticks`), or `refused` when something else is in the crosshair.
 
 ### Changed
 

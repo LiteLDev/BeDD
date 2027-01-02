@@ -83,7 +83,7 @@ $second = "账号 B 的别名"
    ```
 
    不用 bedboo 时自己发它的操作：`world`、`look`、`input`、`slot`、`action`、`button`、`settings`、`send`、`stack`、
-   `timescale`、`join`、`tap`。请求 `{id, op, ...}` 在游戏处理完后得到 `{id, ok:true, ...}` 或
+   `timescale`、`join`、`tap`、`dig`。请求 `{id, op, ...}` 在游戏处理完后得到 `{id, ok:true, ...}` 或
    `{id, ok:false, error, code}`（Node 22+）：
 
    ```js
