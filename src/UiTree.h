@@ -135,6 +135,10 @@ struct StoredNode {
 bool frontRead(ObservationBudget budget, int timeoutMs, uint64_t& front, std::string& screen, std::vector<std::string>& lines, nlohmann::json& error);
 /// A text view reply for lines: capped at req's maxNodes, kept under a new revision.
 [[nodiscard]] nlohmann::json viewReply(std::vector<std::string> lines, nlohmann::json const& req);
+/// Reads the screen in front (without keeping a revision): its name, and the line of its first
+/// visible node whose text, name or value contains `find` (ignoring case; empty: none matches).
+/// false: error is the reply.
+bool frontMatch(std::string const& find, int timeoutMs, std::string& screen, std::string& line, nlohmann::json& error);
 /// The ref of the one control on the screen in front that takes an action and whose text, name
 /// or value is req's "find" (or contains it, when none is), narrowed by "role". Else the error.
 [[nodiscard]] nlohmann::json refByFind(nlohmann::json const& req, std::string& ref);

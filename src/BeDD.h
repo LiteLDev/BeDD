@@ -394,6 +394,14 @@ void clearMoveInput();
 /// The "input" op: the reply object (ok:false with a code on refusal).
 [[nodiscard]] nlohmann::json moveInputOp(nlohmann::json const& request);
 
+// ---------------------------------------------------------------------------------------------
+// Batches and waits (Steps.cpp, Wait.cpp): the `steps` and `wait` ops.
+// ---------------------------------------------------------------------------------------------
+/// The `steps` op: the requests in order through handleControlLine, then `observe` (whole reply).
+[[nodiscard]] nlohmann::json stepsOp(nlohmann::json const& req);
+/// The `wait` op: the reply once every `until` condition holds, or timeout (whole reply).
+[[nodiscard]] nlohmann::json waitOp(nlohmann::json const& req);
+
 } // namespace bedd
 
 // ---------------------------------------------------------------------------------------------

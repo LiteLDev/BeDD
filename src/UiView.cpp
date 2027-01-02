@@ -776,6 +776,26 @@ json refByFind(json const& req, std::string& ref) {
     return nullptr;
 }
 
+bool frontMatch(std::string const& find, int timeoutMs, std::string& screen, std::string& line, json& error) {
+    auto tree = readTree(WalkOptions{}, std::clamp(timeoutMs, 100, 30000), true, error);
+    if (!tree) return false;
+    Tree const& t = *tree;
+    screen        = t.active >= 0 ? screenName(t.screens[static_cast<size_t>(t.active)]) : std::string();
+    line.clear();
+    if (find.empty()) return true;
+    std::string want = lower(find);
+    for (auto const& n : t.nodes) {
+        if (!n.visible || n.kind == "oreui") continue;
+        std::string value = n.value.is_string() ? n.value.get<std::string>() : std::string();
+        if (lower(n.text).find(want) != std::string::npos || lower(n.name).find(want) != std::string::npos
+            || lower(value).find(want) != std::string::npos) {
+            line = nodeLine(n, t.client, true);
+            return true;
+        }
+    }
+    return true;
+}
+
 json viewOp(json const& req) {
     for (char const* k : {"maxNodes", "depth", "timeoutMs"})
         if (req.contains(k) && !req[k].is_number_integer()) return fail("bad_args", std::string(k) + " must be an integer");
