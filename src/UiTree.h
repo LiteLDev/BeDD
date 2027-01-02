@@ -122,6 +122,18 @@ struct StoredNode {
 [[nodiscard]] nlohmann::json screenView(nlohmann::json const& req, uint64_t* front = nullptr);
 /// The `ui` op without an action.
 [[nodiscard]] nlohmann::json viewOp(nlohmann::json const& req);
+/// What changed from one view to another, a line each: "+ line" (new), "- line" (gone), "~ line"
+/// (the control of that ref reads differently now).
+[[nodiscard]] std::vector<std::string> diffLines(std::vector<std::string> const& was, std::vector<std::string> const& now);
+/// The view lines of the screen in front, from a tree that holds it (empty: it does not).
+[[nodiscard]] std::vector<std::string> frontLines(Tree const& t);
+/// Reads the screen in front (its page too): its id, name and view lines. false: error is the reply.
+bool frontRead(int timeoutMs, uint64_t& front, std::string& screen, std::vector<std::string>& lines, nlohmann::json& error);
+/// A text view reply for lines: capped at req's maxNodes, kept under a new revision.
+[[nodiscard]] nlohmann::json viewReply(std::vector<std::string> lines, nlohmann::json const& req);
+/// The ref of the one control on the screen in front that takes an action and whose text, name
+/// or value is req's "find" (or contains it, when none is), narrowed by "role". Else the error.
+[[nodiscard]] nlohmann::json refByFind(nlohmann::json const& req, std::string& ref);
 
 /// What a node takes: click, setText, scroll (empty: nothing).
 [[nodiscard]] nlohmann::json actionsOf(Node const& n, POINT client);

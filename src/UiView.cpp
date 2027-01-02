@@ -19,10 +19,12 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace bedd::ui {
 
@@ -357,8 +359,8 @@ std::string screenHeader(Tree const& t, size_t si) {
 }
 
 // The lines, capped: past max, the first 3/4 and the last 1/4 stay (a dialog's buttons are last).
-json linesReply(std::vector<std::string> lines, int max, std::string const& more) {
-    bool truncated = static_cast<int>(lines.size()) > max;
+std::vector<std::string> capLines(std::vector<std::string> lines, int max, std::string const& more, bool& truncated) {
+    truncated = static_cast<int>(lines.size()) > max;
     if (truncated) {
         int  tail = max / 4, head = max - tail;
         auto cut  = static_cast<int>(lines.size()) - head - tail;
@@ -367,12 +369,22 @@ json linesReply(std::vector<std::string> lines, int max, std::string const& more
         kept.insert(kept.end(), lines.end() - tail, lines.end());
         lines = std::move(kept);
     }
+    return lines;
+}
+
+std::string joinLines(std::vector<std::string> const& lines) {
     std::string view;
     for (auto const& l : lines) view += l + "\n";
+    return view;
+}
+
+json linesReply(std::vector<std::string> lines, int max, std::string const& more) {
+    bool truncated = false;
+    lines          = capLines(std::move(lines), max, more, truncated);
     return {
-        {"ok",        true     },
-        {"view",      view     },
-        {"truncated", truncated}
+        {"ok",        true             },
+        {"view",      joinLines(lines) },
+        {"truncated", truncated        }
     };
 }
 
@@ -391,15 +403,75 @@ std::string lower(std::string s) {
     return s;
 }
 
-// {op:"ui"} and {op:"ui", find}: the screens in scope.
-json viewOf(Tree const& t, json const& req) {
+// ---------------------------------------------------------------------------------------------
+// Revisions: the last views read (whole, before the maxNodes cap), so a later read can answer
+// only what changed since one of them ({op:"ui", since}).
+// ---------------------------------------------------------------------------------------------
+struct Revision {
+    uint64_t                 id     = 0;
+    uint64_t                 client = 0; // the connection that read it ("since":"latest")
+    std::vector<std::string> lines;
+};
+constexpr size_t     kRevisions = 16;
+std::mutex           gRevMutex;
+std::deque<Revision> gRevs; // oldest first, at most kRevisions
+uint64_t             gNextRev = 0;
+
+std::string storeRevision(std::vector<std::string> const& lines) {
+    std::lock_guard lock(gRevMutex);
+    gRevs.push_back({++gNextRev, currentClient(), lines});
+    if (gRevs.size() > kRevisions) gRevs.pop_front();
+    return "r" + std::to_string(gNextRev);
+}
+
+// The lines of revision `since` ("r<n>", or "latest": the last one this connection read).
+bool findRevision(std::string const& since, std::vector<std::string>& out) {
+    std::lock_guard lock(gRevMutex);
+    if (since == "latest") {
+        uint64_t me = currentClient();
+        for (auto it = gRevs.rbegin(); it != gRevs.rend(); ++it)
+            if (it->client == me) {
+                out = it->lines;
+                return true;
+            }
+        return false;
+    }
+    if (since.size() < 2 || since[0] != 'r') return false;
+    uint64_t id = 0;
+    for (size_t i = 1; i < since.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(since[i]))) return false;
+        id = id * 10 + static_cast<uint64_t>(since[i] - '0');
+    }
+    for (auto const& r : gRevs)
+        if (r.id == id) {
+            out = r.lines;
+            return true;
+        }
+    return false;
+}
+
+// The ref a line ends with ("... [e12]"), or "" (a fold line " x6 [in e3]" is keyed by its text).
+std::string refIn(std::string const& l) {
+    if (l.size() < 4 || l.back() != ']') return {};
+    auto open = l.rfind(" [");
+    if (open == std::string::npos || l[open + 2] != 'e') return {};
+    return l.substr(open + 2, l.size() - open - 3);
+}
+
+std::string trimmed(std::string const& l) {
+    size_t i = l.find_first_not_of(' ');
+    return i == std::string::npos ? std::string() : l.substr(i);
+}
+
+// {op:"ui"} and {op:"ui", find}: the screens in scope as lines (only: that screen index alone).
+std::vector<std::string> viewLines(Tree const& t, json const& req, int only = -1) {
     bool        includeInvisible = req.value("includeInvisible", false);
     std::string find             = lower(req.value("find", std::string()));
     Renderer    r{t, reported(t, req.value("compact", true), includeInvisible, req.value("depth", -1))};
     std::vector<std::string> under;
     for (size_t si = t.screens.size(); si-- > 0;) {
         Screen const& s = t.screens[si];
-        if (s.root < 0) {
+        if (s.root < 0 || (only >= 0 && static_cast<int>(si) != only)) {
             under.push_back(screenName(s));
             continue;
         }
@@ -424,13 +496,44 @@ json viewOf(Tree const& t, json const& req) {
         }
         if (!found) r.out.push_back("(no match)");
     }
-    if (!under.empty() && req.value("scope", std::string("active")) == "active") {
+    if (!under.empty() && (only >= 0 || req.value("scope", std::string("active")) == "active")) {
         std::string u = "under:";
         for (size_t i = 0; i < under.size(); ++i) u += (i ? ", " : " ") + under[i];
         r.out.push_back(u);
     }
-    return linesReply(std::move(r.out), maxLines(req), "look closer with {\"op\":\"ui\",\"find\":\"<text>\"} or {\"op\":\"ui\",\"ref\":\"<ref>\"}, or raise maxNodes");
+    return std::move(r.out);
 }
+
+// A text view's reply: the lines (capped) and the revision they are kept under; with `since` a
+// revision still kept, only the lines that changed since it.
+json textReply(std::vector<std::string> lines, json const& req, std::string const& more) {
+    std::vector<std::string> old;
+    bool                     since = req.contains("since") && req["since"].is_string() && findRevision(req["since"].get<std::string>(), old);
+    std::string              rev   = storeRevision(lines);
+    if (since) {
+        auto d = diffLines(old, lines);
+        json r{
+            {"ok",       true         },
+            {"revision", rev          },
+            {"full",     false        },
+            {"changed",  !d.empty()   },
+        };
+        if (!d.empty()) {
+            bool truncated = false;
+            r["diff"]      = joinLines(capLines(std::move(d), maxLines(req), "read the whole view with {\"op\":\"ui\"}", truncated));
+            r["truncated"] = truncated;
+        }
+        return r;
+    }
+    json r        = linesReply(std::move(lines), maxLines(req), more);
+    r["revision"] = rev;
+    if (req.contains("since")) r["full"] = true; // that revision is no longer kept
+    return r;
+}
+
+constexpr char const* kLookCloser = "look closer with {\"op\":\"ui\",\"find\":\"<text>\"} or {\"op\":\"ui\",\"ref\":\"<ref>\"}, or raise maxNodes";
+
+json viewOf(Tree const& t, json const& req) { return textReply(viewLines(t, req), req, kLookCloser); }
 
 int findLiveNode(Tree const& t, StoredNode const& s) {
     for (size_t i = 0; i < t.nodes.size(); ++i) {
@@ -475,7 +578,7 @@ json refView(json const& req) {
     r.fold = false;
     r.out.push_back(nodeLine(n, t.client, true) + (actionsOf(n, t.client).empty() ? " [" + refOf(n) + "]" : ""));
     r.children(idx, 1);
-    return linesReply(std::move(r.out), maxLines(req), "raise maxNodes, or look for one control with {\"op\":\"ui\",\"find\":\"<text>\"}");
+    return textReply(std::move(r.out), req, "raise maxNodes, or look for one control with {\"op\":\"ui\",\"find\":\"<text>\"}");
 }
 
 // format "json": the tree as objects, for programs.
@@ -575,12 +678,111 @@ json screenView(json const& req, uint64_t* front) {
     return r;
 }
 
+std::vector<std::string> diffLines(std::vector<std::string> const& was, std::vector<std::string> const& now) {
+    // A line with a ref is that control: the same ref with another line changed (~). Lines without
+    // one (texts, headers, folds) are compared as a multiset: added (+) or gone (-).
+    std::unordered_map<std::string, std::string const*> wasByRef;
+    std::unordered_map<std::string, int>                wasPlain;
+    for (auto const& l : was) {
+        if (std::string r = refIn(l); !r.empty()) wasByRef[r] = &l;
+        else ++wasPlain[l];
+    }
+    std::vector<std::string>        out;
+    std::unordered_set<std::string> seen;
+    for (auto const& l : now) {
+        if (std::string r = refIn(l); !r.empty()) {
+            seen.insert(r);
+            auto it = wasByRef.find(r);
+            if (it == wasByRef.end()) out.push_back("+ " + trimmed(l));
+            else if (*it->second != l) out.push_back("~ " + trimmed(l));
+        } else if (auto it = wasPlain.find(l); it != wasPlain.end() && it->second > 0) {
+            --it->second;
+        } else {
+            out.push_back("+ " + trimmed(l));
+        }
+    }
+    for (auto const& l : was) {
+        if (std::string r = refIn(l); !r.empty()) {
+            if (!seen.count(r)) out.push_back("- " + trimmed(l));
+        } else if (auto it = wasPlain.find(l); it != wasPlain.end() && it->second > 0) {
+            --it->second;
+            out.push_back("- " + trimmed(l));
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> frontLines(Tree const& t) {
+    if (t.active < 0 || t.screens[static_cast<size_t>(t.active)].root < 0) return {};
+    return viewLines(t, json::object(), t.active);
+}
+
+bool frontRead(int timeoutMs, uint64_t& front, std::string& screen, std::vector<std::string>& lines, json& error) {
+    auto tree = readTree(WalkOptions{}, std::clamp(timeoutMs, 100, 30000), true, error);
+    if (!tree) return false;
+    Tree const& t = *tree;
+    if (t.active >= 0) {
+        front  = t.screens[static_cast<size_t>(t.active)].id;
+        screen = screenName(t.screens[static_cast<size_t>(t.active)]);
+    }
+    lines = viewLines(t, json::object());
+    return true;
+}
+
+json viewReply(std::vector<std::string> lines, json const& req) { return textReply(std::move(lines), req, kLookCloser); }
+
+json refByFind(json const& req, std::string& ref) {
+    std::string find = lower(req["find"].get<std::string>());
+    std::string role = req.value("role", std::string());
+    if (find.empty()) return fail("bad_args", "find must not be empty");
+    json err;
+    auto tree = readTree(WalkOptions{}, effectiveTimeout(req), true, err);
+    if (!tree) return err;
+    Tree const&      t = *tree;
+    std::vector<int> exact, partial;
+    for (size_t k = 0; k < t.nodes.size(); ++k) {
+        Node const& n = t.nodes[k];
+        if (!n.visible || n.kind == "oreui" || actionsOf(n, t.client).empty()) continue;
+        if (!role.empty() && n.role != role) continue;
+        std::string value = n.value.is_string() ? lower(n.value.get<std::string>()) : std::string();
+        std::string text = lower(n.text), name = lower(n.name);
+        if (text == find || name == find || value == find) exact.push_back(static_cast<int>(k));
+        else if (text.find(find) != std::string::npos || name.find(find) != std::string::npos || value.find(find) != std::string::npos)
+            partial.push_back(static_cast<int>(k));
+    }
+    std::vector<int> const all = exact.empty() ? partial : exact;
+    // A control that takes a click around another match (a clickable frame around its button) is
+    // the same control: keep the innermost.
+    std::vector<int> pick;
+    for (int k : all)
+        if (std::none_of(all.begin(), all.end(), [&](int j) { return j > k && j < t.nodes[static_cast<size_t>(k)].subtreeEnd; }))
+            pick.push_back(k);
+    if (pick.empty()) {
+        json e = fail("not_found", "no control on the screen in front matches '" + req["find"].get<std::string>() + "'");
+        if (!role.empty()) e["error"] = e["error"].get<std::string>() + " with role " + role;
+        return e;
+    }
+    if (pick.size() > 1) {
+        json e = fail(
+            "ambiguous",
+            std::to_string(pick.size()) + " controls match '" + req["find"].get<std::string>() + "': pass one's ref, or a role or a longer find"
+        );
+        e["candidates"] = json::array();
+        for (size_t i = 0; i < pick.size() && i < 5; ++i)
+            e["candidates"].push_back(nodeLine(t.nodes[static_cast<size_t>(pick[i])], t.client, true));
+        return e;
+    }
+    ref = refOf(t.nodes[static_cast<size_t>(pick[0])]);
+    return nullptr;
+}
+
 json viewOp(json const& req) {
     for (char const* k : {"maxNodes", "depth", "timeoutMs"})
         if (req.contains(k) && !req[k].is_number_integer()) return fail("bad_args", std::string(k) + " must be an integer");
     std::string format = req.value("format", std::string("text"));
     if (format != "text" && format != "json") return fail("bad_args", "format must be 'text' or 'json'");
     if (req.contains("find") && !req["find"].is_string()) return fail("bad_args", "find must be a string");
+    if (req.contains("since") && !req["since"].is_string()) return fail("bad_args", "since must be a revision string (\"r12\" or \"latest\")");
     if (req.contains("ref")) {
         if (!req["ref"].is_string()) return fail("bad_args", "ref must be a string");
         return refView(req);
