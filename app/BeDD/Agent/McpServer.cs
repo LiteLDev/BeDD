@@ -161,11 +161,12 @@ internal sealed class McpServer(AgentSession session, TextWriter log)
                 case "tools/list" or "tools/call" when _phase != Phase.Initialized:
                     return ErrorReply(id, -32600, "Initialization required");
                 case "tools/list":
-                    return Success(id, new JsonObject { ["tools"] = AgentTools.Definitions() });
+                    return Success(id, new JsonObject { ["tools"] = AgentTools.Definitions(session.ProtocolVersion) });
                 case "tools/call":
                     var arguments = Field(args, "arguments");
                     string? name = Text(args, "name");
                     if (name is not ("game" or "observe" or "act" or "wait") ||
+                        (arguments.ValueKind == JsonValueKind.Undefined && name is "act" or "wait") ||
                         arguments.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Object))
                         return ErrorReply(id, -32602, "Invalid params");
                     return await CallAsync(id, key, name, arguments, cancel, busy).ConfigureAwait(false);
@@ -253,10 +254,7 @@ internal sealed class McpServer(AgentSession session, TextWriter log)
                 var arguments = args.ValueKind == JsonValueKind.Object ? JsonObject.Create(args)! : new JsonObject();
                 var result = await Task.Run(() => AgentTools.CallAsync(session, name, arguments, request.Token), request.Token)
                     .ConfigureAwait(false);
-                return request.IsCancellationRequested ? null : Success(id, new JsonObject
-                {
-                    ["content"] = result.Content, ["isError"] = result.IsError,
-                });
+                return request.IsCancellationRequested ? null : Success(id, result.ForProtocol(session.ProtocolVersion));
             }
             finally { _sessionGate.Release(); }
         }

@@ -196,7 +196,20 @@ Code、Cursor、Codex 等）使用。把它注册为命令，例如 `claude mcp 
 | `act` | 一次调用执行多个步骤（`click`、`type`、`key`、带 `distance` 的 `move`、`look`、`slot`、`dig`、`command`、`wait` 等），遇到第一个失败的步骤即停止，然后返回变化 |
 | `wait` | 等到某个界面、某段文字出现或消失、进入世界、经过若干 tick：一次回复，代替循环观察 |
 
-`--pid`、`--instance` 或 `--label` 可以预先指定游戏。
+`--pid`、`--instance` 或 `--label` 可以预先指定游戏。断开后需通过 `game.select`（数字 PID 或字符串）重新选择，会话不会自动切换到其他游戏。
+
+每行发送一个 JSON-RPC 对象。先调用 `initialize`，传入 `protocolVersion`、`capabilities` 和 `clientInfo`（`name`、`version`），
+确认协商版本后发送 `notifications/initialized`。支持 `2025-11-25`、`2025-06-18`、`2024-11-05`，前两个版本提供标题、
+注解和 `structuredContent`。不支持 `2025-03-26` 和 JSON-RPC 批请求。用 `tools/list` 查看参数结构；`arguments` 必须是对象，
+仅 `game` 和 `observe` 允许省略。`wait` 至少需要一个条件，`text` 和 `gone` 互斥。
+
+- `observe` 支持 `fields`（需要 `worldFields`）、`role`、`maxNodes` 和压缩截图。查看 `ui.revision` 和 `ui.truncated`，
+  截断时可用 `full:true` 重读或用 `find`、`ref` 缩小范围。Android 的 `ref` 精确匹配单个节点，世界坐标显示为原生 `pos`。
+  Android 的 `heldItem`、`target` 分别需要 `hasHeldItem`、`worldTarget`；Windows 两者均需要 `worldTarget`。
+- `act` 先检查全部步骤。可使用引用（`e1`、`json-1`、`ore-2`、`n3`）或名称（Android 需要 `uiFind`）。Android 的 `type.into`
+  会先点击，再从光标处输入，可选回车。`move.to.within` 为正半径，默认 0.5。`move` 需要 `inputUntil`，`timeoutMs` 范围为
+  1–60000；`dig` 需要 `dig`，范围为 100–60000。旧版本逐步执行和轮询共用 60 秒预算。观察失败时可能同时返回 `isError:true`
+  和 `actionOk:true`，重试前请检查 `executed` 和 `completed`，避免重复操作。
 
 ## 命令
 

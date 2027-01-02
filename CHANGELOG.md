@@ -29,7 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `input.until` moves until the first `distance`, `position` with `within`, or `ticks` condition matches and reports `reached`, `moved`, `ticks` and `position`.
 - `dig` checks the targeted block before pressing attack, refuses an obstructed or missing target, and reports `broken: true` only after the original block changes.
 - `input.until` and `dig` also work in `steps`. Both respect the remaining deadline, distinguish `timeout`, `busy` and `not_in_level`, and release only their own input on disconnect. Android hybrid checks native `worldTarget`, `inputUntil` and `dig` flags in `ping.features`; unadvertised actions return `unsupported`.
-- `BeDD.exe agent mcp`: an MCP server on stdio for AI agents with four tools, `game`, `observe` (a world line and the UI, then only what changed; screenshots as images), `act` (several steps in one `steps` request, then what changed) and `wait`; it falls back to one request per step, client-side UI diffs and polling on games without those ops.
+- `BeDD.exe agent mcp` exposes `game`, `observe`, `act` and `wait` over stdio after `initialize` and `notifications/initialized`. Supports `2025-11-25`, `2025-06-18` and `2024-11-05`; the two newer versions include titles, annotations and structured results.
+- MCP validates complete action lists against the published input schemas, reports observation errors separately from completed actions, and supports Android world snapshots, UI refs and targeted typing. Older games use local diffs, sequential steps and polling.
 
 ### Changed
 

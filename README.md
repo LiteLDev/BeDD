@@ -211,7 +211,23 @@ games with four tools:
 | `act` | several steps in one call (`click`, `type`, `key`, `move` with `distance`, `look`, `slot`, `dig`, `command`, `wait`, ...), stopping at the first that fails, then what changed |
 | `wait` | until a screen, a text shows or is gone, a world, some ticks: one reply instead of observing in a loop |
 
-`--pid`, `--instance` or `--label` pick the game up front.
+`--pid`, `--instance` or `--label` pick the game up front. If it disconnects, select again with `game.select`
+(numeric PID or string). A session never silently switches games.
+
+Send one JSON-RPC object per line. Call `initialize` with `protocolVersion`, `capabilities` and `clientInfo`
+(`name`, `version`), check the negotiated version, then send `notifications/initialized`. Supported versions:
+`2025-11-25`, `2025-06-18` and `2024-11-05`. The two newer versions add titles, annotations and `structuredContent`.
+`2025-03-26` and JSON-RPC batches are unsupported. `tools/list` gives the accepted schemas. Omit `arguments`
+only for `game` or `observe`; otherwise pass an object. `wait` needs a condition (`text` and `gone` are exclusive).
+
+- `observe` supports `fields` with `worldFields`, `role`, `maxNodes`, and compact screenshots. Check `ui.revision`
+  and `ui.truncated`; retry with `full:true` or narrow by `find` or `ref`. Android `ref` selects one exact node.
+  Android reports native `pos`; `heldItem` needs `hasHeldItem` and `target` needs `worldTarget` (Windows: `worldTarget` for both).
+- `act` checks all steps first. Use a ref (`e1`, `json-1`, `ore-2`, `n3`) or a name (`uiFind` on Android).
+  Android `type.into` clicks, types at the cursor and optionally presses Enter. `move.to.within` is a positive
+  radius (default 0.5). `move` requires `inputUntil` and accepts `timeoutMs` 1–60000; `dig` requires `dig`
+  and accepts 100–60000. Older games use sequential steps and polling under one 60-second budget.
+  If observation fails, `isError` can be true even with `actionOk:true`. Check `executed` and `completed` before retrying.
 
 ## Commands
 
