@@ -178,7 +178,53 @@ json disabledReply(char const* op) {
     };
 }
 
-json worldOp(json const&) {
+namespace {
+
+json badFields(std::string const& error) {
+    return {
+        {"ok",    false     },
+        {"code",  "bad_args"},
+        {"error", error     }
+    };
+}
+
+// With "fields" (["topScreen", "player.eye", ...]): only those of the reply, nested as in it; a
+// field under a null player stays null.
+json project(json full, json const& req) {
+    if (!req.contains("fields")) return full;
+    if (!req["fields"].is_array()) return badFields("fields must be an array of names (\"topScreen\", \"player.eye\", ...)");
+    json r{
+        {"ok", true}
+    };
+    for (auto const& f : req["fields"]) {
+        if (!f.is_string()) return badFields("fields must be an array of names");
+        std::string path = f.get<std::string>();
+        json const* from = &full;
+        json*       to   = &r;
+        size_t      at   = 0;
+        for (;;) {
+            size_t      dot = path.find('.', at);
+            std::string key = path.substr(at, dot == std::string::npos ? std::string::npos : dot - at);
+            if (!from->is_object() || !from->contains(key)) {
+                if (from->is_null()) break; // below a null player: it stays null
+                return badFields("world has no field '" + path + "'");
+            }
+            from = &(*from)[key];
+            if (dot == std::string::npos || from->is_null()) {
+                (*to)[key] = *from;
+                break;
+            }
+            if (!to->contains(key) || !(*to)[key].is_object()) (*to)[key] = json::object();
+            to = &(*to)[key];
+            at = dot + 1;
+        }
+    }
+    return r;
+}
+
+} // namespace
+
+json worldOp(json const& req) {
     if (!options().gameHooks) return disabledReply("world");
     Snapshot s;
     {
@@ -204,7 +250,7 @@ json worldOp(json const&) {
             {"slot",      s.slot                                          },
         };
     }
-    return r;
+    return project(std::move(r), req);
 }
 
 } // namespace bedd
