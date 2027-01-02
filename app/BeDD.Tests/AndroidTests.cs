@@ -2650,6 +2650,39 @@ public sealed class AndroidTests : IDisposable
     }
 
     [Fact]
+    public async Task PipelinedUiReadUsesThePrecedingStepsObservationAsLatestRevision()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var adb = new MockAdbClient { UiDumpXml = """<hierarchy><node text="Play" bounds="[10,20][30,40]"/></hierarchy>""" };
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554", RunDir = _dir, Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+
+        var batch = client.CallAsync(new JsonObject
+        {
+            ["op"] = "steps",
+            ["steps"] = new JsonArray(new JsonObject { ["op"] = "wait", ["until"] = new JsonObject { ["ms"] = 150 } }),
+            ["observe"] = new JsonObject { ["ui"] = new JsonObject() },
+        }, Wait, ct);
+        var read = ReadUiAsync(client, "latest");
+        var reply = await batch;
+        Assert.True(GameClient.IsOk(reply));
+        var observed = reply["observation"]!["ui"]!;
+        Assert.Equal("Play", (string?)observed["nodes"]![0]!["text"]);
+        long revision = (long)observed["revision"]!;
+        var next = await read;
+        Assert.True((long)next["revision"]! > revision);
+        Assert.Empty(UiDiff(next, false));
+
+        adb.UiDumpXml = """<hierarchy><node text="Resume" bounds="[10,20][30,40]"/></hierarchy>""";
+        var update = Assert.Single(UiDiff(await ReadUiAsync(client, revision), true))!;
+        Assert.Equal("Resume", (string?)update["node"]!["text"]);
+    }
+
+    [Fact]
     public async Task UiKeepsSixteenRevisionsAndIndependentRefCoordinatesPerConnection()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -4207,6 +4240,33 @@ public sealed class AndroidTests : IDisposable
         var inLevel = await client.CallAsync(new JsonObject { ["op"] = "wait", ["until"] = new JsonObject { ["inLevel"] = true } }, Wait, ct);
         Assert.True(GameClient.IsOk(inLevel));
         Assert.Equal(7, (int?)inLevel["tick"]);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("offline")]
+    public async Task ProxyWorldHandlesOverlappingFieldsWithNonObjectPlayer(string? player)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var upstream = new FakeGameServer(req => new JsonObject { ["ok"] = true, ["player"] = player });
+        await using var server = JsonUiProxy(upstream, new MockAdbClient());
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        var reply = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "world", ["fields"] = new JsonArray("player", "player.slot"),
+        }, Wait, ct);
+        if (player is null)
+        {
+            Assert.True(GameClient.IsOk(reply));
+            Assert.True(reply.ContainsKey("player"));
+            Assert.Null(reply["player"]);
+        }
+        else
+        {
+            Assert.Equal("bad_args", (string?)reply["code"]);
+            Assert.Equal("world has no field 'player.slot'", (string?)reply["error"]);
+        }
     }
 
     [Fact]

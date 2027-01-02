@@ -295,9 +295,15 @@ internal static class AgentTools
                     target[key] = node?.DeepClone();
                     break;
                 }
-                source = node.AsObject();
-                target[key] ??= new JsonObject();
-                target = target[key]!.AsObject();
+                if (node is not JsonObject nextObj)
+                    throw new AgentError($"missing requested field {field}");
+                source = nextObj;
+                if (target[key] is not JsonObject nextTarget)
+                {
+                    nextTarget = new JsonObject();
+                    target[key] = nextTarget;
+                }
+                target = nextTarget;
             }
         }
         return result;
@@ -885,6 +891,7 @@ internal static class AgentTools
     {
         var req = WaitRequest(args);
         await s.EnsureAsync(cancel).ConfigureAwait(false);
+        CheckRequest(s, req);
         var conn = await s.ObserveAsync(cancel).ConfigureAwait(false);
         var reply = s.Features.Contains("wait")
             ? await conn.CallAsync(req, TimeSpan.FromMilliseconds((int)req["timeoutMs"]!) + ReadTimeout, cancel).ConfigureAwait(false)

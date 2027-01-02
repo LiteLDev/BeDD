@@ -769,6 +769,41 @@ public class McpServerTests
         Assert.DoesNotContain("world", game.Ops());
     }
 
+    [Theory]
+    [InlineData("pos")]
+    [InlineData("slot")]
+    public async Task WorldProjectionReportsMissingFieldForNonObjectParent(string parent)
+    {
+        var game = FakeGame.Android();
+        game.Features = ["worldFields", "canWorld"];
+        await using var fake = new FakeGameServer(game.Handle);
+        var (server, session) = await Start(fake.Endpoint());
+        await using var _ = session;
+        var result = await Call(server, "observe", new JsonObject
+        {
+            ["ui"] = false, ["fields"] = new JsonArray(parent, $"{parent}.x"),
+        });
+        Assert.True(IsError(result));
+        Assert.Equal($"world: missing requested field {parent}.x", Text(result));
+    }
+
+    [Theory]
+    [InlineData(true, """{"inLevel":true}""")]
+    [InlineData(true, """{"ticks":1}""")]
+    [InlineData(false, """{"screen":"hud_screen"}""")]
+    public async Task AndroidStandaloneWaitRequiresWorldBeforeDispatch(bool nativeWait, string args)
+    {
+        var game = FakeGame.Android();
+        game.Features = nativeWait ? ["wait"] : [];
+        await using var fake = new FakeGameServer(game.Handle);
+        var (server, session) = await Start(fake.Endpoint());
+        await using var _ = session;
+        var result = await Call(server, "wait", Obj(args));
+        Assert.True(IsError(result));
+        Assert.Equal("unsupported: the selected game does not advertise canWorld", Text(result));
+        Assert.All(game.Ops(), op => Assert.Equal("ping", op));
+    }
+
     [Fact]
     public async Task AndroidFallbackWaitChecksEveryConditionAndCountsRelativeLevelTicks()
     {

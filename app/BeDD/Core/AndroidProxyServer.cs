@@ -1106,7 +1106,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 bool ordered = req["op"]?.ToString().Equals("manager", StringComparison.OrdinalIgnoreCase) == true &&
                     req["action"]?.ToString().Equals("input", StringComparison.OrdinalIgnoreCase) == true;
                 // Preserve pipelined ref and revision order on this socket without blocking unrelated ops.
-                bool usesUi = GetTrimmedString(req, "op")?.ToLowerInvariant() is "ui" or "oreui" or "mouse";
+                bool usesUi = GetTrimmedString(req, "op")?.ToLowerInvariant() is "ui" or "oreui" or "mouse" or "steps";
                 var predecessor = usesUi ? previousUi : Task.CompletedTask;
                 var operation = Task.Run(async () =>
                 {
@@ -1985,8 +1985,12 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 if (next is not JsonObject)
                     return Error("bad_args", $"world has no field '{path}'");
                 source = next;
-                target[key] ??= new JsonObject();
-                target = target[key]!.AsObject();
+                if (target[key] is not JsonObject nextTarget)
+                {
+                    nextTarget = new JsonObject();
+                    target[key] = nextTarget;
+                }
+                target = nextTarget;
                 at = dot + 1;
             }
         }
