@@ -4128,6 +4128,85 @@ public sealed class AndroidTests : IDisposable
     }
 
     [Fact]
+    public async Task ProxyServerRunsStepsInOrderAndWaits()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var upstreamOps = new List<string>();
+        await using var upstream = new FakeGameServer(req =>
+        {
+            string op = (string?)req["op"] ?? "";
+            lock (upstreamOps)
+                upstreamOps.Add(op);
+            return op switch
+            {
+                "ping" => new JsonObject { ["ok"] = true, ["protocol"] = 2, ["kind"] = "client" },
+                "world" => new JsonObject { ["ok"] = true, ["inLevel"] = true, ["topScreen"] = "hud_screen", ["tick"] = 7 },
+                "slot" => new JsonObject { ["ok"] = true, ["slot"] = (int?)req["slot"] ?? 0 },
+                "look" => new JsonObject { ["ok"] = false, ["code"] = "not_in_level", ["error"] = "not in a world" },
+                "close" => new JsonObject { ["ok"] = true },
+                _ => new JsonObject { ["ok"] = false, ["code"] = "unknown_op", ["error"] = "unknown" },
+            };
+        });
+        var adb = new MockAdbClient { ForwardReturnPort = upstream.Port };
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554",
+            RemotePort = 19135,
+            RemoteToken = upstream.Token,
+            RunDir = _dir,
+            Adb = adb,
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+
+        var ping = await client.CallAsync(new JsonObject { ["op"] = "ping" }, Wait, ct);
+        Assert.Contains(Assert.IsType<JsonArray>(ping["features"]), n => (string?)n == "steps");
+
+        // A batch with a step that cannot run runs nothing.
+        var invalid = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "steps",
+            ["steps"] = new JsonArray(new JsonObject { ["op"] = "slot", ["slot"] = 1 }, new JsonObject { ["op"] = "world" }),
+        }, Wait, ct);
+        Assert.Equal("bad_args", (string?)invalid["code"]);
+        Assert.Equal(1, (int?)invalid["failedStep"]);
+        Assert.Equal(0, (int?)invalid["executed"]);
+        lock (upstreamOps)
+            Assert.DoesNotContain("slot", upstreamOps);
+
+        // Steps run in order, then the observation.
+        var batch = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "steps",
+            ["steps"] = new JsonArray(new JsonObject { ["op"] = "slot", ["slot"] = 3 }, new JsonObject { ["op"] = "slot", ["slot"] = 4 }),
+            ["observe"] = new JsonObject { ["world"] = new JsonObject() },
+        }, Wait, ct);
+        Assert.True(GameClient.IsOk(batch), batch.ToJsonString());
+        Assert.Equal(2, (int?)batch["executed"]);
+        Assert.Equal(4, (int?)batch["results"]![1]!["slot"]);
+        Assert.Equal("hud_screen", (string?)batch["observation"]!["world"]!["topScreen"]);
+
+        // The batch stops at the first step that fails and carries its code.
+        var stopped = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "steps",
+            ["steps"] = new JsonArray(
+                new JsonObject { ["op"] = "look", ["yaw"] = 90 },
+                new JsonObject { ["op"] = "slot", ["slot"] = 8 }),
+        }, Wait, ct);
+        Assert.False(GameClient.IsOk(stopped));
+        Assert.Equal("not_in_level", (string?)stopped["code"]);
+        Assert.Equal(0, (int?)stopped["failedStep"]);
+        Assert.Equal(1, (int?)stopped["executed"]);
+
+        var waited = await client.CallAsync(new JsonObject { ["op"] = "wait", ["until"] = new JsonObject { ["ms"] = 50 } }, Wait, ct);
+        Assert.True(GameClient.IsOk(waited));
+        Assert.True((long?)waited["waitedMs"] >= 50);
+        var notHere = await client.CallAsync(new JsonObject { ["op"] = "wait", ["until"] = new JsonObject { ["inLevel"] = true } }, Wait, ct);
+        Assert.Equal("unsupported", (string?)notHere["code"]);
+    }
+
+    [Fact]
     public void AndroidVmStartOptionsDefaultsGpuModeToHost()
     {
         var opts = new AndroidVmStartOptions("mc-test");
