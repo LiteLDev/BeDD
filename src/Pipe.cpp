@@ -394,6 +394,8 @@ json handle(json const& j) {
             {"input",  {"key", "text", "mouse", "raw", "release", "flush", "focus", "window", "screenshot"}              },
             {"ui",     {"ui", "oreui"}                                                                             },
         };
+        // What this mod can do beyond the ops in modes, for clients that adapt (BeDD.exe agent mcp).
+        r["features"] = {"steps", "wait", "uiSince", "uiFind", "worldFields"};
         r.update(windowInfo());
     } else if (op == "state") {
         auto& s = stats();
@@ -547,6 +549,10 @@ json handle(json const& j) {
         r = screenshotOp(j);
     } else if (op == "ui") {
         r = uiOp(j);
+    } else if (op == "steps") {
+        return stepsOp(j);
+    } else if (op == "wait") {
+        return waitOp(j);
     } else if (op == "oreui") {
         if (!options().ui) return {{"ok", false}, {"code", "disabled"}, {"key", "ui"}, {"error", "oreui is off (config.json \"ui\": true)"}};
         return oreUiOp(j);
@@ -630,7 +636,8 @@ std::mutex gInputMutex;
 // Ops that run without gInputMutex: they post no window input (`manager` but its `input` action). `tap` and `world`
 // only read; `look`, `input`, `send`, `stack`, `timescale`, `join` and a `ui` snapshot (no "action") hand their work to
 // the client thread (and may wait for it, up to their timeoutMs), so serializing them would only stall the other
-// clients. `screenshot` only reads the window, and may wait for the game thread to answer PrintWindow.
+// clients. `screenshot` only reads the window, and may wait for the game thread to answer PrintWindow. `wait` only
+// reads. `steps` is not one: it holds the input lock for its whole batch.
 bool concurrentOp(std::string const& line) {
 #ifdef LL_PLAT_S
     (void)line;
@@ -642,7 +649,7 @@ bool concurrentOp(std::string const& line) {
     return op == "ping" || op == "state" || op == "tap" || op == "world" || op == "look" || op == "input"
         || op == "send" || op == "stack" || op == "settings" || op == "timescale" || op == "join" || op == "close"
         || (op == "manager" && req.value("action", "") != "input") || op == "screenshot" || op == "oreui"
-        || (op == "ui" && !req.contains("action"));
+        || (op == "ui" && !req.contains("action")) || op == "wait";
 }
 
 std::string handleClientLine(std::string const& line) {
