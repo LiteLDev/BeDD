@@ -1106,7 +1106,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 bool ordered = req["op"]?.ToString().Equals("manager", StringComparison.OrdinalIgnoreCase) == true &&
                     req["action"]?.ToString().Equals("input", StringComparison.OrdinalIgnoreCase) == true;
                 // Preserve pipelined ref and revision order on this socket without blocking unrelated ops.
-                bool usesUi = GetTrimmedString(req, "op")?.ToLowerInvariant() is "ui" or "oreui" or "mouse";
+                bool usesUi = GetTrimmedString(req, "op")?.ToLowerInvariant() is "ui" or "oreui" or "mouse" or "steps";
                 var predecessor = usesUi ? previousUi : Task.CompletedTask;
                 var operation = Task.Run(async () =>
                 {
@@ -1460,7 +1460,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 case "tap":
                     return (await HandleTapAsync(req, callerWs, cancel).ConfigureAwait(false), false, false);
                 case "steps":
-                    return (await HandleStepsAsync(req, callerWs, cancel).ConfigureAwait(false), false, false);
+                    return (await HandleStepsAsync(req, callerWs, ui, cancel).ConfigureAwait(false), false, false);
                 case "wait":
                     return (await HandleWaitAsync(req, cancel).ConfigureAwait(false), false, false);
                 case "stream":
@@ -4109,7 +4109,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         return null;
     }
 
-    private async Task<JsonObject> HandleStepsAsync(JsonObject req, WebSocket? callerWs, CancellationToken cancel)
+    private async Task<JsonObject> HandleStepsAsync(JsonObject req, WebSocket? callerWs, UiSession ui, CancellationToken cancel)
     {
         if (req["steps"] is not JsonArray steps || steps.Count == 0)
             return Error("bad_args", "steps needs \"steps\": [{op, ...}, ...]");
@@ -4148,7 +4148,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 await Task.Delay(delayMs, cancel).ConfigureAwait(false);
             var step = (JsonObject)steps[executed]!.DeepClone();
             step.Remove("id");
-            var (r, _, _) = await DispatchOpAsync(step, callerWs, cancel).ConfigureAwait(false);
+            var (r, _, _) = await DispatchOpAsync(step, callerWs, ui, cancel).ConfigureAwait(false);
             bool ok = GameClient.IsOk(r);
             JsonObject kept;
             if (verbose)
@@ -4187,7 +4187,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
             {
                 var w = spec["world"] is JsonObject wo ? (JsonObject)wo.DeepClone() : new JsonObject();
                 w["op"] = "world";
-                var (wr, _, _) = await DispatchOpAsync(w, callerWs, cancel).ConfigureAwait(false);
+                var (wr, _, _) = await DispatchOpAsync(w, callerWs, ui, cancel).ConfigureAwait(false);
                 wr.Remove("id");
                 wr.Remove("ok");
                 observation["world"] = wr;
@@ -4197,7 +4197,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 var u = spec["ui"] is JsonObject uo ? (JsonObject)uo.DeepClone() : new JsonObject();
                 u.Remove("action");
                 u["op"] = "ui";
-                var (ur, _, _) = await DispatchOpAsync(u, callerWs, cancel).ConfigureAwait(false);
+                var (ur, _, _) = await DispatchOpAsync(u, callerWs, ui, cancel).ConfigureAwait(false);
                 ur.Remove("id");
                 ur.Remove("ok");
                 observation["ui"] = ur;
@@ -4248,6 +4248,8 @@ public sealed class AndroidProxyServer : IAsyncDisposable
         var started = System.Diagnostics.Stopwatch.StartNew();
         string lastScreen = "";
         string? lastLine = null;
+        // Its own UI session: polling must not use up the caller's refs and revisions.
+        var probe = new UiSession();
         for (;;)
         {
             bool timeOk = started.ElapsedMilliseconds >= Math.Min(minMs, 60000);
@@ -4257,7 +4259,7 @@ public sealed class AndroidProxyServer : IAsyncDisposable
                 var read = new JsonObject { ["op"] = "ui" };
                 if (find is not null)
                     read["query"] = find;
-                var r = await HandleUiAsync(read, cancel).ConfigureAwait(false);
+                var r = await HandleUiAsync(probe, read, cancel).ConfigureAwait(false);
                 if (GameClient.IsOk(r))
                 {
                     lastScreen = (string?)r["screen"] ?? (string?)r["url"] ?? (string?)r["title"] ?? lastScreen;
