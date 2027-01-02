@@ -20,7 +20,7 @@
 namespace bedd::android {
 
 #ifndef BEDD_ANDROID_MOD_VERSION
-#define BEDD_ANDROID_MOD_VERSION "0.2.0"
+#define BEDD_ANDROID_MOD_VERSION "0.3.0"
 #endif
 
 inline constexpr int              kProtocolVersion = 2;

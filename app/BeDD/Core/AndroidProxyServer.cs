@@ -44,7 +44,7 @@ public sealed record AndroidProxyOptions
 // via ADB (ADB-only mode) and optionally an Android native BeDD WS server via `adb forward` (hybrid mode).
 public sealed class AndroidProxyServer : IAsyncDisposable
 {
-    public const string BridgeVersion = "android-bridge-0.2.0";
+    public const string BridgeVersion = "android-bridge-0.3.0";
     public const int DefaultClickHoldMs = 120;
     private const int MaxHandshakeBytes = 16 << 10;
     private const string WebSocketGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";

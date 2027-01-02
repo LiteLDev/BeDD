@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] - 2027-01-02
+
 ### Breaking
 
 - Android `screenshot` no longer writes to `path`. Save the decoded `data` on the caller. Both platforms send the image once by default; pass `compact: false` to also get the duplicate `base64` field.
@@ -284,7 +286,8 @@ The entries below that name PowerShell scripts or pipes describe changes made be
 - `Start-HeadlessGame.ps1` (start an instance without activating it) and `clone-instance.ps1` (cheap clone instances for parallel games).
 - Trace mode: message, API-hook and GameInput statistics, and every input event that reaches the game, marked synthetic or real.
 
-[Unreleased]: https://github.com/LiteLDev/BeDD/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/LiteLDev/BeDD/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/LiteLDev/BeDD/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/LiteLDev/BeDD/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/LiteLDev/BeDD/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/LiteLDev/BeDD/compare/v0.3.1...v0.4.0

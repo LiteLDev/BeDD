@@ -3,7 +3,7 @@ id: 'urn:levimc:bedd:websocket'
 
 info:
   title: Be.D.D. WebSocket API
-  version: 0.6.0
+  version: 0.6.1
   description: |
     The control API of a Minecraft Bedrock game (or a Bedrock Dedicated Server) that runs the BeDD
     LeviLamina mod. Test scripts, agents, bedboo and the BeDD manager all talk to a game this way.
@@ -13,7 +13,7 @@ info:
     connection is served in order, one request at a time; open several connections to run requests
     side by side. The tap (`{op:"tap", action:"subscribe"}`) turns a connection into a binary stream
     of game packets. Manager uses a separate scrcpy video connection for Android previews (Android
-    native mod `0.2.0`, bridge `android-bridge-0.2.0`).
+    native mod `0.3.0`, bridge `android-bridge-0.3.0`).
 
     The operations are written from the client's point of view: a client `send`s requests and
     receives replies (and tap frames).
@@ -46,8 +46,8 @@ info:
     WebSocket server listens and deletes it at exit; ignore a file whose process is gone:
     `{protocol: 2, kind: "client"|"server", pid, url: "ws://127.0.0.1:<port>/v1", token, instance,
     instanceDir, label, modVersion, startedAt}`. `BeDD.exe ps --json` lists the same endpoints.
-    The Windows-hosted Android proxy publishes `modVersion: "android-bridge-0.2.0"` (matching
-    Android native mod `0.2.0`).
+    The Windows-hosted Android proxy publishes `modVersion: "android-bridge-0.3.0"` (matching
+    Android native mod `0.3.0`).
   license:
     name: LGPL-3.0-or-later
     url: https://www.gnu.org/licenses/lgpl-3.0.html
@@ -668,9 +668,9 @@ components:
       description: |
         Why an op failed. On the Windows game mod, errors without a `code` (an unknown op, a
         malformed request, a game thread that did not process input in time) carry only `error`.
-        By contrast, the Windows-hosted Android bridge/proxy (`android-bridge-0.2.0`) returns
+        By contrast, the Windows-hosted Android bridge/proxy (`android-bridge-0.3.0`) returns
         `unknown_op` for retired or unknown ops, while direct Android native RPC (`BeddRpc.cpp`
-        in `libbedd_android.so` `0.2.0`) falls back to `unsupported`.
+        in `libbedd_android.so` `0.3.0`) falls back to `unsupported`.
         - `disabled`: the op's config key is `false` (the reply names it in `key`), or BeDD is unloading.
         - `ERR_HYBRID_REQUIRED`: an Android ADB-only proxy received a request that needs the native mod, such as `world` or a world-dependent `wait`.
         - `not_in_level`: the client is not in a world (no client tick within 20 tick intervals, at least 1 s); on the server build, the server has not started.
@@ -698,7 +698,7 @@ components:
         - `batch_too_large`: split Android `manager input` into ordered batches of at most 512 events.
         - `upstream_unavailable`: the Android hybrid proxy is not currently connected to the in-game native mod WebSocket.
         - `failed`: a `steps` step failed without a code of its own (its `error` says why).
-        - `unknown_op`: returned by the Windows-hosted Android bridge/proxy (`android-bridge-0.2.0`) for retired or unknown operations (such as retired `op:"stream"`, even when connected to a legacy Android mod that still supports it). Direct Android native RPC (`BeddRpc.cpp`) falls back to `unsupported` instead, and the Windows game mod omits `code` for unknown ops.
+        - `unknown_op`: returned by the Windows-hosted Android bridge/proxy (`android-bridge-0.3.0`) for retired or unknown operations (such as retired `op:"stream"`, even when connected to a legacy Android mod that still supports it). Direct Android native RPC (`BeddRpc.cpp`) falls back to `unsupported` instead, and the Windows game mod omits `code` for unknown ops.
       enum:
         - disabled
         - not_in_level
@@ -758,7 +758,7 @@ components:
         error: { type: string, description: 'Lower-case English for humans; match on `code`, not on this.' }
         code:
           allOf: [{ $ref: '#/components/schemas/ErrorCode' }]
-          description: 'Machine-readable error code. The Windows-hosted Android bridge/proxy (`android-bridge-0.2.0`) emits `unknown_op` for retired/unknown ops; direct Android native RPC (`BeddRpc.cpp`) emits `unsupported`; the Windows game mod omits `code` for unknown ops.'
+          description: 'Machine-readable error code. The Windows-hosted Android bridge/proxy (`android-bridge-0.3.0`) emits `unknown_op` for retired/unknown ops; direct Android native RPC (`BeddRpc.cpp`) emits `unsupported`; the Windows game mod omits `code` for unknown ops.'
         key: { $ref: '#/components/schemas/FeatureKey' }
         candidates:
           type: array
@@ -1315,7 +1315,7 @@ components:
       name: symbols
       title: symbols request
       description: |
-        Android hybrid diagnostic op (`libbedd_android.so` `0.2.0`). Probes loaded native libraries via
+        Android hybrid diagnostic op (`libbedd_android.so` `0.3.0`). Probes loaded native libraries via
         `dl_iterate_phdr`, inspects `libminecraftpe.so`'s dynamic symbol table (`DT_HASH` /
         `DT_GNU_HASH`), and reports runtime game-hook anchor resolution details.
       tags: [{ $ref: '#/components/tags/system' }]
