@@ -197,6 +197,22 @@ Loss of the Android upstream connection returns `upstream_unavailable`.
 Protocol: [`spec/bedd.asyncapi.yaml`](spec/bedd.asyncapi.yaml) (AsyncAPI 3.0) and the
 [WebSocket reference](https://levimc.org/BeDD/reference/websocket).
 
+## Agents (MCP)
+
+`BeDD.exe agent mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server on stdio for AI agents
+(Claude Code, Cursor, Codex, ...). Register it as a command, e.g. `claude mcp add bedd -- BeDD.exe agent mcp`, or in an
+`mcp.json`: `{"mcpServers": {"bedd": {"command": "BeDD.exe", "args": ["agent", "mcp"]}}}`. It drives the running
+games with four tools:
+
+| Tool | Does |
+|---|---|
+| `game` | lists the running games, selects one (pid, instance or label); the only running game is selected by itself |
+| `observe` | a world line and the UI of the screen in front: the whole view once, then only what changed; a screenshot (an image) on request |
+| `act` | several steps in one call (`click`, `type`, `key`, `move` with `distance`, `look`, `slot`, `dig`, `command`, `wait`, ...), stopping at the first that fails, then what changed |
+| `wait` | until a screen, a text shows or is gone, a world, some ticks: one reply instead of observing in a loop |
+
+`--pid`, `--instance` or `--label` pick the game up front.
+
 ## Commands
 
 `BeDD.exe help` lists every command. Every command takes `--json`, prints only its result on stdout and exits

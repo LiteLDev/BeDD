@@ -183,6 +183,21 @@ await call('dig', { block: { x: 10, y: 64, z: -3 } });
 协议：[`spec/bedd.asyncapi.yaml`](spec/bedd.asyncapi.yaml)（AsyncAPI 3.0）和
 [WebSocket 参考](https://levimc.org/zh-Hans/BeDD/reference/websocket)。
 
+## AI Agent（MCP）
+
+`BeDD.exe agent mcp` 是一个基于 stdio 的 [Model Context Protocol](https://modelcontextprotocol.io) 服务器，供 AI Agent（Claude
+Code、Cursor、Codex 等）使用。把它注册为命令，例如 `claude mcp add bedd -- BeDD.exe agent mcp`，或写进 `mcp.json`：
+`{"mcpServers": {"bedd": {"command": "BeDD.exe", "args": ["agent", "mcp"]}}}`。它用四个工具驱动运行中的游戏：
+
+| 工具 | 作用 |
+|---|---|
+| `game` | 列出运行中的游戏，按 pid、实例或标签选择一个；只有一个游戏时自动选中 |
+| `observe` | 一行世界状态和最前面界面的 UI：第一次返回完整视图，之后只返回变化；按需返回截图（图片） |
+| `act` | 一次调用执行多个步骤（`click`、`type`、`key`、带 `distance` 的 `move`、`look`、`slot`、`dig`、`command`、`wait` 等），遇到第一个失败的步骤即停止，然后返回变化 |
+| `wait` | 等到某个界面、某段文字出现或消失、进入世界、经过若干 tick：一次回复，代替循环观察 |
+
+`--pid`、`--instance` 或 `--label` 可以预先指定游戏。
+
 ## 命令
 
 `BeDD.exe help` 列出所有命令。每个命令都支持 `--json`，stdout 只输出结果，失败时以非零退出并给出提示。`BeDD.exe ps`
