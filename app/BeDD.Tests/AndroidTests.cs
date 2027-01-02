@@ -629,8 +629,44 @@ public sealed class AndroidTests : IDisposable
         Assert.Equal(300, (int?)click["x"]);
         Assert.Equal(340, (int?)click["y"]);
         Assert.Contains("input tap 300 340", adb.ShellCommands);
+        Assert.Equal("unchanged", (string?)click["outcome"]);
+        Assert.False((bool?)click["changed"]);
 
-        var missing = await client.CallAsync(new JsonObject { ["op"] = "ui", ["action"] = "click", ["ref"] = "n99" }, Wait, ct);
+        var byText = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "ui", ["action"] = "tap", ["text"] = "Launch", ["observeMs"] = 0,
+        }, Wait, ct);
+        Assert.Equal("unchanged", (string?)byText["outcome"]);
+
+        adb.UiDumpXml = adb.UiDumpXml.Replace("Launch", "Resume", StringComparison.Ordinal);
+        foreach (string expected in new[] { "changed", "unchanged" })
+        {
+            var repeated = await client.CallAsync(new JsonObject
+            {
+                ["op"] = "ui", ["action"] = "click", ["ref"] = "n0", ["observeMs"] = 0,
+            }, Wait, ct);
+            Assert.Equal(expected, (string?)repeated["outcome"]);
+            Assert.Equal(expected == "changed", (bool?)repeated["changed"]);
+        }
+
+        adb.UiDumpXml = "<hierarchy>";
+        var malformed = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "ui", ["action"] = "scroll", ["ref"] = "n0", ["observeMs"] = 0,
+        }, Wait, ct);
+        Assert.True(GameClient.IsOk(malformed));
+        Assert.Equal("unverified", (string?)malformed["outcome"]);
+        Assert.False((bool?)malformed["changed"]);
+
+        adb.UiDumpXml = "<hierarchy/>";
+        var closed = await client.CallAsync(new JsonObject
+        {
+            ["op"] = "ui", ["action"] = "tap", ["ref"] = "n0", ["observeMs"] = 0,
+        }, Wait, ct);
+        Assert.Equal("closed", (string?)closed["outcome"]);
+        Assert.True((bool?)closed["changed"]);
+
+        var missing = await client.CallAsync(new JsonObject { ["op"] = "ui", ["action"] = "click", ["ref"] = "n0" }, Wait, ct);
         Assert.False(GameClient.IsOk(missing));
         Assert.Equal("not_found", (string?)missing["code"]);
     }
@@ -1923,7 +1959,7 @@ public sealed class AndroidTests : IDisposable
         Assert.True(GameClient.IsOk(clickableOnly));
         Assert.Equal(1, (int?)clickableOnly["count"]);
 
-        // Click by cached ref -> uses 120ms swipe WITHOUT re-querying upstream oreui.
+        // The cached ref avoids a lookup before the swipe. Only the observation reads Ore UI.
         int callsBeforeRefClick = oreUiCalls;
         adb.ShellCommands.Clear();
         var clickRef = await client.CallAsync(new JsonObject
@@ -1935,7 +1971,9 @@ public sealed class AndroidTests : IDisposable
         }, Wait, ct);
         Assert.True(GameClient.IsOk(clickRef));
         Assert.Equal("oreui", (string?)clickRef["source"]);
-        Assert.Equal(callsBeforeRefClick, oreUiCalls);
+        Assert.Equal(callsBeforeRefClick + 1, oreUiCalls);
+        Assert.Equal("unchanged", (string?)clickRef["outcome"]);
+        Assert.False((bool?)clickRef["changed"]);
         Assert.Contains("input swipe 260 110 260 110 120", adb.ShellCommands);
         Assert.Equal("ore-0", (string?)clickRef["clicked"]?["ref"]);
 
@@ -2539,6 +2577,100 @@ public sealed class AndroidTests : IDisposable
     }
 
     [Fact]
+    public async Task JsonUiFindKeepsOnlyMatchingBranchesInTreeOrder()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var upstream = new FakeGameServer(req => (string?)req["op"] == "ui" ? JsonNode.Parse("""
+            {"ok":true,"sceneType":"json_ui","nodes":[
+              {"path":"/root","depth":0,"name":"root"},
+              {"path":"/root/group","depth":1,"name":"group"},
+              {"path":"/root/group/skip","depth":2,"ariaLabel":"Needle","value":42},
+              {"path":"/root/group","depth":1,"name":"group"},
+              {"path":"/root/group/a","depth":2,"text":"the NEEDLE"},
+              {"path":"/root/group/b","depth":2,"value":"Needle in a haystack"},
+              {"path":"/root/c","depth":1,"name":"needle_button"},
+              {"path":"/other","depth":0,"id":"needle"}
+            ]}
+            """)!.AsObject() : new JsonObject { ["ok"] = true });
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554", RemotePort = 19135, RemoteToken = upstream.Token, RunDir = _dir,
+            Adb = new MockAdbClient { ForwardReturnPort = upstream.Port },
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        async Task<JsonArray> Find(string term)
+        {
+            var reply = await client.CallAsync(new JsonObject
+            {
+                ["op"] = "ui", ["format"] = "json", ["source"] = "jsonui", ["find"] = term,
+            }, Wait, ct);
+            Assert.True(GameClient.IsOk(reply));
+            return reply["nodes"]!.AsArray();
+        }
+
+        var found = await Find("nEeDlE");
+        Assert.Equal(new[] { "json-0", "json-3", "json-4", "json-5", "json-6" }, found.Select(n => (string?)n!["ref"]));
+        Assert.Equal(2, (int?)found[3]!["depth"]);
+        Assert.Equal("Needle in a haystack", (string?)found[3]!["value"]);
+        Assert.Empty(await Find("42"));
+        Assert.Equal(8, (await Find("")).Count);
+    }
+
+    [Theory]
+    [InlineData("value", "changed", true)]
+    [InlineData("move", "changed", true)]
+    [InlineData("hover", "unchanged", false)]
+    [InlineData("empty", "closed", true)]
+    [InlineData("scene", "closed", true)]
+    [InlineData("failure", "unverified", false)]
+    [InlineData("missing", "unverified", false)]
+    [InlineData("unknown", "unverified", false)]
+    public async Task JsonUiObservesTheOriginalSceneAfterInput(string change, string outcome, bool changed)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        int reads = 0;
+        await using var upstream = new FakeGameServer(req =>
+        {
+            if ((string?)req["op"] != "ui")
+                return new JsonObject { ["ok"] = true };
+            bool after = ++reads > 1;
+            if (after && change is "failure" or "missing")
+                return new JsonObject { ["ok"] = change == "missing" };
+            var node = new JsonObject
+            {
+                ["name"] = "play_button", ["text"] = "Play", ["hover"] = after,
+                ["value"] = after && change == "value" ? "on" : "off",
+                ["bounds"] = new JsonArray(10, after && change == "move" ? 20 : 10, 60, 40),
+            };
+            return new JsonObject
+            {
+                ["ok"] = true, ["scene"] = after && change == "scene" ? "settings" : "start",
+                ["sceneType"] = after && change == "unknown" ? "unknown" : "json_ui",
+                ["nodes"] = after && change is "empty" or "unknown" ? new JsonArray() : new JsonArray(node),
+            };
+        });
+        await using var server = new AndroidProxyServer(new AndroidProxyOptions
+        {
+            Serial = "emulator-5554", RemotePort = 19135, RemoteToken = upstream.Token, RunDir = _dir,
+            Adb = new MockAdbClient { ForwardReturnPort = upstream.Port },
+        });
+        await server.StartAsync(ct);
+        await using var client = await GameClient.ConnectAsync(server.Endpoint!, Wait, ct);
+        var action = new JsonObject
+        {
+            ["op"] = "ui", ["source"] = "jsonui", ["action"] = change == "move" ? "scroll" : "tap", ["observeMs"] = 0,
+        };
+        if (change != "move")
+            action["name"] = "play_button";
+        var reply = await client.CallAsync(action, Wait, ct);
+        Assert.True(GameClient.IsOk(reply));
+        Assert.Equal(2, reads);
+        Assert.Equal(outcome, (string?)reply["outcome"]);
+        Assert.Equal(changed, (bool?)reply["changed"]);
+    }
+
+    [Fact]
     public async Task ProxyServerUiAutoJsonUiScalesViewportAndClicksByTextNameRefWith120msSwipe()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -2661,7 +2793,7 @@ public sealed class AndroidTests : IDisposable
         Assert.Equal(1, (int?)filtered["count"]);
         Assert.Equal("json-1", (string?)filtered["nodes"]![0]!["ref"]);
 
-        // Click by cached ref -> dispatches immediately WITHOUT re-querying native ui, using 120ms swipe.
+        // Click by cached ref dispatches immediately and rereads once after the swipe.
         int callsBeforeRefClick = nativeUiCalls;
         adb.ShellCommands.Clear();
         var clickRef = await client.CallAsync(new JsonObject
@@ -2673,7 +2805,9 @@ public sealed class AndroidTests : IDisposable
         }, Wait, ct);
         Assert.True(GameClient.IsOk(clickRef));
         Assert.Equal("jsonui", (string?)clickRef["source"]);
-        Assert.Equal(callsBeforeRefClick, nativeUiCalls);
+        Assert.Equal(callsBeforeRefClick + 1, nativeUiCalls);
+        Assert.Equal("unchanged", (string?)clickRef["outcome"]);
+        Assert.False((bool?)clickRef["changed"]);
         Assert.Equal(450, (int?)clickRef["x"]);
         Assert.Equal(270, (int?)clickRef["y"]);
         Assert.Contains("input swipe 450 270 450 270 120", adb.ShellCommands);
@@ -2706,7 +2840,7 @@ public sealed class AndroidTests : IDisposable
         Assert.Equal("json-0", (string?)clickText["ref"]);
         Assert.Contains("input swipe 450 270 450 270 120", adb.ShellCommands);
 
-        // Scroll on cached jsonui ref without re-querying.
+        // Scroll on the cached JSON UI ref, then observe the result.
         int callsBeforeScroll = nativeUiCalls;
         adb.ShellCommands.Clear();
         var scrollRef = await client.CallAsync(new JsonObject
@@ -2719,7 +2853,8 @@ public sealed class AndroidTests : IDisposable
         }, Wait, ct);
         Assert.True(GameClient.IsOk(scrollRef));
         Assert.Equal("jsonui", (string?)scrollRef["source"]);
-        Assert.Equal(callsBeforeScroll, nativeUiCalls);
+        Assert.Equal(callsBeforeScroll + 1, nativeUiCalls);
+        Assert.Equal("unchanged", (string?)scrollRef["outcome"]);
         Assert.Contains("input swipe 790 520 790 320 200", adb.ShellCommands);
     }
 

@@ -1718,7 +1718,14 @@ components:
         Config key `ui`. Without `action`, a read; with `action` and `ref`, an action through the same
         virtual mouse and keyboard as the input ops.
 
-        Read forms:
+        Android proxy: `source` selects JSON UI, Ore UI or UIAutomator. Reads return an ordered
+        `nodes` array. On JSON UI, `find` matches text, name or a string value (case-insensitive
+        substring) and keeps each ancestor once before its matches. Legacy `query`/`q` filters
+        are separate and do not select ancestors. A tap, click or scroll rereads the same source
+        after `observeMs`; an unreadable result gives `unverified` even if input succeeded.
+        Android refs refer to the last cached read.
+
+        Windows read forms:
         - `{op:"ui"}`: `view`, the screens of `scope` as text. A header line `screen <name>` (an Ore UI
           screen: `screen <route> (Ore UI)`), then one line per control or text,
           `- <role> "<text>"` or `- <role> <name>` (no text), then ` = <value>`, `checked`/`unchecked`,
@@ -1732,7 +1739,7 @@ components:
         - `{op:"ui", format:"json"}`: the tree as objects, for programs (`nodes` by ref, `roots`,
           `screens`, `active`). With `find`, only the matching nodes and the nodes above them.
 
-        A ref names one control (scene + path) for as long as its screen is on the stack, across reads
+        A Windows ref names one control (scene + path) for as long as its screen is on the stack, across reads
         and connections; it is never moved to another control.
       tags: [{ $ref: '#/components/tags/ui' }]
       payload:
@@ -1741,6 +1748,9 @@ components:
         properties:
           id: { $ref: '#/components/schemas/Id' }
           op: { const: ui }
+          source: { type: string, enum: [auto, jsonui, oreui, uiautomator], default: auto, description: 'Android proxy only.' }
+          query: { type: string, description: 'Android only: filter by text, label or identifier; JSON UI also checks the name.' }
+          q: { type: string, description: 'Android only: alias used when query is absent.' }
           scope: { type: string, default: active, description: '`active` (the screen in front), `all`, a screen name, or a screen id (`scene-...`).' }
           find: { type: string }
           ref: { type: string }
@@ -1752,7 +1762,7 @@ components:
           compact: { type: boolean, default: true, description: '`false`: every control, layout panels included.' }
           timeoutMs: { type: integer, minimum: 100, default: 3000 }
           debug: { type: boolean, default: false, description: 'json/detail: per node the components and their vtables.' }
-          action: { type: string, enum: [click, setText, scroll] }
+          action: { type: string, enum: [click, setText, scroll, tap, view, tree, list, read, find], description: 'Windows: click, setText, scroll. Android: click or tap, scroll, or a read alias (view, tree, list, read, find).' }
           button: { $ref: '#/components/schemas/Button' }
           holdMs: { type: integer, minimum: 50 }
           anchor: { type: string, enum: [center, top_left, top, top_right, left, right, bottom_left, bottom, bottom_right], default: center }
@@ -1794,7 +1804,7 @@ components:
               outcome:
                 type: string
                 enum: [changed, unchanged, closed, unverified]
-                description: 'Action: `changed`/`unchanged` as read after observeMs; `closed`: the target''s screen left the stack; `unverified`: the UI could not be read again, so nothing is known about the result.'
+                description: 'Action: `changed`/`unchanged` as read after observeMs; `closed`: the target scene disappeared (Android: a verified empty tree or a different named scene); `unverified`: the UI could not be compared.'
               target: { type: [string, 'null'], description: 'Action: the target''s line now; null when it is gone.' }
               snapshot: { type: string, description: 'json: a name for this read (informational).' }
               tick: { type: integer, description: 'json: client ticks seen.' }
@@ -1802,10 +1812,16 @@ components:
               screens: { type: array, items: { type: object }, description: 'json: the scene stack, bottom first.' }
               active: { type: string, description: 'json: the id of the screen in front.' }
               roots: { type: array, items: { type: string }, description: 'json: refs of the root nodes.' }
+              source: { type: string, enum: [jsonui, oreui, uiautomator], description: 'Android proxy: selected UI backend.' }
+              count: { type: integer, description: 'Android proxy: returned node count, including ancestors.' }
               nodes:
-                type: object
-                description: 'json: every node by ref.'
-                additionalProperties: { $ref: '#/components/schemas/UiNode' }
+                oneOf:
+                  - type: object
+                    description: 'Windows JSON: every node by ref.'
+                    additionalProperties: { $ref: '#/components/schemas/UiNode' }
+                  - type: array
+                    description: 'Android proxy: ordered nodes with refs; JSON UI retains path, depth and value when available.'
+                    items: { type: object }
       examples:
         - name: pause screen
           payload:
@@ -1828,6 +1844,7 @@ components:
             ref: e1
             point: { x: 800, y: 428 }
             changed: true
+            outcome: changed
             target: '- button "Play" [e1]'
             screen: /play/all
             view: |

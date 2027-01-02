@@ -16,12 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Windows launches from compatible CopperGolemLauncher builds, with per-instance Xbox account selection for multi-account testing.
 - Android `screenshot` takes `format`, `quality`, `maxWidth` and `region` (pixels or fractions), as on Windows, and reports the crop in `region`.
-- `ui` actions report `outcome`: `changed`, `unchanged`, `closed` (the target's screen left) or `unverified` (the UI could not be read again).
+- Windows and Android `ui` actions report `outcome`: `changed`, `unchanged`, `closed` (the target's screen left) or `unverified` (the UI could not be read again). Android taps and scrolls reread the same source after `observeMs` (default 150 ms).
 
 ### Fixed
 
 - Android retries malformed EGL captures via ADB and returns `unavailable` if an explicit screenshot transformation fails.
-- `{op:"ui", format:"json", find}` returned the whole tree: it now returns only the matching nodes and the nodes above them.
+- `{op:"ui", format:"json", find}` now returns matches and their ancestors on Windows and Android JSON UI. It searches text, name and string values case-insensitively.
 - A `ui` action whose result could not be read answered `changed: true`; it now answers `changed: false` with `outcome: "unverified"`.
 - The WebSocket spec gave `screenshot` the wrong defaults (`format` is `jpeg`, `quality` 80, `maxWidth` 0 means full size).
 
