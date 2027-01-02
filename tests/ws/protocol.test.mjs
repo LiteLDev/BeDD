@@ -198,7 +198,7 @@ describe('BeDD WebSocket protocol', { skip }, () => {
       assert.equal(r.pid, ep.pid);
       if (isClient) {
         assert.equal(r.defaultMode, 'bedboo');
-        assert.deepEqual(r.modes.bedboo, ['world', 'look', 'input', 'slot', 'action', 'button', 'settings', 'send', 'stack', 'timescale', 'join', 'tap']);
+        assert.deepEqual(r.modes.bedboo, ['world', 'look', 'input', 'slot', 'action', 'button', 'settings', 'send', 'stack', 'timescale', 'join', 'tap', 'dig']);
         assert.deepEqual(r.modes.input, ['key', 'text', 'mouse', 'raw', 'release', 'flush', 'focus', 'window', 'screenshot']);
         assert.deepEqual(r.modes.ui, ['ui', 'oreui']);
         assert.ok('hwnd' in r);
@@ -422,7 +422,7 @@ describe('BeDD WebSocket protocol', { skip }, () => {
     const c = await Client.open();
     try {
       const p = await c.request({ op: 'ping' });
-      for (const f of ['steps', 'wait', 'uiSince', 'uiFind', 'worldFields']) assert.ok(p.features.includes(f), f);
+      for (const f of ['steps', 'wait', 'uiSince', 'uiFind', 'worldFields', 'worldTarget', 'inputUntil', 'dig']) assert.ok(p.features.includes(f), f);
       const w = await c.request({ op: 'world', fields: ['inLevel', 'topScreen', 'player.eye'] });
       if (w.code === 'disabled') return;
       assert.equal(w.ok, true, JSON.stringify(w));
@@ -499,6 +499,39 @@ describe('BeDD WebSocket protocol', { skip }, () => {
       assert.equal(r.changed, false);
       assert.equal(r.target, null);
       for (const field of ['screen', 'revision', 'view', 'diff']) assert.equal(r[field], undefined);
+    } finally {
+      await c.close();
+    }
+  });
+  it('world: the player carries what it holds and what the crosshair is on', { skip: !isClient }, async () => {
+    const c = await Client.open();
+    try {
+      const w = await c.request({ op: 'world' });
+      if (w.code === 'disabled' || !w.player) return;
+      assert.ok('heldItem' in w.player && 'target' in w.player, JSON.stringify(w.player));
+      if (w.player.heldItem) assert.equal(typeof w.player.heldItem.name, 'string');
+      if (w.player.target) assert.ok(['block', 'entity'].includes(w.player.target.type));
+    } finally {
+      await c.close();
+    }
+  });
+  it('input until and dig: checked arguments, and a short walk that stops by itself', { skip: !isClient }, async () => {
+    const c = await Client.open();
+    try {
+      const both = await c.request({ op: 'input', move: { z: 1 }, until: { ticks: 2 }, ttlMs: 100 });
+      assert.ok(['bad_args', 'disabled'].includes(both.code), JSON.stringify(both));
+      const badUntil = await c.request({ op: 'input', move: { z: 1 }, until: { soon: 1 } });
+      assert.ok(['bad_args', 'disabled'].includes(badUntil.code), JSON.stringify(badUntil));
+      const badBlock = await c.request({ op: 'dig', block: { x: 1.5, y: 2, z: 3 } });
+      assert.ok(['bad_args', 'disabled'].includes(badBlock.code), JSON.stringify(badBlock));
+      const w = await c.request({ op: 'world' });
+      if (!w.player || w.showingMenu || !w.mouseGrabbed) return; // a walk needs the world in front
+      const walk = await c.request({ op: 'input', until: { ticks: 4 }, timeoutMs: 3000 });
+      assert.equal(walk.ok, true, JSON.stringify(walk));
+      assert.equal(walk.reached, true);
+      assert.ok(walk.ticks >= 4);
+      const after = await c.request({ op: 'input' });
+      assert.equal(after.active, false);
     } finally {
       await c.close();
     }

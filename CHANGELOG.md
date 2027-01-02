@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `wait` checks `screen`, `ui` text presence or absence, minimum `ms`, `inLevel`, and either absolute `tick` or relative `ticks`. Reads and sleeps share the timeout; late matches cannot succeed. Android world and tick checks require hybrid mode. Windows uses client ticks; Android uses `levelTick` when present and native update count `ticks` otherwise.
 - `world.fields` and `steps.observe.world.fields` select nested fields such as `player.eye.x`. Android hybrid adds `topScreen`, `inLevel`, `tick` and `player` aliases while preserving the native snapshot, including `dimension` and `levelTick` when available.
 - `ping.features` lists `steps`, `wait`, `uiSince`, `uiFind` and, on Windows clients and connected Android hybrid proxies, `worldFields`. The proxy merges enabled native flags and preserves the native boolean map in `nativeFeatures`.
+- `world` `player` carries `heldItem` (the stack in the selected slot) and `target` (the block, with its face, or the entity the crosshair is on).
+- `input` takes `until` (`distance`, `position` with `within`, or `ticks`): the request waits until the player got there, ends the move itself and answers `reached`, `moved`, `ticks` and `position`, so a caller no longer refreshes the override every 100 ms.
+- `dig` op (bedboo mode): turns to a block, holds attack and replies once the block is broken (`broken`, `ticks`), or `refused` when something else is in the crosshair.
 
 ### Changed
 

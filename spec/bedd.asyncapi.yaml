@@ -25,7 +25,7 @@ info:
 
     1. **bedboo** (the default and the first choice): semantic game ops on the client's own input
        pipeline and network session: `world`, `look`, `input`, `slot`, `action`, `button`,
-       `settings`, `send`, `stack`, `timescale`, `join`, `tap`. Small JSON in, small JSON out; this is what
+       `settings`, `send`, `stack`, `timescale`, `join`, `tap`, `dig`. Small JSON in, small JSON out; this is what
        [bedboo](https://github.com/LiteLDev/bedboo)'s transport `bedd` uses.
     2. **ui** (for menus and screens the bedboo ops do not cover): `ui` reads the front screen
        as text on Windows or ordered nodes on Android, compares revisions and acts on controls
@@ -129,6 +129,8 @@ channels:
       actionReply: { $ref: '#/components/messages/actionReply' }
       buttonRequest: { $ref: '#/components/messages/buttonRequest' }
       buttonReply: { $ref: '#/components/messages/buttonReply' }
+      digRequest: { $ref: '#/components/messages/digRequest' }
+      digReply: { $ref: '#/components/messages/digReply' }
       settingsRequest: { $ref: '#/components/messages/settingsRequest' }
       settingsReply: { $ref: '#/components/messages/settingsReply' }
       sendRequest: { $ref: '#/components/messages/sendRequest' }
@@ -328,6 +330,18 @@ operations:
       channel: { $ref: '#/channels/v1' }
       messages:
         - { $ref: '#/channels/v1/messages/buttonReply' }
+        - { $ref: '#/channels/v1/messages/errorReply' }
+  dig:
+    action: send
+    channel: { $ref: '#/channels/v1' }
+    title: dig
+    summary: Turns to a block, holds attack and replies once the block is broken.
+    tags: [{ $ref: '#/components/tags/bedboo' }]
+    messages: [{ $ref: '#/channels/v1/messages/digRequest' }]
+    reply:
+      channel: { $ref: '#/channels/v1' }
+      messages:
+        - { $ref: '#/channels/v1/messages/digReply' }
         - { $ref: '#/channels/v1/messages/errorReply' }
   settings:
     action: send
@@ -887,7 +901,7 @@ components:
             pid: 23116
             defaultMode: bedboo
             modes:
-              bedboo: [world, look, input, slot, action, button, send, stack, timescale, join, tap]
+              bedboo: [world, look, input, slot, action, button, settings, send, stack, timescale, join, tap, dig]
               input: [key, text, mouse, raw, release, flush, focus, window, screenshot]
               ui: [ui, oreui]
             hwnd: 4589122
@@ -1161,7 +1175,7 @@ components:
         read such as `world` or a `ui` without `action`, a nested `steps`) runs nothing (`bad_args`
         with `failedStep`, `executed: 0`). Steps: `key`, `text`, `mouse`, `raw`, `release`, `flush`,
         `focus`, `ui` (an action), `look`, `input`, `slot`, `action`, `button`, `settings`, `send`,
-        `stack`, `timescale`, `join`, `wait`. The batch stops at the first step that fails; the reply
+        `stack`, `timescale`, `join`, `wait`, `dig`. The batch stops at the first step that fails; the reply
         then fails with that step's `code` (`failed` when it has none) and `failedStep`. `observe`
         runs even after a step failure if time remains. Delays, operations, waits and observations share
         one monotonic 60 s deadline. Expiry returns `timeout` unless a step already failed; input
@@ -1215,7 +1229,7 @@ components:
               results:
                 type: array
                 items: { type: object, additionalProperties: true }
-                description: 'Per step run: `ok`, and `code`, `error`, `outcome`, `screen`, `target`, `ref`, `diff`, `view`, `revision`, `slot`, `yaw`, `pitch`, `waitedMs`, `line`, `candidates` when its reply had them.'
+                description: 'Per step run: `ok`, and `code`, `error`, `outcome`, `screen`, `target`, `ref`, `diff`, `view`, `revision`, `slot`, `yaw`, `pitch`, `broken`, `block`, `reached`, `moved`, `ticks`, `waitedMs`, `line`, `candidates` when its reply had them.'
               ms: { type: integer, description: 'How long the steps took.' }
               observation:
                 type: object
@@ -1409,6 +1423,23 @@ components:
                       yaw: { type: number }
                       pitch: { type: number }
                   slot: { type: [integer, 'null'] }
+                  heldItem:
+                    type: [object, 'null']
+                    description: 'The stack in the selected hotbar slot; null when it is empty.'
+                    properties:
+                      name: { type: string, description: 'The item''s type name, e.g. `minecraft:stone_pickaxe`.' }
+                      count: { type: integer }
+                  target:
+                    type: [object, 'null']
+                    description: 'What the crosshair is on (the client''s hit result); null when nothing.'
+                    properties:
+                      type: { type: string, enum: [block, entity] }
+                      x: { type: integer }
+                      y: { type: integer }
+                      z: { type: integer }
+                      face: { type: string, enum: [down, up, north, south, west, east, unknown], description: 'block: the face the crosshair is on.' }
+                      runtimeId: { type: integer, description: 'entity' }
+                      entityType: { type: string, description: 'entity: its type name, e.g. `minecraft:cow`.' }
               tick: { type: integer, description: 'Windows client ticks; Android proxy uses `levelTick`, falling back to `ticks` only when `levelTick` is absent.' }
               dimension: { type: integer, description: 'Android: current dimension ID, when available.' }
               levelTick: { type: integer, minimum: 0, description: 'Android: current level tick, when available.' }
@@ -1493,9 +1524,33 @@ components:
           sprint: { type: boolean }
           ttlMs: { type: integer, minimum: 0, maximum: 60000, default: 300 }
           ttlTicks: { type: integer, minimum: 1, maximum: 1200, description: 'Not with ttlMs (bad_args).' }
+          until:
+            type: object
+            description: |
+              The request waits: the override lives until the player has moved `distance` blocks
+              (horizontally) from where it started, is within `within` blocks (default 0.5) of
+              `position` {x, z}, or `ticks` client ticks passed, whichever comes first; then it ends
+              and the reply says where the player got (`reached`, `moved`, `ticks`, `position`). Not
+              with ttlMs or ttlTicks. It fails with `timeout` after timeoutMs, `busy` when a `release`
+              or another `input` ended or replaced the override first, `not_in_level` when the client
+              left the world.
+            minProperties: 1
+            properties:
+              distance: { type: number, exclusiveMinimum: 0 }
+              position:
+                type: object
+                required: [x, z]
+                properties:
+                  x: { type: number }
+                  z: { type: number }
+                  within: { type: number, exclusiveMinimum: 0, default: 0.5 }
+              ticks: { type: integer, minimum: 1 }
+          timeoutMs: { type: integer, minimum: 1, maximum: 60000, default: 10000, description: 'With until: the longest wait.' }
       examples:
         - name: walk forward for a second
           payload: { id: 5, op: input, move: { x: 0, z: 1 }, sprint: true, ttlMs: 1000 }
+        - name: walk forward five blocks
+          payload: { id: 6, op: input, move: { x: 0, z: 1 }, until: { distance: 5 } }
     inputReply:
       name: input
       title: input reply
@@ -1515,6 +1570,10 @@ components:
               tick: { type: integer }
               applied: { type: integer }
               ticksLeft: { type: integer }
+              reached: { type: boolean, description: 'With until: the condition held.' }
+              moved: { type: number, description: 'With until: horizontal blocks from where it started.' }
+              ticks: { type: integer, description: 'With until: client ticks it took.' }
+              position: { allOf: [{ $ref: '#/components/schemas/Vec3' }], description: 'With until: the eye position at the end.' }
     slotRequest:
       name: slot
       title: slot request
@@ -1621,6 +1680,46 @@ components:
               held: { type: array, items: { type: string } }
               block: { $ref: '#/components/schemas/Vec3' }
               tick: { type: integer }
+    digRequest:
+      name: dig
+      title: dig request
+      description: |
+        Config key `gameHooks`. With `block`, the player first turns to its centre (as `look`) and the
+        crosshair must then be on it, else `refused` with `target` (something in between, or out of
+        reach); without it, the block the crosshair is on. Attack is then held until that block
+        changes (as `button` `releaseOn:"blockChange"`), and the reply comes once it did: `broken`.
+        `refused` when the crosshair left the block first, `timeout` (the button is let go of) after
+        timeoutMs, `busy` when attack was let go of by another request.
+      tags: [{ $ref: '#/components/tags/bedboo' }]
+      payload:
+        type: object
+        required: [op]
+        properties:
+          id: { $ref: '#/components/schemas/Id' }
+          op: { const: dig }
+          block:
+            type: object
+            required: [x, y, z]
+            properties:
+              x: { type: integer }
+              y: { type: integer }
+              z: { type: integer }
+          timeoutMs: { type: integer, minimum: 100, maximum: 60000, default: 10000 }
+      examples:
+        - name: dig the block in front of the feet
+          payload: { id: 50, op: dig, block: { x: 10, y: 64, z: -3 } }
+    digReply:
+      name: dig
+      title: dig reply
+      tags: [{ $ref: '#/components/tags/bedboo' }]
+      payload:
+        allOf:
+          - $ref: '#/components/schemas/Reply'
+          - type: object
+            properties:
+              broken: { type: boolean }
+              block: { $ref: '#/components/schemas/Vec3' }
+              ticks: { type: integer, description: 'Client ticks from the button going down to the block changing.' }
     settingsRequest:
       name: settings
       title: settings request
